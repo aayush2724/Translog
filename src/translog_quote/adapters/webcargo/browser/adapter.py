@@ -178,6 +178,36 @@ class WebCargoBrowserAdapter:
                 )
                 raise
 
+    def keep_alive(self) -> None:
+        """Load the search surface once on the live session, so an idle worker
+        still shows WebCargo activity and its login does not lapse unseen.
+
+        Read-only, like the startup probe: it navigates to the search URL and
+        checks for the form — never fills, submits or signs in. Same outcomes
+        as a job, so the worker treats them the same way:
+
+        - the form renders: the session is alive (and was just used);
+        - a real login page: the session has expired — marked on the manager
+          and raised as `WebCargoSessionLost`, so the worker parks and the
+          dashboard shows "needs sign-in" before a client's enquiry finds out;
+        - neither: `WebCargoUnreachable`, a transient condition that must not
+          write needs_login; the next keep-alive tries again.
+        """
+        with self._manager.job_page() as page:
+            driver = self._wrap_page(page)
+            if is_authenticated(
+                driver, base_url=self._base_url, timeout_seconds=self._navigation_timeout
+            ):
+                return
+            if not login_page_visible(driver, timeout_seconds=self._navigation_timeout):
+                raise WebCargoUnreachable(
+                    "WebCargo loaded neither the search form nor a login page during "
+                    "the keep-alive; treating as unreachable rather than needs-login"
+                )
+            reason = "the WebCargo session expired while the worker was idle (keep-alive)"
+            self._manager.mark_session_expired(reason)
+            raise WebCargoSessionLost(reason)
+
     def close(self) -> None:
         """Shut the persistent session down. The worker calls this once, at
         process exit — never between jobs."""
