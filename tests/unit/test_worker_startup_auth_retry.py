@@ -43,7 +43,9 @@ def _settings() -> Any:
             job_timeout_seconds=600,
         ),
         webcargo=SimpleNamespace(
-            startup_unreachable_max_wait_seconds=120.0, mode=WebCargoMode.BROWSER
+            startup_unreachable_max_wait_seconds=120.0,
+            mode=WebCargoMode.BROWSER,
+            keepalive_interval_seconds=0,
         ),
     )
 

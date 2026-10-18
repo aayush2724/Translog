@@ -12,6 +12,7 @@ job — that is the persistent-session requirement travelling through the code:
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, Any
 
 from translog_quote.domain.rates import FASTEST_ELIGIBLE, filter_rates, select_rate
@@ -21,6 +22,25 @@ if TYPE_CHECKING:
     from translog_quote.ports import RateSearchPort
 
 _provider: RateSearchPort | None = None
+
+#: Every keep-alive job id starts with this, so the worker can tell one from a
+#: client's search (a keep-alive that meets a login page is never requeued).
+KEEPALIVE_JOB_PREFIX = "webcargo-keepalive-"
+
+#: When this worker last finished using the browser session (a search or a
+#: keep-alive), on the monotonic clock. Written on the job thread, read by the
+#: keep-alive scheduler's thread; a float assignment, so no lock is needed.
+_last_activity: float = time.monotonic()
+
+
+def last_activity() -> float:
+    """When the browser session was last used, on `time.monotonic()`."""
+    return _last_activity
+
+
+def _touch() -> None:
+    global _last_activity  # noqa: PLW0603 - the worker process's one activity clock
+    _last_activity = time.monotonic()
 
 
 def set_provider(provider: RateSearchPort | None) -> None:
@@ -85,7 +105,10 @@ def run_rate_search(payload: dict[str, Any]) -> dict[str, Any]:
     provider = _resolve_provider()
 
     query = request.to_query()
-    result = provider.search(query)
+    try:
+        result = provider.search(query)
+    finally:
+        _touch()  # the session was just used, whatever the outcome
 
     filtered = filter_rates(
         result.rates,
@@ -103,3 +126,21 @@ def run_rate_search(payload: dict[str, Any]) -> dict[str, Any]:
         selection=selection,
         completeness=result.completeness,
     ).model_dump(mode="json")
+
+
+def keep_session_alive() -> None:
+    """One keep-alive, queued by the worker's own scheduler when it has been idle.
+
+    Runs on the worker like any job — serially, on the one browser session,
+    never alongside a search. A provider without a browser session (mock,
+    demo) has nothing to keep alive. A login page raises
+    `WebCargoSessionLost`, which the worker handles exactly as for a search:
+    it parks and publishes needs_login (but does not requeue this job).
+    """
+    provider = _resolve_provider()
+    keep_alive = getattr(provider, "keep_alive", None)
+    try:
+        if callable(keep_alive):
+            keep_alive()
+    finally:
+        _touch()
