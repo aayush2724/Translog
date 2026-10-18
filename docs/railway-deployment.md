@@ -120,6 +120,7 @@ credentials are entered by the operator:
 | `TRANSLOG_WEBCARGO__USER_DATA_DIR` | `/data/webcargo-profile` (already in the image) |
 | `TRANSLOG_LOG_LEVEL` | optional |
 | `TRANSLOG_WEBCARGO__STARTUP_UNREACHABLE_MAX_WAIT_SECONDS` | optional, default 120 |
+| `TRANSLOG_WEBCARGO__KEEPALIVE_INTERVAL_SECONDS` | optional, default 1800: after this long idle the worker loads the WebCargo search page once on its session; `0` turns it off |
 | `TRANSLOG_WORKER_LOGIN` | login mode only: `1` while an operator signs in, then REMOVE |
 | `TRANSLOG_VNC_PASSWORD` | login mode only: the noVNC password, then REMOVE |
 | `PORT` | login mode only: `8080`, the temporary domain's target port |
@@ -241,6 +242,16 @@ The container parks itself (logs `PARKED` every 10 min; Railway does not
 restart it). Set `TRANSLOG_WORKER_LOGIN=1` + `TRANSLOG_VNC_PASSWORD`, generate a
 domain, redeploy, sign in via noVNC, deliver the Enter from a `railway ssh`
 shell, remove the variables and the domain, redeploy. Queued jobs wait meanwhile.
+
+How you hear about it: the dashboard emails the approver address once per
+outage ("Translog: the WebCargo worker needs a sign-in"), and again after 24 h
+if it is still unresolved. A worker that is simply absent for over 15 minutes
+gets the same kind of email ("…is offline"); a normal redeploy's gap does not.
+WebCargo ended an idle session after ~34 h on 2026-10-19, so the worker now
+loads the search page itself every `TRANSLOG_WEBCARGO__KEEPALIVE_INTERVAL_SECONDS`
+(30 min) while idle; it logs `idle; queued a WebCargo keep-alive`. If that
+page is the login page the worker parks at once (no client search is lost),
+and the email above goes out.
 
 **Graceful stops.** Railway sends SIGTERM; the entrypoint forwards it to the
 Python worker, RQ finishes or requeues the current job, closes Chromium and

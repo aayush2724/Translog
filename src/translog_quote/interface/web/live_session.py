@@ -83,6 +83,7 @@ from translog_quote.interface.jobs import (
 )
 from translog_quote.interface.web.audit_log import JsonFileAuditLog, build_audit_log
 from translog_quote.interface.web.demonstration import build_demonstration
+from translog_quote.interface.web.worker_alert import WorkerAlert
 from translog_quote.observability import get_logger
 from translog_quote.pipeline import RateSearchOutcome, RateSearchStage
 
@@ -541,6 +542,9 @@ class LiveSession:
         #: Browser-worker liveness, refreshed each poll so the render path reads a
         #: cached value and never blocks on Redis. "unknown" until the first poll.
         self.worker_status: str = WORKER_UNKNOWN
+        self._worker_alert = WorkerAlert(
+            settings=settings, sink=self._sink, approver_address=self.approver_address
+        )
         self._restore()
 
     # ------------------------------------------------------------- actions --
@@ -664,6 +668,9 @@ class LiveSession:
         # (returns "unknown" on any Redis error, never raises).
         if self._settings.webcargo.mode is WebCargoMode.BROWSER:
             self.worker_status = worker_liveness(self._settings)
+            # Tell the approver by email when the worker parks or stays away;
+            # once per outage, and never raised into this poll.
+            self._worker_alert.observe(self.worker_status, self._clock.now())
         self.last_poll_at = self._clock.now()
         # Only now, after a poll that read the mailbox and routed without
         # raising, is it safe to advance the persisted mail cutoff. A failed

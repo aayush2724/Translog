@@ -162,6 +162,18 @@ class WebCargoSettings(BaseModel):
     reads, pagination. A job that cannot finish inside this is failed with the
     reason rather than left holding the worker."""
 
+    keepalive_interval_seconds: int = Field(default=1800, ge=0)
+    """How long the browser worker may sit idle before it loads the WebCargo
+    search page once on its live session (``WebCargoBrowserAdapter.keep_alive``).
+
+    WebCargo ended the worker's login after ~34 h with no searches
+    (2026-10-19), and the first client enquiry afterwards was the one that
+    found out. The keep-alive keeps the session in use while the desk is
+    quiet, and if the session has expired anyway it finds that out itself —
+    the worker parks with needs_login and the dashboard alerts — instead of a
+    client's search doing so. ``0`` turns it off. Env:
+    ``TRANSLOG_WEBCARGO__KEEPALIVE_INTERVAL_SECONDS``."""
+
 
 class QueueSettings(BaseModel):
     """The Redis/RQ job queue joining the API service to the browser worker.
