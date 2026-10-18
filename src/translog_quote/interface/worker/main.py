@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import signal
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -249,6 +250,98 @@ def _authenticate_with_retry(
             sleep(_AUTH_PROBE_BACKOFF_SECONDS)
 
 
+#: How often the keep-alive scheduler checks whether the worker has been idle
+#: long enough. Coarse on purpose: the interval it enforces is ~30 minutes.
+_KEEPALIVE_CHECK_SECONDS = 60.0
+
+#: A keep-alive that fails (WebCargo unreachable) is kept this long as
+#: evidence, not the week a failed client search is kept.
+_KEEPALIVE_FAILURE_TTL_SECONDS = 3600
+
+
+class SessionKeepAlive:
+    """Queues a keep-alive job when the worker has been idle for ``interval``.
+
+    The browser can only be driven from the worker's main thread, which is
+    blocked in RQ's dequeue while idle — so this thread never touches the
+    browser. It only *enqueues* ``jobs.keep_session_alive``, and the worker
+    runs it like any job: serially, on the one session, never alongside a
+    client's search. It enqueues only when the queue is empty and nothing is
+    running, so a keep-alive never delays real work by more than one page
+    load, and at most once per interval.
+    """
+
+    def __init__(
+        self,
+        *,
+        interval_seconds: float,
+        is_idle: Callable[[], bool],
+        enqueue: Callable[[], None],
+        last_activity: Callable[[], float],
+        check_seconds: float = _KEEPALIVE_CHECK_SECONDS,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._interval = interval_seconds
+        self._is_idle = is_idle
+        self._enqueue = enqueue
+        self._last_activity = last_activity
+        self._check = check_seconds
+        self._monotonic = monotonic
+        self._last_enqueued: float | None = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="webcargo-keepalive", daemon=True)
+
+    def tick(self) -> bool:
+        """Enqueue one keep-alive if it is due. Returns whether it did."""
+        now = self._monotonic()
+        if now - self._last_activity() < self._interval:
+            return False
+        if self._last_enqueued is not None and now - self._last_enqueued < self._interval:
+            return False  # one already queued this interval; let it run first
+        if not self._is_idle():
+            return False
+        self._enqueue()
+        self._last_enqueued = now
+        return True
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=self._check + 5.0)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._check):
+            try:
+                if self.tick():
+                    _log.info("worker: idle; queued a WebCargo keep-alive")
+            except Exception as exc:  # noqa: BLE001 - a broker blip skips one tick
+                _log.warning("worker: could not queue a keep-alive: %s", exc)
+
+
+def _queue_idle(queue: Queue) -> bool:
+    """Nothing waiting and nothing running on the rate-search queue."""
+    from rq.registry import StartedJobRegistry
+
+    if queue.count:
+        return False
+    return StartedJobRegistry(queue.name, connection=queue.connection).count == 0
+
+
+def _enqueue_keepalive(queue: Queue, settings: Settings) -> None:
+    import uuid
+
+    queue.enqueue(
+        jobs.keep_session_alive,
+        job_id=f"{jobs.KEEPALIVE_JOB_PREFIX}{uuid.uuid4().hex}",
+        job_timeout=settings.queue.job_timeout_seconds,
+        result_ttl=0,
+        failure_ttl=_KEEPALIVE_FAILURE_TTL_SECONDS,
+    )
+
+
 def _requeue_failed_at_front(settings: Settings, job_id: str) -> None:
     """Move a just-failed job off the failed registry and back to the FRONT of
     the queue, so a session-loss failure is retried after the operator re-logs
@@ -322,6 +415,7 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
 
     lock = acquire_worker_lock(settings)
     heartbeat: LockHeartbeat | None = None
+    keepalive: SessionKeepAlive | None = None
     provider: RateSearchPort | None = None
     # Written by the exception handler (a callback) and read here after work().
     session_lost: dict[str, Any] = {"needs_login": False, "requeue": None}
@@ -372,11 +466,15 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
             exc_value = exc_info[1] if len(exc_info) > 1 else None
             if isinstance(exc_value, WebCargoSessionLost):
                 session_lost["needs_login"] = True
-                session_lost["requeue"] = job.id
-                # Persist the id NOW, before work() unwinds, so a hard death
-                # before the after-work() requeue still leaves a record the next
-                # start can rescue (see _drain_pending_requeue).
-                record_pending_requeue(settings, job.id)
+                # A keep-alive that found the login page has done its job by
+                # failing: park and say so. Requeueing it would only run a
+                # pointless keep-alive after the operator signs in.
+                if not str(job.id).startswith(jobs.KEEPALIVE_JOB_PREFIX):
+                    session_lost["requeue"] = job.id
+                    # Persist the id NOW, before work() unwinds, so a hard death
+                    # before the after-work() requeue still leaves a record the
+                    # next start can rescue (see _drain_pending_requeue).
+                    record_pending_requeue(settings, job.id)
                 _stop_worker_on_lock_loss(exc_value)  # SIGINT self -> warm stop
                 return False  # stop other handlers; the failure is still recorded
             return True
@@ -401,6 +499,15 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
             job_monitoring_interval=settings.queue.job_timeout_seconds,
             worker_lock=lock,
         )
+        interval = settings.webcargo.keepalive_interval_seconds
+        if interval > 0:
+            keepalive = SessionKeepAlive(
+                interval_seconds=interval,
+                is_idle=lambda: _queue_idle(rq_queue),
+                enqueue=lambda: _enqueue_keepalive(rq_queue, settings),
+                last_activity=jobs.last_activity,
+            )
+            keepalive.start()
         worker.work(with_scheduler=False)
 
         if session_lost["needs_login"]:
@@ -411,6 +518,8 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
             return EXIT_NEEDS_LOGIN
         return 0
     finally:
+        if keepalive is not None:
+            keepalive.stop()
         if heartbeat is not None:
             heartbeat.stop()
         jobs.set_provider(None)
