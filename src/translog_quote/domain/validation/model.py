@@ -42,10 +42,11 @@ depends on another field's value:
 class ValidationSeverity(StrEnum):
     """How serious a finding is.
 
-    MISSING and INVALID are both produced by the eleven rules today. WARNING is
-    declared for findings that do not block a quotation but are still worth
-    surfacing — no current rule produces one, and none is invented here; the
-    value exists so the type can carry a future rule without another redesign.
+    MISSING and INVALID are produced by the required-field rules and block a
+    quotation. WARNING is for findings that do not block it but that a person
+    should check before approving — today the cargo plausibility rules
+    (`domain.validation.plausibility`). A WARNING never makes a shipment
+    invalid and never becomes a question to the client.
     """
 
     MISSING = "missing"
@@ -75,6 +76,11 @@ class ValidationRuleId(StrEnum):
     ADDRESS_REQUIRED_FOR_DOOR = "ADDRESS_REQUIRED_FOR_DOOR"  # VR-11, conditional
     SHIP_DATE_REQUIRED = "SHIP_DATE_REQUIRED"  # VR-12
     SHIP_DATE_IN_PAST = "SHIP_DATE_IN_PAST"  # VR-13, only when validated against a date
+    # Plausibility (WARNING only — see domain.validation.plausibility):
+    CARGO_DENSITY_IMPOSSIBLE = "CARGO_DENSITY_IMPOSSIBLE"  # denser than any material
+    CARGO_DENSITY_HIGH = "CARGO_DENSITY_HIGH"  # denser than solid steel
+    CARGO_DENSITY_LOW = "CARGO_DENSITY_LOW"  # lighter than packing foam
+    PIECE_TOO_LARGE_FOR_FREIGHTER = "PIECE_TOO_LARGE_FOR_FREIGHTER"  # too big for a 777F door
 
 
 class ValidationIssue(BaseModel):
