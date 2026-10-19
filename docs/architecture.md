@@ -416,6 +416,14 @@ the Extracted shipment card ("CHECK FIGURES"), an amber banner on the approval
 card above the rate choice, and a `CHECK BEFORE APPROVING` block at the top of
 the approver's review email. They never appear in the client's quotation.
 
+**An empty search on a warned request goes to a person.** If WebCargo returns
+no rates at all for a request that carries a cargo warning, the request is not
+closed with the automatic "unable to quote" email (the empty result may be the
+figures' fault): it moves to MANUAL_REVIEW with a note saying so, nothing is
+emailed, and the hand-over survives a restart. Without a warning, an empty
+search still sends the ordinary notice. A warning never stops a search that
+found rates — the approval card is built as usual, with the banner.
+
 **Operator response.** Open the client's email (and attachment) and compare the
 weight, the piece count, the dimensions and their units with what the card
 shows. If the client's figures are right (genuinely dense or light cargo),
