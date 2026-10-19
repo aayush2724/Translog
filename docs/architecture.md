@@ -351,7 +351,7 @@ should make it impossible to derive one from the other.
 | | |
 |---|---|
 | **Layer** | L2, pure |
-| **Owns** | the eleven required-field rules; `ValidationResult` |
+| **Owns** | the eleven required-field rules; the cargo plausibility warnings; `ValidationResult` |
 | **Depends on** | `domain/shipment` |
 | **Never** | sends anything, phrases a question, or knows about rates |
 
@@ -369,9 +369,69 @@ filter or route on the rule without parsing a message string — which is what l
 a later phase build one batched clarification from one result. The validator
 reports *every* applicable failure in one pass; it never stops at the first.
 
-`WARNING` is supported by the result type but **no rule produces one today**. It
-exists so a future non-blocking rule needs no redesign. A result carrying only
-warnings is still `is_valid`.
+`WARNING` findings never block: a result carrying only warnings is still
+`is_valid`, the clarification composer ignores them (it asks only about
+`MISSING`/`INVALID`), and nothing in the record is changed. Today they come from
+the **cargo plausibility rules** (`domain/validation/plausibility.py`), which run
+last in `validate_shipment`:
+
+| Rule id | Fires when | Why that limit |
+|---|---|---|
+| `CARGO_DENSITY_IMPOSSIBLE` | density > 22,600 kg/m³ | denser than osmium, the densest element; no packed cargo can reach it |
+| `CARGO_DENSITY_HIGH` | 8,000 < density ≤ 22,600 kg/m³ | denser than solid steel (~7,850); real only for lead, tungsten, precious metals |
+| `CARGO_DENSITY_LOW` | density < 10 kg/m³ | lighter than packing foam (~15–30); usually millimetres read as centimetres |
+| `PIECE_TOO_LARGE_FOR_FREIGHTER` | a piece's two smaller sides cannot pass 373 × 315 cm in either orientation | about the Boeing 777F main-deck door, the largest on common scheduled widebody freighters (747-8F: ~340 × 305 cm) — see the assumption below |
+
+Density is `weight_kg / (one piece's volume × pcs)`: the record holds the
+*total* gross weight and the dimensions of *one* piece (WebCargo multiplies by
+Pieces). If weight, dimensions or pieces are missing or not positive, the
+density rule is silent — the required-field rules already report them. Every
+limit is a field of `PlausibilityLimits` (defaults in `DEFAULT_LIMITS`), and
+`validate_shipment(..., plausibility=...)` takes another set without editing
+the rules.
+
+A density warning also offers a **possible explanation, not confirmed**, when
+one common slip would make the figures ordinary, worded as a condition ("if each
+side were 10 times larger …, the density would be 763 kg/m³") — never as a claim
+about what the client wrote. Tried smallest change first: for dense cargo, each
+side 2.54× larger (inches/centimetres), 10× larger (a missing digit, mm/cm, or a
+weight in grams), 100× larger (metres/centimetres); for light cargo, the weight
+being for one piece rather than the whole shipment (2+ pieces), each side 2.54×
+smaller, 10× smaller (mm/cm, or a weight in tonnes). It is never applied.
+
+The figures in a warning are the figures **as recorded**: extraction converts
+to inches and rounds *up* to 0.1 in, so "5 x 5 x 5 cm" is held as 2.0 in
+(5.08 cm) and the live T3 enquiry (300 kg, 3 boxes) reads 762,797 kg/m³, not
+the 800,000 kg/m³ of the literal 5 cm.
+
+**The size rule is an assumption, not a carrier rule.** The 373 × 315 cm door
+is an approximate manufacturer figure for one common freighter type. Many
+WebCargo rates fly in passenger-aircraft bellies with far smaller doors, and
+outsize charter aircraft (An-124 and similar) take far larger pieces; neither
+is modelled. The rule is only a ceiling above which a unit or typing error is
+the likelier story, and its limits are fields of `PlausibilityLimits`.
+
+Where the warnings appear: the request list ("Cargo figures look implausible"),
+the Extracted shipment card ("CHECK FIGURES"), an amber banner on the approval
+card above the rate choice, and a `CHECK BEFORE APPROVING` block at the top of
+the approver's review email. They never appear in the client's quotation.
+
+**Operator response.** Open the client's email (and attachment) and compare the
+weight, the piece count, the dimensions and their units with what the card
+shows. If the client's figures are right (genuinely dense or light cargo),
+quote as normal — the warning stays on the record as the evidence it was
+checked. If they are wrong, decline or hold the quotation and ask the client
+for the correct figures; do not approve a quotation built on numbers the
+warning shows to be impossible.
+
+Known limits, measured on the 45-case client corpus (2026-10-19; 0 warnings on
+the real figures, which span ~65–1,441 kg/m³): injected 10× slips (mm↔cm, a
+missing digit) were caught on every shipment, but inch/centimetre slips (~16×
+volume) on only about a third, and weight per piece vs total (×/÷ pieces) on 2 of
+16 — those keep most cargo inside 10–8,000 kg/m³, so a density band cannot see
+them. A shipment with several carton sizes is held as one size, so its density
+is only as right as that one size; the per-piece checks depend on the extracted
+piece count.
 
 Nine unconditional rules, two conditional: `msds_attached` required only when
 `is_chemical` is true; `delivery_address` required only when `delivery_type` is

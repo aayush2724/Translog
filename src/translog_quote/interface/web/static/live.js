@@ -586,6 +586,10 @@ function requestCard(request) {
       request.manual_review_notes && request.manual_review_notes.length
         ? el("p", { class: "waiting-note" }, manualReviewSummary(request.manual_review_notes))
         : null,
+      request.cargo_warnings && request.cargo_warnings.length
+        ? el("p", { class: "waiting-note" },
+            "Cargo figures look implausible — check the weight, dimensions and units before quoting")
+        : null,
       request.not_enquiry_reason
         ? el("p", { class: "not-enquiry" }, request.not_enquiry_reason)
         : null));
@@ -716,16 +720,33 @@ function sectionShipment(detail) {
       el("th", { scope: "row" }, row.label),
       el("td", null, row.value || (row.status === "missing" ? "— missing" : "— not required")),
       el("td", null, row.source === "reply" ? pill("from reply", "blue") : null)));
+  /* Warnings never make a shipment incomplete: they are listed apart, as
+     figures to check, not as fields to ask the client for. */
+  const blocking = detail.validation.issues.filter((issue) => issue.severity !== "warning");
+  const warnings = detail.cargo_warnings || [];
   return card(
     [el("h2", null, "Extracted shipment"),
-     pill(detail.validation.is_valid ? "VALID" : "INCOMPLETE", detail.validation.is_valid ? "green" : "amber")],
+     pill(detail.validation.is_valid ? "VALID" : "INCOMPLETE", detail.validation.is_valid ? "green" : "amber"),
+     warnings.length ? pill("CHECK FIGURES", "amber") : null],
     el("table", { class: "shipment-table" }, el("tbody", null, ...rows)),
-    detail.validation.issues.length
+    blocking.length
       ? el("ul", { class: "issue-list" },
-          ...detail.validation.issues.map((issue) => el("li", null, issue.message)))
+          ...blocking.map((issue) => el("li", null, issue.message)))
       : null,
+    cargoCheckBanner(warnings, "Check before quoting"),
     detail.merged.length ? el("p", { class: "small muted" }, `Supplied by the reply: ${detail.merged.join(", ")}. Carried from the enquiry: ${detail.carried.join(", ")}.`) : null
   );
+}
+
+/* The plausibility warnings as one amber banner, or nothing. They say what
+   does not fit and what to check; the decision stays with the operator. */
+function cargoCheckBanner(warnings, title) {
+  if (!warnings || !warnings.length) return null;
+  return el("div", { class: "banner banner-amber cargo-check" },
+    el("strong", null, title),
+    el("ul", { class: "issue-list" }, ...warnings.map((text) => el("li", null, text))),
+    el("span", { class: "sub" },
+      "Open the client's email and confirm the weight, dimensions and units. If they are right, quote as normal; if not, ask the client before approving."));
 }
 
 function sectionClarification(detail) {
@@ -1011,6 +1032,7 @@ function sectionApproval(detail) {
           approval.late_preference_notice
             ? el("div", { class: "banner banner-amber late-preference" }, approval.late_preference_notice)
             : null)),
+      cargoCheckBanner(detail.cargo_warnings, "Check the cargo figures before approving"),
       el("div", { class: "rate-choice-section" },
         el("h3", null, "Rate to quote"),
         rateComparison(approval),
