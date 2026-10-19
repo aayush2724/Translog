@@ -306,6 +306,13 @@ unreadable reply. All are deterministic, in code, after the model:
   the model itself marked ambiguous still gets the two-reading question; a
   weekday that does not fall on an explicit-year date ("Monday, 29 October
   2026", a Thursday) is `AMBIGUOUS` and confirmed.
+- *A past date written with its year* ("3 October 2026" on 19 October 2026,
+  "03/10/26"): not rolled to next year — the client named that year — but
+  `INVALID` with a past-date note, so the record holds no date and the client
+  is asked for a current one ("the date we have, 3 October 2026, is already in
+  the past…"). Only a yearless past date ("26th september", whose year the model
+  supplied) is still rolled forward. Before this, the live 2026-10-19 case was
+  searched for 2027, found no rates, and was answered "unable to quote".
 - *Places* (resolver): country abbreviations (USA, UAE, KSA, GBR, PRC, RSA) are
   never airport codes; a name and parenthesised code that point to different
   airports ("Delhi (IND)") are refused; origin and destination on one airport
