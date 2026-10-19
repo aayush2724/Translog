@@ -31,7 +31,18 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 # The api extra brings redis/rq for enqueueing and polling rate searches; a
 # plain `pip install .` would break enqueue at runtime (see the operator doc).
-RUN pip install '.[api]'
+# Retried as a whole, like the worker's: pip's own retries do not cover a
+# download that arrives cut short (see Dockerfile.worker). Bounded: three
+# attempts, then the build fails as before.
+ENV PIP_RETRIES=10 \
+    PIP_DEFAULT_TIMEOUT=60
+RUN for attempt in 1 2 3; do \
+        pip install '.[api]' && exit 0; \
+        echo "pip install failed (attempt ${attempt} of 3); retrying in 15s" >&2; \
+        sleep 15; \
+    done; \
+    echo "pip install failed 3 times; giving up" >&2; \
+    exit 1
 
 COPY deploy/railway/web-entrypoint.sh /usr/local/bin/translog-web-entrypoint
 RUN chmod 755 /usr/local/bin/translog-web-entrypoint
