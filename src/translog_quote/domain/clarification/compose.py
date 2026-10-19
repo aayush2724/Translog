@@ -31,12 +31,14 @@ from translog_quote.domain.clarification.questions import (
     is_separator_note,
     is_weekday_note,
     missing_question,
+    past_ship_date_question,
     per_piece_question,
     separator_question,
     unit_question,
     weekday_question,
 )
 from translog_quote.domain.extraction import ExtractionResult, FieldStatus
+from translog_quote.domain.extraction.ship_date import date_from_past_note, is_past_date_note
 from translog_quote.domain.shipment import FieldConflict, FieldName
 from translog_quote.domain.shipment.units import is_unit_note
 from translog_quote.domain.validation import ValidationResult, ValidationSeverity
@@ -146,7 +148,11 @@ def identify_unresolved(
             # is also INVALID: the client knows the unit, so ask for it — with
             # their own numbers quoted back — rather than for "a valid value".
             note = _ambiguity_detail(extraction, issue.field)
-            if is_separator_note(note):
+            if is_past_date_note(note):
+                # "3 October 2026", written with its year, has passed: quote the
+                # date back and ask for a current one, not for "a valid value".
+                question = past_ship_date_question(date_from_past_note(note))
+            elif is_separator_note(note):
                 question = separator_question(note)
             elif is_per_piece_note(note):
                 question = per_piece_question(note)
