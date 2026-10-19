@@ -262,6 +262,17 @@ re-deploying after a failed build, use **Deploy latest commit** (or
 `railway redeploy --service <name> --from-source`) — Redeploy on the previous
 successful deployment rebuilds *that* deployment's older commit.
 
+**"The WebCargo worker is offline" email.** The worker process is not running —
+not a sign-in problem (that email says "needs a sign-in"). If RQ's job loop
+ends without anyone asking it to stop — it swallows *any* error, e.g. Upstash
+answering the blocking dequeue with `ResponseError: caller gone` (2026-10-19,
+21 minutes down) — the worker exits **70** (logged "the job loop ended without
+a stop request"), the entrypoint waits out the lock TTL, and Railway restarts
+it on its own; the WebCargo session survives. If the email still arrives,
+check the latest deploy logs and use **Deploy latest commit** (a plain
+Redeploy of the stopped deployment also works when it is already on the latest
+commit). No login mode is needed for this email.
+
 **Graceful stops.** Railway sends SIGTERM; the entrypoint forwards it to the
 Python worker, RQ finishes or requeues the current job, closes Chromium and
 releases the lock within `drainingSeconds` (200). A redeploy of the worker
