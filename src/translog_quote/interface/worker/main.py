@@ -73,6 +73,18 @@ EXIT_NEEDS_LOGIN = 78
 #: worker after `RestartSec`. It never writes `needs_login`.
 EXIT_UNREACHABLE = 75
 
+#: The worker uses this when RQ's job loop ended although nobody asked it to stop
+#: (no SIGTERM/SIGINT, no session loss). RQ catches *any* exception in its loop,
+#: logs "found an unhandled exception, quitting..." and returns normally
+#: (rq/worker/base.py) — on 2026-10-19 an Upstash "caller gone" reply to the
+#: blocking dequeue did exactly that, the worker exited 0 as if stopped on
+#: purpose, and Railway (restart ON_FAILURE) left it down for 21 minutes until a
+#: person redeployed. It is `EX_SOFTWARE` from sysexits.h, and deliberately not 0
+#: or 78: the entrypoint waits out the lock TTL and exits with it, so Railway (and
+#: systemd's Restart=on-failure) restart the worker. The WebCargo session
+#: survives that restart.
+EXIT_UNEXPECTED_STOP = 70
+
 #: The worker refuses to start on a SIMULATED WebCargo mode (mock/demo) unless the
 #: operator explicitly opts in with ``TRANSLOG_ALLOW_SIMULATED_WORKER=1``. This
 #: keeps a production browser-queue worker from silently returning invented rates
@@ -182,6 +194,15 @@ class _LockRefreshingWorker(SimpleWorker):
     def __init__(self, *args: Any, worker_lock: WorkerLock | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._worker_lock = worker_lock
+        #: Whether a stop was asked for (Railway's SIGTERM, our own SIGINT on a
+        #: lost lock or session). RQ's own flag is not set on every path — an
+        #: idle worker stops by raising StopRequested instead — so it is
+        #: recorded here, on the handler RQ installs for both signals.
+        self.stop_was_requested = False
+
+    def request_stop(self, signum: Any, frame: Any) -> None:
+        self.stop_was_requested = True
+        super().request_stop(signum, frame)  # type: ignore[no-untyped-call]
 
     def execute_job(self, job: Any, queue: Any) -> None:
         if self._worker_lock is not None:
@@ -516,6 +537,13 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
                 _requeue_failed_at_front(settings, job_id)
             publish_worker_needs_login(settings)
             return EXIT_NEEDS_LOGIN
+        if not getattr(worker, "stop_was_requested", True):
+            _log.error(
+                "worker: the job loop ended without a stop request (see RQ's error above); "
+                "exiting %d so the worker is restarted",
+                EXIT_UNEXPECTED_STOP,
+            )
+            return EXIT_UNEXPECTED_STOP
         return 0
     finally:
         if keepalive is not None:
