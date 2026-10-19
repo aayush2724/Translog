@@ -137,6 +137,15 @@ OUTBOUND_RETRY_AFTER = timedelta(minutes=15)
 #: price or promise, so a person decides. Nothing is sent to the client.
 DOOR_LEG_NOTE = "Port/airport rates available, door leg needs manual pricing."
 
+#: The hand-over note when a search found no rates for cargo the plausibility
+#: rules flagged: the empty result may be the figures' fault, so the client has
+#: not been told anything yet.
+IMPLAUSIBLE_NO_RATES_NOTE = (
+    "WebCargo returned no rates, and the cargo figures look implausible (see the "
+    "cargo check). A wrong figure or unit may be why, so no 'unable to quote' email "
+    "was sent: confirm the weight, dimensions and units with the client first."
+)
+
 #: Plain wording for each exclusion reason, for the hand-over note shown to the
 #: operator (never the internal enum value).
 _EXCLUSION_WORDING: dict[ExclusionReason, str] = {
@@ -1761,10 +1770,55 @@ class LiveSession:
                 client_preference=request.rate_preference,
             )
         elif outcome.state is RequestState.NO_ELIGIBLE_RATE:
-            if outcome.returned == 0:
+            if outcome.returned == 0 and request.validation.warnings:
+                self._hand_over_implausible_no_rates(request)
+            elif outcome.returned == 0:
                 self._notify_no_rates(request)
             else:
                 self._hand_over_returned_rates(request, outcome)
+
+    def _hand_over_implausible_no_rates(self, request: LiveRequest) -> None:
+        """No rates, but the cargo figures look implausible: a person decides.
+
+        An empty result for cargo that cannot exist (300 kg in 5 cm boxes, a
+        piece too big for any freighter door) may be the figures' fault, not
+        the market's. Telling the client "unable to quote" would answer the
+        wrong question, and no person would ever see the warning that explains
+        it (live 2026-10-19: E8 and E13 were both closed that way). So the
+        request goes VALIDATED -> MANUAL_REVIEW with a note, nothing is
+        emailed, and the hand-over is committed durably exactly like
+        ``_hand_over_returned_rates`` — a restart neither re-runs the search
+        nor emails. Without a warning, an empty search is still a genuine
+        "no rates" and ``_notify_no_rates`` runs as before.
+        """
+        note = IMPLAUSIBLE_NO_RATES_NOTE
+        request.state = RequestState.MANUAL_REVIEW
+        request.manual_review_notes = (note,)
+        request.packet = None
+
+        from translog_quote.pipeline.audit import AuditEvent, AuditEventType
+
+        self.audit.record(
+            AuditEvent(
+                request_id=request.request_id,
+                event=AuditEventType.MANUAL_REVIEW_ESCALATED,
+                at=self._clock.now(),
+                detail={
+                    "reason": "no_rates_with_cargo_warning",
+                    "notes": [note],
+                    "returned": 0,
+                    "warnings": [issue.rule_id.value for issue in request.validation.warnings],
+                },
+            )
+        )
+        stored = self._working.get_request(request.request_id)
+        if stored is not None:
+            self._working.save_request(
+                stored.model_copy(
+                    update={"state": RequestState.MANUAL_REVIEW, "manual_review_notes": (note,)}
+                )
+            )
+            bootstrap.commit_request(self._working, self._durable, request.request_id)
 
     def _hand_over_returned_rates(self, request: LiveRequest, outcome: RateSearchOutcome) -> None:
         """Rates came back, none is eligible: hand to a person, email nobody.
