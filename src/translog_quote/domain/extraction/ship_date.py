@@ -10,13 +10,16 @@ This is the deterministic correction: a stated date that is already in the past
 keeps its month and day and moves to the nearest occurrence on or after today.
 Pure — ``today`` is passed in (from the injected clock), never read here.
 
-Known limitation, stated plainly rather than papered over: the extraction
-contract carries only the calendar date, not whether the client's text named a
-year. So this function cannot tell a yearless "26th September" from an explicit
-"26 September 2024". It treats every past date as a year the model filled in,
-which is the case seen in practice; a client who genuinely asks for a historical
-date is not a shipment that can be quoted either way. VR-13 (SHIP_DATE_IN_PAST)
-is the backstop for any past date that reaches validation by another path.
+A year the client wrote themselves is never moved. The extraction keeps the
+client's own words as evidence, so "Shipment date: 3 October 2026" can be told
+apart from a yearless "26th September": when the evidence names the stated
+year (four digits, or a numeric date such as 03/10/26) and that date has passed,
+the field is marked INVALID with a past-date note and the client is asked for a
+current date. Live case, 2026-10-19: "3 October 2026" was rolled to 2027-10-03,
+WebCargo had no rates that far out, and the client was told "unable to quote"
+instead of being asked. With no evidence, or evidence without the year, the
+date is rolled forward exactly as before. VR-13 (SHIP_DATE_IN_PAST) remains
+the backstop for a past date that reaches validation any other way.
 """
 
 from __future__ import annotations
@@ -24,6 +27,8 @@ from __future__ import annotations
 import re
 from datetime import date
 from typing import TYPE_CHECKING
+
+from translog_quote.domain.extraction.model import ExtractedValue
 
 if TYPE_CHECKING:
     from translog_quote.domain.extraction.model import ExtractionResult
@@ -52,7 +57,9 @@ def roll_forward_to_today(stated: date, today: date) -> date:
 
 
 def resolve_ship_date(extraction: ExtractionResult, *, today: date) -> ExtractionResult:
-    """Return ``extraction`` with a past STATED ``ship_date`` rolled forward.
+    """Return ``extraction`` with a past STATED ``ship_date`` rolled forward —
+    unless its evidence names that year, in which case it comes back INVALID
+    with a `past_date_note` (the client asked for a date that has passed).
 
     Every other case comes back unchanged, and is the same object: a date on or
     after today, and any ``ship_date`` that is not STATED (NOT_STATED, AMBIGUOUS,
@@ -62,6 +69,19 @@ def resolve_ship_date(extraction: ExtractionResult, *, today: date) -> Extractio
     stated = extraction.ship_date
     if not stated.is_stated or stated.value is None:
         return extraction
+    if stated.value < today and year_is_written(stated.evidence, stated.value):
+        # The client wrote this year themselves ("3 October 2026"), so it was
+        # not the model's guess, and moving it to next year would quote a date
+        # nobody asked for. Mark it INVALID: the record then holds no date, the
+        # client is asked for a current one (`past_ship_date_question`), and
+        # their answer fills the field instead of conflicting with the old one.
+        return extraction.model_copy(
+            update={
+                "ship_date": ExtractedValue[date].invalid(
+                    note=past_date_note(stated.value), evidence=stated.evidence
+                )
+            }
+        )
     resolved = roll_forward_to_today(stated.value, today)
     if resolved == stated.value:
         return extraction
@@ -82,6 +102,40 @@ _NUMERIC_DATE = re.compile(r"(?<!\d)(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4}|\d{2})(
 def full_year(year: int) -> int:
     """A two-digit year ("26" in 05/11/26) is this century's."""
     return year + 2000 if year < 100 else year
+
+
+#: A stated shipment date the client wrote WITH its year that has already
+#: passed ("3 October 2026" on 2026-10-19). Not rolled forward — the client
+#: named that year — so the field is INVALID with this note and the client is
+#: asked for a current date. The note starts with the date in ISO form.
+PAST_DATE_MARKER = "written with its year, and that date has already passed"
+
+
+def year_is_written(text: str | None, stated: date) -> bool:
+    """Whether ``text`` itself names ``stated``'s year: as four digits
+    ("3 October 2026"), or as the year of a numeric date ("03/10/26")."""
+    if not text:
+        return False
+    if re.search(rf"(?<!\d){stated.year}(?!\d)", text):
+        return True
+    return any(
+        full_year(int(match.group(3))) == stated.year for match in _NUMERIC_DATE.finditer(text)
+    )
+
+
+def past_date_note(stated: date) -> str:
+    """The INVALID note for an explicit past date, e.g.
+    "2026-10-03 written with its year, and that date has already passed"."""
+    return f"{stated.isoformat()} {PAST_DATE_MARKER}"
+
+
+def is_past_date_note(note: str | None) -> bool:
+    return note is not None and note.endswith(PAST_DATE_MARKER)
+
+
+def date_from_past_note(note: str) -> date:
+    """The date a `past_date_note` was written for."""
+    return date.fromisoformat(note.split(" ", 1)[0])
 
 
 def ambiguous_day_month(text: str | None, stated: date) -> tuple[str, date, date] | None:

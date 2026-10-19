@@ -293,14 +293,16 @@ def test_2_a_stored_explicit_past_date_never_reaches_webcargo_and_is_not_rewritt
     assert row["status"]["state"] == "needs_info"
 
 
-def test_2b_an_explicit_year_in_new_mail_is_rolled_forward_documented_limitation(
+def test_2b_an_explicit_past_year_in_new_mail_is_asked_about_not_rolled(
     spy: QueueSpy,
 ) -> None:
-    """Pins the documented limitation rather than hiding it: the extraction
-    contract carries no "year was stated" bit, so a client who explicitly
-    writes "26 September 2024" in NEW mail is treated like a yearless date —
-    rolled forward, never searched as a past date, and always audited (so the
-    rewrite is visible, not silent)."""
+    """A client who writes the year themselves ("26 September 2024") named that
+    year: it is not the model's guess, so it is never moved to next year and
+    searched. The date is held back (INVALID), nothing is enqueued, and the
+    operator gets the past-date question to approve.
+
+    Live case, 2026-10-19: "3 October 2026" was rolled to 2027-10-03, WebCargo
+    had no rates that far out, and the client was told "unable to quote"."""
     enquiry = _email(
         "<explicit-year@client.example>",
         "Rate required - Chennai to Singapore",
@@ -315,6 +317,41 @@ def test_2b_an_explicit_year_in_new_mail_is_rolled_forward_documented_limitation
                 ship_date=ExtractedValue[date].stated(
                     date(2024, 9, 26), evidence="26 September 2024"
                 )
+            )
+        ),
+        sink=CollectingEmailSink(),
+    )
+
+    session.poll()
+
+    request_id = next(iter(session.requests))
+    request = session.requests[request_id]
+    events = _events_for(session, request_id)
+    assert spy.enqueued == [], "never searched for a rolled date"
+    assert AuditEventType.SHIP_DATE_YEAR_RESOLVED not in events
+    assert events.count(AuditEventType.SHIP_DATE_IN_PAST) == 1
+    assert request.record.ship_date is None  # held back, so the reply fills it
+    assert request.state is RequestState.NEEDS_INFO
+    assert request.clarification is not None
+    assert "26 September 2024, is already in the past" in request.clarification.body_text
+    assert AuditEventType.CLARIFICATION_SENT not in events, "nothing sent before approval"
+
+
+def test_2c_a_yearless_past_date_in_new_mail_is_still_rolled_forward(spy: QueueSpy) -> None:
+    """The production case the roll-forward exists for, unchanged: "26th
+    september" with no year, extracted with the model's own (past) year."""
+    enquiry = _email(
+        "<yearless@client.example>",
+        "Rate required - Chennai to Singapore",
+        "Ship on 26th september.",
+        TODAY - timedelta(hours=1),
+    )
+    session = _browser_session(
+        _settings(WebCargoMode.BROWSER),
+        source=StubSource(enquiry),
+        extractor=ScriptedExtractor(
+            _extraction(
+                ship_date=ExtractedValue[date].stated(date(2024, 9, 26), evidence="26th september")
             )
         ),
         sink=CollectingEmailSink(),

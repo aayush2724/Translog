@@ -51,7 +51,7 @@ REPLY = RawEmail(
         "Chemical: No\n"
         "Pieces: 10 cartons\n"
         "Delivery: Airport to airport\n"
-        "Shipment date: 15 September 2026"
+        "Shipment date: 15 September"
     ),
     received_at=datetime(2026, 9, 1, 10, 0, tzinfo=UTC) + timedelta(hours=4),
     in_reply_to=ENQUIRY_ID,
@@ -73,8 +73,12 @@ REPLY_EXTRACTION = ExtractionResult(
     is_chemical=ExtractedValue[bool].stated(value=False),
     pcs=ExtractedValue[int].stated(10),
     delivery_type=ExtractedValue[DeliveryType].stated(DeliveryType.AIRPORT),
+    # Yearless on purpose: these tests run on the real clock, and a date written
+    # with its year is (correctly) never rolled forward once it has passed —
+    # "15 September 2026" would become a past-date question. Written without a
+    # year, it resolves to the next 15 September, as a client's "15 September" does.
     ship_date=ExtractedValue[date].stated(
-        date(2026, 9, 15), evidence="Shipment date: 15 September 2026"
+        date(2026, 9, 15), evidence="Shipment date: 15 September"
     ),
 )
 
