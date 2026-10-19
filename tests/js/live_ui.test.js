@@ -427,6 +427,22 @@ check("the dashboard shows this session's requests under a named Active band", (
   eq(/Active \(1\)/.test(text), true, "the Active band is labelled with its count");
 });
 
+check("a request with cargo warnings is flagged on the dashboard list", () => {
+  const t = load();
+  t.ui.snap = snapshotWith(
+    [request({ request_id: "R-ODD", cargo_warnings: ["Check weight against size: …"] }),
+     request({ request_id: "R-FINE", cargo_warnings: [] })],
+    { active: true, following: 2 }
+  );
+  t.renderDashboard();
+  const cards = t.holderFor("dashboard-list").findAll((n) => /request-card/.test(n.className || ""));
+  const odd = cards.find((c) => /R-ODD/.test(c.textContent)).textContent;
+  const fine = cards.find((c) => /R-FINE/.test(c.textContent)).textContent;
+
+  eq(/Cargo figures look implausible/.test(odd), true, "the suspicious request says so");
+  eq(/Cargo figures look implausible/.test(fine), false, "a plausible request carries no flag");
+});
+
 check("a non-enquiry is never rendered — unrelated mail is filtered upstream", () => {
   /* Unrelated mail is dropped at the ingestion/routing boundary and never
      becomes a request, so there is no "Other messages" band. Even if a
@@ -1175,6 +1191,50 @@ check("C1: validation issues show the message, not the internal rule id", () => 
 
   eq(/Shipment date 2024-09-26 is in the past\./.test(text), true, "the message");
   eq(/SHIP_DATE_IN_PAST/.test(text), false, "no rule id");
+});
+
+check("cargo plausibility warnings are figures to check, not missing fields", () => {
+  const t = load();
+  const message = "Check weight against size: 300 kg in 3 pieces of 1.97 x 1.97 x 1.97 in (5 x 5 x 5 cm) each is 800,000 kg/m³";
+  const section = t.sectionShipment({
+    shipment: [{ label: "Weight", value: "300 kg", status: "known", source: "enquiry" }],
+    validation: {
+      is_valid: true,
+      issues: [{ rule_id: "CARGO_DENSITY_IMPOSSIBLE", severity: "warning", message }],
+    },
+    cargo_warnings: [message],
+    merged: [], carried: [],
+  });
+  const text = section.textContent;
+
+  eq(/VALID/.test(text) && !/INCOMPLETE/.test(text), true, "still valid: a warning blocks nothing");
+  eq(/CHECK FIGURES/.test(text), true, "flagged at the card head");
+  eq(/Check before quoting/.test(text), true, "listed under its own heading");
+  eq(text.split("800,000 kg/m³").length - 1, 1, "shown once, not also as a missing-field issue");
+  eq(/confirm the weight, dimensions and units/.test(text), true, "says what to do");
+});
+
+check("the approval card shows cargo warnings before the rate choice", () => {
+  const t = load();
+  const detail = {
+    is_enquiry: true,
+    shipment: [{ label: "Weight", value: "300 kg" }],
+    cargo_warnings: ["Check weight against size: 300 kg in 3 pieces … 800,000 kg/m³"],
+    decision: null,
+    approval: {
+      reference: "R-1", simulated: false, banner: null,
+      review_sent_to: "approvals@translog.example", carrier: "Qatar Airways (QR)",
+      service: "QR General", transit: "26h 30m", price: "37440 Rs", reason: "fastest",
+      excluded: [],
+    },
+  };
+  const text = t.sectionApproval(detail).textContent;
+
+  eq(/Check the cargo figures before approving/.test(text), true, "the banner title");
+  eq(text.indexOf("800,000 kg/m³") < text.indexOf("Rate to quote"), true, "above the rate choice");
+
+  const quiet = t.sectionApproval(Object.assign({}, detail, { cargo_warnings: [] })).textContent;
+  eq(/Check the cargo figures/.test(quiet), false, "no banner when nothing is suspicious");
 });
 
 check("C6: no narration copy on the clarification or merge cards", () => {
