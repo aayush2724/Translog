@@ -1198,7 +1198,19 @@ class ClarificationWorkflow:
     def _resolve_ship_date(self, request_id: str, extraction: ExtractionResult) -> ExtractionResult:
         """Roll a past extracted ship date forward to its next occurrence, audited."""
         resolved = resolve_ship_date(extraction, today=self._today())
-        if resolved is not extraction:
+        if resolved is not extraction and resolved.ship_date.status is FieldStatus.INVALID:
+            # The client wrote a past date with its year: kept, not rolled, and
+            # asked about. Recorded as what it is rather than as a resolution.
+            self._emit(
+                request_id,
+                AuditEventType.SHIP_DATE_IN_PAST,
+                {
+                    "stated": str(extraction.ship_date.value),
+                    "today": self._today().isoformat(),
+                    "year_written": True,
+                },
+            )
+        elif resolved is not extraction:
             self._emit(
                 request_id,
                 AuditEventType.SHIP_DATE_YEAR_RESOLVED,

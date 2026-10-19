@@ -3,9 +3,10 @@
 Production case: a client replied "26th september" (no year anywhere) on
 2026-09-23, the model returned 2024-09-26, and the past date reached WebCargo.
 `resolve_ship_date` keeps the month and day and moves a past date to its nearest
-occurrence on or after today. It cannot tell a yearless date from an explicitly
-historical one — the extraction contract does not carry that — and these tests
-pin the behaviour it does have, not the one it cannot.
+occurrence on or after today — unless the client wrote the year themselves (the
+evidence names it), in which case the date is not moved: it is marked INVALID
+and the client is asked for a current date (live case, 2026-10-19: "3 October
+2026" had been rolled to 2027 and answered "unable to quote").
 """
 
 from __future__ import annotations
@@ -19,6 +20,12 @@ from translog_quote.domain.extraction import (
     ExtractionResult,
     resolve_ship_date,
     roll_forward_to_today,
+)
+from translog_quote.domain.extraction.ship_date import (
+    date_from_past_note,
+    is_past_date_note,
+    past_date_note,
+    year_is_written,
 )
 
 TODAY = date(2026, 9, 23)
@@ -108,3 +115,112 @@ def test_a_field_without_a_stated_date_is_left_alone(value: ExtractedValue[date]
     extraction = _with_ship_date(value)
 
     assert resolve_ship_date(extraction, today=TODAY) is extraction
+
+
+# --- an explicit past year is asked about, never rolled --------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stated", "evidence"),
+    [
+        (date(2026, 9, 3), "Shipment date: 3 September 2026"),
+        (date(2024, 9, 26), "26 September 2024"),
+        (date(2026, 9, 3), "ship on 03/09/26"),
+        (date(2026, 9, 3), "ETD 3.9.2026"),
+    ],
+)
+def test_a_past_date_written_with_its_year_is_invalid_not_rolled(
+    stated: date, evidence: str
+) -> None:
+    extraction = _with_ship_date(ExtractedValue[date].stated(stated, evidence=evidence))
+
+    resolved = resolve_ship_date(extraction, today=TODAY)
+
+    assert resolved.ship_date.status.value == "invalid"
+    assert resolved.ship_date.value is None  # the record holds no date
+    assert resolved.ship_date.evidence == evidence  # the client's words kept
+    assert is_past_date_note(resolved.ship_date.note)
+    assert date_from_past_note(resolved.ship_date.note or "") == stated
+    assert resolved.origin == extraction.origin
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [None, "", "26th september", "Sept 26", "26/09", "ship around end of september"],
+)
+def test_a_past_date_without_its_year_in_the_evidence_is_still_rolled(
+    evidence: str | None,
+) -> None:
+    extraction = _with_ship_date(ExtractedValue[date].stated(date(2024, 9, 26), evidence=evidence))
+
+    resolved = resolve_ship_date(extraction, today=TODAY)
+
+    assert resolved.ship_date.is_stated
+    assert resolved.ship_date.value == date(2026, 9, 26)
+
+
+def test_a_different_year_in_the_text_does_not_count_as_written() -> None:
+    """The model returned 2024; the text mentions 2025 for something else. The
+    stated year (2024) is not in the text, so it is the model's guess: rolled."""
+    extraction = _with_ship_date(
+        ExtractedValue[date].stated(date(2024, 9, 26), evidence="26 Sept (as in our 2025 order)")
+    )
+
+    assert resolve_ship_date(extraction, today=TODAY).ship_date.value == date(2026, 9, 26)
+
+
+def test_a_future_date_with_its_year_is_untouched() -> None:
+    extraction = _with_ship_date(
+        ExtractedValue[date].stated(date(2026, 10, 3), evidence="3 October 2026")
+    )
+
+    assert resolve_ship_date(extraction, today=TODAY) is extraction
+
+
+@pytest.mark.parametrize(
+    ("text", "stated", "written"),
+    [
+        ("3 October 2026", date(2026, 10, 3), True),
+        ("03/10/26", date(2026, 10, 3), True),
+        ("03-10-2026", date(2026, 10, 3), True),
+        ("3 October", date(2026, 10, 3), False),
+        ("12026 units", date(2026, 10, 3), False),  # not a year on its own
+        (None, date(2026, 10, 3), False),
+    ],
+)
+def test_year_is_written(text: str | None, stated: date, written: bool) -> None:
+    assert year_is_written(text, stated) is written
+
+
+def test_the_note_round_trips_the_date() -> None:
+    note = past_date_note(date(2026, 10, 3))
+
+    assert note == "2026-10-03 written with its year, and that date has already passed"
+    assert is_past_date_note(note)
+    assert date_from_past_note(note) == date(2026, 10, 3)
+    assert not is_past_date_note(None)
+    assert not is_past_date_note("at the earliest")
+
+
+def test_the_client_is_asked_for_a_current_date_quoting_theirs() -> None:
+    from translog_quote.domain.clarification.compose import identify_unresolved
+    from translog_quote.domain.shipment import RequestSource, ShipmentRecord
+    from translog_quote.domain.validation import validate_shipment
+
+    resolved = resolve_ship_date(
+        _with_ship_date(
+            ExtractedValue[date].stated(date(2026, 10, 3), evidence="Shipment date: 3 October 2026")
+        ),
+        today=date(2026, 10, 19),
+    )
+    validation = validate_shipment(
+        ShipmentRecord(request_id="R-1", source=RequestSource.EMAIL), today=date(2026, 10, 19)
+    )
+
+    analysis = identify_unresolved(validation, extraction=resolved)
+
+    [field] = [u for u in analysis.unresolved if u.field.value == "ship_date"]
+    assert field.reason.value == "invalid"
+    assert field.question.startswith(
+        "Shipment date — the date we have, 3 October 2026, is already in the past."
+    )
