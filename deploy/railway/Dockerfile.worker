@@ -39,7 +39,22 @@ RUN python3 -m venv /opt/venv
 WORKDIR /app
 COPY pyproject.toml README.md deploy/railway/constraints.txt ./
 COPY src ./src
-RUN pip install -c constraints.txt '.[worker]'
+# The whole install is retried, not just each download. pip's own retries
+# (PIP_RETRIES) cover a refused or timed-out connection, but not a download
+# that arrives cut short: on Railway's builder that has failed the build twice
+# — a truncated wheel ("THESE PACKAGES DO NOT MATCH THE HASHES", 2026-10-17)
+# and a truncated index page (JSONDecodeError, 2026-10-19). A fresh attempt
+# re-downloads everything (PIP_NO_CACHE_DIR), so a cut-short file is not
+# reused. Bounded: three attempts, then the build fails as before.
+ENV PIP_RETRIES=10 \
+    PIP_DEFAULT_TIMEOUT=60
+RUN for attempt in 1 2 3; do \
+        pip install -c constraints.txt '.[worker]' && exit 0; \
+        echo "pip install failed (attempt ${attempt} of 3); retrying in 15s" >&2; \
+        sleep 15; \
+    done; \
+    echo "pip install failed 3 times; giving up" >&2; \
+    exit 1
 
 COPY deploy/railway/worker-entrypoint.sh /usr/local/bin/translog-worker-entrypoint
 RUN chmod 755 /usr/local/bin/translog-worker-entrypoint

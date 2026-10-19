@@ -97,3 +97,73 @@ def test_dockerignore_keeps_secrets_and_sessions_out_of_the_image() -> None:
     }
     for required in (".secrets/", ".browser/", ".env", ".env.*", "docs/ai/"):
         assert required in lines, required
+
+
+# --- the pip install is retried as a whole, and bounded ------------------------------
+
+DOCKERFILES = (RAILWAY / "Dockerfile.worker", RAILWAY / "Dockerfile.web")
+
+
+def _pip_install_script(dockerfile: Path) -> str:
+    """The shell of the ``RUN`` instruction that installs the package, with
+    Dockerfile line continuations joined back into one command line."""
+    text = dockerfile.read_text(encoding="utf-8")
+    match = re.search(r"^RUN (for attempt in .*?exit 1)$", text, re.M | re.S)
+    assert match is not None, f"{dockerfile.name}: no retried pip install"
+    return match.group(1).replace("\\\n", " ")
+
+
+def _run_with_fake_pip(tmp_path: Path, script: str, *, failures: int) -> tuple[int, int]:
+    """Run ``script`` with a ``pip`` that fails ``failures`` times then succeeds,
+    and a ``sleep`` that returns at once. Returns (exit code, pip calls)."""
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not available")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    (bin_dir / "pip").write_text(
+        "#!/bin/sh\n"
+        f'n=$(cat "{calls}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "{calls}"\n'
+        f'[ "$n" -gt {failures} ]\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    for tool in ("pip", "sleep"):
+        (bin_dir / tool).chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    # The Dockerfile's RUN uses /bin/sh; `sh` is the same here.
+    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, check=False)  # noqa: S603, S607
+    return done.returncode, int(calls.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.name)
+def test_pip_install_survives_transient_failures(dockerfile: Path, tmp_path: Path) -> None:
+    """Two cut-short downloads in a row (as on 2026-10-17 and -19) no longer
+    fail the build: the third attempt installs."""
+    code, calls = _run_with_fake_pip(tmp_path, _pip_install_script(dockerfile), failures=2)
+
+    assert (code, calls) == (0, 3)
+
+
+@pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.name)
+def test_pip_install_stops_after_three_attempts(dockerfile: Path, tmp_path: Path) -> None:
+    """A real problem (a bad pin, PyPI down) still fails the build, after three tries."""
+    code, calls = _run_with_fake_pip(tmp_path, _pip_install_script(dockerfile), failures=99)
+
+    assert (code, calls) == (1, 3)
+
+
+@pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.name)
+def test_pip_install_runs_once_when_it_succeeds(dockerfile: Path, tmp_path: Path) -> None:
+    code, calls = _run_with_fake_pip(tmp_path, _pip_install_script(dockerfile), failures=0)
+
+    assert (code, calls) == (0, 1)
+
+
+@pytest.mark.parametrize("dockerfile", DOCKERFILES, ids=lambda p: p.name)
+def test_pip_also_retries_each_connection(dockerfile: Path) -> None:
+    text = dockerfile.read_text(encoding="utf-8")
+    assert "PIP_RETRIES=10" in text
+    assert "PIP_DEFAULT_TIMEOUT=60" in text
+    assert "PIP_NO_CACHE_DIR=1" in text  # a retry must not reuse a cut-short download
