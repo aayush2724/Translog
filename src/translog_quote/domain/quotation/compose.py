@@ -241,6 +241,25 @@ def compose_review_subject(packet: ReviewPacket) -> str:
     return f"{INTERNAL_SUBJECT_PREFIX} Quotation approval required — {packet.request_id} — {lane}"
 
 
+def _check_block(packet: ReviewPacket) -> list[str]:
+    """The cargo plausibility warnings, first thing the approver reads, or nothing.
+
+    Internal only: these are about whether the client's figures can be right,
+    so they belong in front of the person approving — never in the quotation.
+    """
+    warnings = packet.validation.warnings
+    if not warnings:
+        return []
+    return [
+        "CHECK BEFORE APPROVING",
+        "-" * 60,
+        *(f"  ! {issue.message}" for issue in warnings),
+        "  The quotation below uses these figures exactly as stated. Confirm them against",
+        "  the client's email before approving; ask the client if they are wrong.",
+        "",
+    ]
+
+
 def compose_review_body(packet: ReviewPacket, *, is_simulated: bool) -> str:
     """Everything the quotation maker needs, including what was excluded.
 
@@ -260,6 +279,7 @@ def compose_review_body(packet: ReviewPacket, *, is_simulated: bool) -> str:
         f"Validation: {'VALID' if packet.validation.is_valid else 'INVALID'}",
         f"Clarification sent: {'yes' if packet.clarification_sent else 'no'}",
         "",
+        *_check_block(packet),
         "SHIPMENT",
         "-" * 60,
         _shipment_block(packet.record),
