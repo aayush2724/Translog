@@ -872,11 +872,19 @@ def request_summary(session: LiveSession, request: LiveRequest) -> Json:
         # the General Cargo rule would have held it. None unless it applies.
         "goods_type_auto": _goods_type_auto(request),
         "manual_review_notes": list(request.manual_review_notes),
+        # Weight/size combinations a person should check against the client's
+        # email before quoting. Warnings only: they never block the request.
+        "cargo_warnings": cargo_warnings(request),
         "waiting_replies": len(request.waiting_replies),
         "late_messages": len(request.late_messages),
         "awaiting_decision": request.awaiting_quotation_decision,
         "settled": request.is_settled,
     }
+
+
+def cargo_warnings(request: LiveRequest) -> list[str]:
+    """The plausibility warnings on this request's shipment, as the operator reads them."""
+    return [issue.message for issue in request.validation.warnings]
 
 
 def request_detail(session: LiveSession, request: LiveRequest) -> Json:
@@ -912,6 +920,7 @@ def request_detail(session: LiveSession, request: LiveRequest) -> Json:
             "note": request.resolution_note,
         },
         "validation": validation_json(request.validation),
+        "cargo_warnings": cargo_warnings(request),
         "clarification": None
         if clarification is None
         else {
