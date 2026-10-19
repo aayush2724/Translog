@@ -253,6 +253,15 @@ loads the search page itself every `TRANSLOG_WEBCARGO__KEEPALIVE_INTERVAL_SECOND
 page is the login page the worker parks at once (no client search is lost),
 and the email above goes out.
 
+**Build fails at `pip install` (hash mismatch, JSONDecodeError, timeout).**
+Both Dockerfiles retry the whole install up to three times, 15 s apart, because
+Railway's builder has twice received a download cut short (2026-10-17, -19); the
+log shows `pip install failed (attempt N of 3)`. A build that still fails after
+three attempts is a real problem (a bad pin, PyPI down): read the error. When
+re-deploying after a failed build, use **Deploy latest commit** (or
+`railway redeploy --service <name> --from-source`) — Redeploy on the previous
+successful deployment rebuilds *that* deployment's older commit.
+
 **Graceful stops.** Railway sends SIGTERM; the entrypoint forwards it to the
 Python worker, RQ finishes or requeues the current job, closes Chromium and
 releases the lock within `drainingSeconds` (200). A redeploy of the worker
