@@ -1021,7 +1021,9 @@ function sectionApproval(detail) {
       pill("NOTHING SENT YET", "amber")),
     el("div", { class: "card-body" },
       simBanner({ simulated: approval.simulated, banner: approval.banner }),
-      el("p", { class: "card-sub" }, `The full review packet was emailed to ${approval.review_sent_to}. Approving sends the quotation to the client; declining sends nothing.`),
+      /* Nothing has gone out yet: the review packet is sent by the decision
+         itself (pipeline/quotation.py), for an approval and a decline alike. */
+      el("p", { class: "card-sub" }, `Nothing has been emailed yet. Approving sends the quotation to the client; declining sends nothing to the client. Either way, the full review packet goes to ${approval.review_sent_to} when you decide.`),
       el("div", { class: "approval-grid" },
         el("div", null,
           el("h3", null, "Shipment"),
