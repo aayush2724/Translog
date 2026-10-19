@@ -22,6 +22,11 @@ from translog_quote.domain.validation.model import (
     ValidationRuleId,
     ValidationSeverity,
 )
+from translog_quote.domain.validation.plausibility import (
+    DEFAULT_LIMITS,
+    PlausibilityLimits,
+    plausibility_warnings,
+)
 
 if TYPE_CHECKING:
     from datetime import date
@@ -232,11 +237,21 @@ _RULES = (
 )
 
 
-def validate_shipment(record: ShipmentRecord, *, today: date | None = None) -> ValidationResult:
+def validate_shipment(
+    record: ShipmentRecord,
+    *,
+    today: date | None = None,
+    plausibility: PlausibilityLimits = DEFAULT_LIMITS,
+) -> ValidationResult:
     """Run every rule against ``record`` and report every finding.
 
     ``today`` enables VR-13 (a shipment date must not be in the past). Omitted,
     the rule is skipped and the result is exactly what it was before VR-13.
+
+    The cargo plausibility rules run last and only ever add WARNINGs (weight
+    that cannot fit the stated size, a piece too large for any freighter door):
+    they never change ``is_valid``, so they never block or reword a request.
+    ``plausibility`` overrides their documented limits.
 
     Pure: no I/O, no model call, no mutation of ``record``. Calling this twice on
     an unchanged record and the same ``today`` always returns an equal result.
@@ -244,4 +259,4 @@ def validate_shipment(record: ShipmentRecord, *, today: date | None = None) -> V
     findings = [rule(record) for rule in _RULES]
     findings.append(_check_ship_date_not_past(record, today))  # VR-13, date-dependent
     issues = tuple(issue for issue in findings if issue is not None)
-    return ValidationResult(issues=issues)
+    return ValidationResult(issues=issues + plausibility_warnings(record, limits=plausibility))
