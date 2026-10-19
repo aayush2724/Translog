@@ -316,6 +316,29 @@ check("the quotation gate offers approve and decline, both gated on the name", (
   eq(buttons.every((b) => !b.disabled), true, "both enabled once named");
 });
 
+check("the approval card never claims the review packet was already emailed", () => {
+  /* The review packet is sent by the decision itself (approve or decline), so
+     while the card waits for a decision nothing has gone out. */
+  const t = load();
+  const text = t.sectionApproval({
+    is_enquiry: true,
+    shipment: [{ label: "Origin", value: "Delhi (DEL)" }],
+    decision: null,
+    approval: {
+      reference: "R-1", simulated: false, banner: null,
+      review_sent_to: "approvals@translog.example", carrier: "Finnair (Finnair)",
+      service: "General Cargo", transit: "32h 20m", price: "41310 Rs", reason: "cheapest",
+      excluded: [],
+    },
+  }).textContent;
+
+  eq(/Nothing has been emailed yet/.test(text), true, "says nothing has gone out");
+  eq(/was emailed to/.test(text), false, "no claim that the packet was already sent");
+  eq(/review packet goes to approvals@translog\.example when you decide/.test(text), true,
+    "says where the packet goes, and when");
+  eq(/declining sends nothing to the client/.test(text), true, "a decline sends the client nothing");
+});
+
 check("the approval card states the candidate-set scope so 'fastest' is not read as global", () => {
   /* H5: the selected rate is the fastest of the set WebCargo returned, which is
      a price-truncated 'lowest rates' list. The card must say so and show the
