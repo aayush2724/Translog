@@ -21,6 +21,7 @@ it is not a Goods Type.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 #: cargo_type phrases that qualify as General Cargo, AFTER normalisation
@@ -160,6 +161,45 @@ def hold_reasons(
     if words:
         reasons.append(f'the commodity mentions special handling ({", ".join(words)})')
     return tuple(reasons)
+
+
+#: Wording by which a client declares dangerous goods, matched on whole words of
+#: the normalised commodity and cargo type. Explicit declarations only, so a
+#: plain "batteries" (special handling, already held) is not called DG here.
+_DG_PHRASES: tuple[tuple[str, str], ...] = (
+    ("dangerous goods", "dangerous goods"),
+    ("dg", "DG"),
+    ("hazardous", "hazardous"),
+    ("haz", "hazardous"),
+    ("hazmat", "hazmat"),
+    ("imo", "IMO"),
+)
+_UN_NUMBER = re.compile(r"\bun ?(\d{4})\b")
+_DG_CLASS = re.compile(r"\bclass ([1-9])\b")
+
+
+def dangerous_goods_declared(commodity: str | None, cargo_type: str | None) -> tuple[str, ...]:
+    """What, in the client's own wording, declares this cargo dangerous goods.
+
+    Empty when nothing does. Used to stop General Cargo being picked for cargo
+    the client has declared hazardous without an explicit confirmation (live:
+    "dangerous goods, lithium ion batteries ... UN3481, Class 9" was searched as
+    General Cargo on 2026-10-20 with no warning). "non hazardous" / "non haz"
+    are the opposite declaration and never count.
+    """
+    found: list[str] = []
+    for text in (commodity, cargo_type):
+        tokens = _tokens(text)
+        for index in range(len(tokens)):
+            negated = index > 0 and tokens[index - 1] == "non"
+            for phrase, label in _DG_PHRASES:
+                words = phrase.split()
+                if tokens[index : index + len(words)] == words and not negated:
+                    found.append(label)
+        flat = _normalise(text)
+        found.extend(f"UN{number}" for number in _UN_NUMBER.findall(flat))
+        found.extend(f"Class {number}" for number in _DG_CLASS.findall(flat))
+    return tuple(dict.fromkeys(found))
 
 
 def only_option(catalog: tuple[str, ...], general_cargo_label: str) -> str | None:

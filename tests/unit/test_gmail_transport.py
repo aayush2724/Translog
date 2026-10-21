@@ -19,7 +19,12 @@ from translog_quote.adapters.email.gmail import (
     GOOGLE_TOKEN_URL,
     _NotFound,
 )
-from translog_quote.errors import ContractViolation, PermanentFailure, TransientFailure
+from translog_quote.errors import (
+    ContractViolation,
+    GmailAuthorizationRevoked,
+    PermanentFailure,
+    TransientFailure,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -132,6 +137,27 @@ def test_a_rejected_refresh_is_permanent_and_leaks_no_credential(tmp_path: Path)
     text = str(excinfo.value)
     assert REFRESH_TOKEN not in text
     assert CLIENT_SECRET not in text
+
+
+def test_a_revoked_grant_says_the_mailbox_needs_re_authorising(tmp_path: Path) -> None:
+    """invalid_grant never clears by retrying, so it is its own class: the desk
+    names the mailbox and says it needs a new consent (live, 2026-10-20)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "invalid_grant"})
+
+    with pytest.raises(GmailAuthorizationRevoked):
+        transport_with(tmp_path, handler).get_json("profile")
+
+
+def test_a_token_endpoint_outage_is_not_called_a_revoked_grant(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": "backend_error"})
+
+    with pytest.raises(PermanentFailure) as excinfo:
+        transport_with(tmp_path, handler).get_json("profile")
+
+    assert not isinstance(excinfo.value, GmailAuthorizationRevoked)
 
 
 def test_a_401_buys_exactly_one_refresh_and_one_retry(tmp_path: Path) -> None:

@@ -499,6 +499,9 @@ class LiveSession:
             audit=self.audit,
             sink=self._sink,
             clock=self._clock,
+            # A place the client must name more precisely is asked in the same
+            # draft as anything else missing, not a round later.
+            place_check=self._unresolved_places,
         )
         self._gate = bootstrap.build_recorded_approval()
         self._quotation: QuotationStage = bootstrap.build_quotation_stage(
@@ -818,8 +821,8 @@ class LiveSession:
         """Release one held draft on a named person's authority.
 
         The email leaves here — through the existing send-only Gmail sink, from
-        the server. This is the one and only path out of NEEDS_INFO, and it has
-        no default for `by`.
+        the server. This is the only path out of NEEDS_INFO that sends anything
+        (``close_clarification`` sends nothing), and it has no default for `by`.
 
         ``request_id`` names *which* draft. It is not optional in practice: the
         browser always sends the request the operator was looking at, and
@@ -840,6 +843,37 @@ class LiveSession:
         request.state = stored.state if stored else RequestState.CLARIFICATION_SENT
         request.clarification_sent_by = who
         bootstrap.commit_request(self._working, self._durable, request.request_id)
+
+    def close_clarification(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
+        """Close a request without sending its clarification draft.
+
+        For a draft that should not go out at all — an enquiry for a service we
+        do not quote, a duplicate of a request already being answered. Before
+        this the draft's only exit was Approve, so such a request sat in Active
+        until someone mailed the client a question that made no sense.
+
+        NEEDS_INFO -> RESOLVED, nothing sent, by a named person with an optional
+        note — the same record a resolved manual review keeps. Committed
+        durably (request and thread), so a restart does not re-read the enquiry
+        and draft the same question again. A later client reply is recorded
+        without a model call, as for any resolved request.
+        """
+        who = by.strip()
+        if not who:
+            raise LiveSequenceError("A request can only be closed by a named person.")
+        request = self._awaiting_clarification(request_id)
+        self._router.close_clarification(request.request_id, by=who, note=note)
+
+        stored = self._working.get_request(request.request_id)
+        bootstrap.commit_request(self._working, self._durable, request.request_id)
+        request.state = RequestState.RESOLVED
+        request.clarification = None
+        if stored is not None:
+            request.resolved_by = stored.resolved_by
+            request.resolved_at = stored.resolved_at
+            request.resolution_note = stored.resolution_note
+            request.settled_at = stored.settled_at
+        return request
 
     def decide(
         self,
@@ -1183,7 +1217,9 @@ class LiveSession:
         )
         return request
 
-    def decide_goods_type(self, request_id: str, *, goods_type: str, by: str) -> None:
+    def decide_goods_type(
+        self, request_id: str, *, goods_type: str, by: str, confirm_general_cargo: bool = False
+    ) -> None:
         """Record an operator's Goods Type pick for a held request.
 
         Takes the operator identity exactly the way ``decide`` does — a named
@@ -1193,8 +1229,17 @@ class LiveSession:
         facts, so a later poll enqueues under it (auditing source=operator, by)
         and a restart applies it without asking again — unless the record has
         since changed, when it is discarded.
+
+        General Cargo for cargo the client has declared dangerous goods ("DG",
+        a UN number, "Class 9", "hazardous") is refused unless the operator
+        confirms it explicitly (``confirm_general_cargo``): a DG shipment priced
+        as General Cargo is the wrong product and the wrong price.
         """
-        from translog_quote.domain.goods_type import effective_catalog, record_fingerprint
+        from translog_quote.domain.goods_type import (
+            dangerous_goods_declared,
+            effective_catalog,
+            record_fingerprint,
+        )
 
         who = by.strip()
         if not who:
@@ -1208,6 +1253,13 @@ class LiveSession:
                 f"{goods_type!r} is not a Goods Type an operator may pick for this desk."
             )
         record = request.record
+        declared = dangerous_goods_declared(record.commodity, record.cargo_type)
+        if goods_type == goods.general_cargo_label and declared and not confirm_general_cargo:
+            raise LiveSequenceError(
+                "The client declared this cargo as dangerous goods "
+                f"({', '.join(declared)}). Pick a dangerous-goods Goods Type, or confirm "
+                "explicitly that General Cargo is correct."
+            )
         fingerprint = record_fingerprint(
             record.commodity or "", record.cargo_type, record.is_chemical
         )
@@ -1249,6 +1301,20 @@ class LiveSession:
             list(effective_catalog(goods.catalog, goods.general_cargo_label)) if configured else []
         )
         return options, configured
+
+    @property
+    def mailbox_address(self) -> str | None:
+        """The Gmail address this session reads, so a failing poll can name the
+        mailbox on the desk rather than a bare "reconnecting"."""
+        if self.account is not None:
+            return self.account.address
+        return self._settings.gmail.test_address or None
+
+    @property
+    def general_cargo_label(self) -> str:
+        """The configured General Cargo label, so the hold card can tell when the
+        operator is about to pick it for cargo the client declared dangerous."""
+        return self._settings.goods_type.general_cargo_label
 
     def _clear_goods_type_pick(self, request_id: str) -> None:
         """Drop a persisted pick (a record change invalidated it), so it does not

@@ -522,3 +522,101 @@ def test_a_restart_before_approval_redrafts_once_and_durable_stays_clean(
     restored = reborn.requests[request_id]
     assert restored.clarification is not None
     assert restored.state is RequestState.NEEDS_INFO
+
+
+# --- one draft, not two: a place is asked alongside whatever else is missing ------
+
+
+def _missing_dims(origin: str, destination: str) -> ExtractionResult:
+    return _complete(origin, destination).model_copy(
+        update={"dimensions_in": ExtractedValue[CargoDimensions].not_stated()}
+    )
+
+
+def test_a_missing_field_and_an_unresolvable_place_are_asked_in_one_draft(
+    browser: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live 2026-10-20: "3 pallets ... 1.8 CBM, Mumbai to Dubai" asked for the
+    dimensions, and only after the client answered, for the Dubai airport. The
+    place is now asked in the first draft, and cleared so the answer fills it."""
+    spy = QueueSpy()
+    _install_queue(monkeypatch, spy)
+    audit = _RecordingAudit()
+    session = _session(
+        browser,
+        source=_Source((_email("<a@x>", "Mumbai to Dubai", 0),)),
+        extractor=_ScriptedExtractor(_missing_dims("Mumbai, India", "Dubai, UAE")),
+        sink=CollectingEmailSink(),
+        audit=audit,
+    )
+
+    session.poll()
+
+    held = _held(session)
+    asked = {u.field: u for u in held.clarification.unresolved}  # type: ignore[union-attr]
+    assert FieldName.DIMENSIONS_IN in asked
+    assert FieldName.DESTINATION in asked
+    assert asked[FieldName.DESTINATION].reason is UnresolvedReason.AMBIGUOUS
+    assert "Dubai, UAE" in asked[FieldName.DESTINATION].detail
+    saved = session._working.get_request(held.request_id)  # noqa: SLF001
+    assert saved is not None
+    assert saved.record.destination is None, "cleared, so the client's airport fills it"
+    assert saved.record.origin == "Mumbai, India", "a resolvable place is left alone"
+    assert audit.events.count(AuditEventType.LOCATION_UNRESOLVED) == 1
+    assert audit.events.count(AuditEventType.CLARIFICATION_DRAFTED) == 1
+    assert spy.enqueued == []
+
+
+def test_one_reply_answering_both_goes_straight_to_the_search(
+    browser: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = QueueSpy()
+    _install_queue(monkeypatch, spy)
+    audit = _RecordingAudit()
+    enquiry = _email("<enq@x>", "Mumbai to Dubai", 0)
+    reply = _email("<rep@x>", "Re: Mumbai to Dubai", 5, in_reply_to="<enq@x>")
+    answer = ExtractionResult(
+        destination=ExtractedValue[str].stated("Dubai (DXB)"),
+        dimensions_in=ExtractedValue[CargoDimensions].stated(DIMS),
+    )
+    sink = CollectingEmailSink()
+    session = _session(
+        browser,
+        source=_Source((enquiry,), (enquiry, reply)),
+        extractor=_ScriptedExtractor(_missing_dims("Mumbai, India", "Dubai, UAE"), answer),
+        sink=sink,
+        audit=audit,
+    )
+
+    session.poll()
+    held = _held(session)
+    session.approve_clarification(by=APPROVER, request_id=held.request_id)
+    session.poll()
+
+    request = session.requests[held.request_id]
+    assert request.record.destination == "Dubai (DXB)", "a fill, not a conflict"
+    assert request.clarification is None
+    assert audit.events.count(AuditEventType.CLARIFICATION_DRAFTED) == 1, "no second round"
+    assert len(spy.enqueued) == 1
+
+
+def test_a_draft_with_resolvable_places_asks_only_what_is_missing(
+    browser: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = QueueSpy()
+    _install_queue(monkeypatch, spy)
+    audit = _RecordingAudit()
+    session = _session(
+        browser,
+        source=_Source((_email("<a@x>", "Delhi to Singapore", 0),)),
+        extractor=_ScriptedExtractor(_missing_dims("Delhi (DEL)", "Singapore (SIN)")),
+        sink=CollectingEmailSink(),
+        audit=audit,
+    )
+
+    session.poll()
+
+    held = _held(session)
+    assert {u.field for u in held.clarification.unresolved} == {FieldName.DIMENSIONS_IN}  # type: ignore[union-attr]
+    assert AuditEventType.LOCATION_UNRESOLVED not in audit.events
+    assert held.record.destination == "Singapore (SIN)"

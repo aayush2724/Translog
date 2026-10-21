@@ -526,6 +526,7 @@ def test_the_live_surfaces_are_closed_whitelists() -> None:
     assert set(_LIVE_ACTIONS) == {
         "poll",
         "clarification/approve",
+        "clarification/close",
         "quotation/decide",
         "goods-type/decide",
         "manual-review/resolve",
