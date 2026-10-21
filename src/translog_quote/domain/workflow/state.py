@@ -42,9 +42,9 @@ class RequestState(StrEnum):
     MAKER_REJECTED = "maker_rejected"
     FAILED = "failed"
     MANUAL_REVIEW = "manual_review"
-    # A manual-review request an operator has settled. The only way out of
-    # MANUAL_REVIEW, so every hand-over has a defined end rather than sitting
-    # in the Active list forever. Sends nothing.
+    # A request an operator has settled by hand: a manual review marked done, or
+    # a clarification draft closed without sending. Either way it has a defined
+    # end rather than sitting in the Active list forever. Sends nothing.
     RESOLVED = "resolved"
 
 
@@ -86,7 +86,10 @@ TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
             RequestState.MANUAL_REVIEW,
         }
     ),
-    RequestState.NEEDS_INFO: frozenset({RequestState.CLARIFICATION_SENT}),
+    # Two exits, both a named person's: send the draft, or close the request
+    # without sending it (a draft that should not go out — an out-of-scope or
+    # duplicate enquiry — would otherwise hold the request in Active forever).
+    RequestState.NEEDS_INFO: frozenset({RequestState.CLARIFICATION_SENT, RequestState.RESOLVED}),
     # The one loop in scope. A request may traverse it any number of times while
     # information is still missing.
     RequestState.CLARIFICATION_SENT: frozenset(

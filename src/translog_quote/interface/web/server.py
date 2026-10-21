@@ -201,6 +201,8 @@ def _live_decide_goods_type(
         request_id,
         goods_type=str(body.get("goods_type", "")),
         by=str(body.get("by", "")),
+        # Only a literal JSON true confirms General Cargo for declared DG cargo.
+        confirm_general_cargo=body.get("confirm_general_cargo") is True,
     )
 
 
@@ -221,11 +223,28 @@ def _live_resolve_manual_review(
     )
 
 
+def _live_close_clarification(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Close a request without sending its clarification: NEEDS_INFO -> RESOLVED.
+
+    Names the request and the operator (`by`), with an optional `note`. The
+    session refuses an unnamed operator and any request with no draft held;
+    it sends nothing."""
+    request_id = _str_or_none(body.get("request_id"))
+    if request_id is None:
+        raise LiveSequenceError("Closing a request must name the request it applies to.")
+    session.close_clarification(
+        request_id, by=str(body.get("by", "")), note=str(body.get("note", "") or "")
+    )
+
+
 _LIVE_ACTIONS: dict[
     str, Callable[[LiveSession | MultiAccountSession, dict[str, object]], None]
 ] = {
     "poll": _live_poll,
     "clarification/approve": _live_approve_clarification,
+    "clarification/close": _live_close_clarification,
     "quotation/decide": _live_decide,
     "goods-type/decide": _live_decide_goods_type,
     "manual-review/resolve": _live_resolve_manual_review,

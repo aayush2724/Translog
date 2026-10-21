@@ -18,12 +18,14 @@ from translog_quote.config import Settings, load_settings
 from translog_quote.config.settings import is_valid_account_id
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Sequence
     from pathlib import Path
 
     from translog_quote.config import GmailAccount
+    from translog_quote.domain.clarification import UnresolvedPlace
     from translog_quote.domain.conversation import CorrelationPolicy
     from translog_quote.domain.email import RawEmail
+    from translog_quote.domain.shipment import ShipmentRecord
     from translog_quote.pipeline import (
         ClarificationWorkflow,
         InboundRouter,
@@ -218,6 +220,7 @@ def build_inbound_router(
     audit: AuditSink | None = None,
     sink: EmailSink | None = None,
     clock: ClockPort | None = None,
+    place_check: Callable[[ShipmentRecord], Sequence[UnresolvedPlace]] | None = None,
 ) -> InboundRouter:
     """Correlation plus the clarification loop, over **one shared store**.
 
@@ -238,7 +241,13 @@ def build_inbound_router(
     return InboundRouter(
         policy=build_correlation_policy(),
         workflow=build_clarification_workflow(
-            settings, store=shared, extractor=extractor, audit=audit, sink=sink, clock=clock
+            settings,
+            store=shared,
+            extractor=extractor,
+            audit=audit,
+            sink=sink,
+            clock=clock,
+            place_check=place_check,
         ),
         store=shared,
         new_request_id=new_request_id,
@@ -585,6 +594,7 @@ def build_clarification_workflow(
     extractor: ExtractionPort | None = None,
     audit: AuditSink | None = None,
     clock: ClockPort | None = None,
+    place_check: Callable[[ShipmentRecord], Sequence[UnresolvedPlace]] | None = None,
 ) -> ClarificationWorkflow:
     """The clarification loop, wired to live extraction unless told otherwise.
 
@@ -604,6 +614,7 @@ def build_clarification_workflow(
         # is a record of when things actually happened.
         clock=clock or build_fixed_clock(),
         audit=audit,
+        place_check=place_check,
     )
 
 

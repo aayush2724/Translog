@@ -242,6 +242,11 @@ class InboundRouter:
         """
         return self._workflow.approve_clarification(request_id, by=by)
 
+    def close_clarification(self, request_id: str, *, by: str, note: str = "") -> None:
+        """Close a request without sending its held draft. A pass-through, like
+        ``approve``: the decision is the named person's, not the router's."""
+        self._workflow.close_clarification(request_id, by=by, note=note)
+
     def _record(self, request_id: str, message_id: str) -> None:
         """Append this message to the request's thread.
 

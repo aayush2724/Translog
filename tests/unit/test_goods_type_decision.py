@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from translog_quote.domain.goods_type import (
     catalog_configured,
+    dangerous_goods_declared,
     decide_goods_type,
     effective_catalog,
     record_fingerprint,
@@ -184,3 +185,32 @@ def test_hold_reasons_say_why_the_rule_would_hold() -> None:
         )
         == ()
     )
+
+
+# --- dangerous goods declared in the client's own words ---------------------------
+
+
+def test_the_live_lithium_declaration_is_dangerous_goods() -> None:
+    assert dangerous_goods_declared(
+        "lithium ion batteries (UN3481, packed with equipment)",
+        "dangerous goods, lithium ion batteries packed with equipment, UN3481, Class 9",
+    ) == ("UN3481", "dangerous goods", "Class 9")
+
+
+def test_explicit_dg_wordings_are_recognised() -> None:
+    assert dangerous_goods_declared("paint", "hazardous") == ("hazardous",)
+    assert dangerous_goods_declared("DG cargo", None) == ("DG",)
+    assert dangerous_goods_declared("solvent, hazmat", "class 3") == ("hazmat", "Class 3")
+    assert dangerous_goods_declared("resin UN 1866", "IMO") == ("UN1866", "IMO")
+
+
+def test_non_hazardous_and_plain_cargo_are_not_dangerous_goods() -> None:
+    for commodity, cargo_type in (
+        ("garments", "General Cargo"),
+        ("machine parts", "non-hazardous"),
+        ("machine parts", "Non Haz"),
+        ("books", "general cargo (non hazardous)"),
+        ("lithium batteries", None),  # special handling, held by the rule, not declared DG
+        ("first class seats", "general cargo"),
+    ):
+        assert dangerous_goods_declared(commodity, cargo_type) == (), (commodity, cargo_type)
