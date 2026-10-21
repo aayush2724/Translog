@@ -262,3 +262,60 @@ def test_the_r1002_clarification_reply_fills_exactly_the_stated_fields() -> None
     # Fields the reply never mentioned are carried over untouched.
     assert merged.origin == "Ahmedabad"
     assert merged.weight_kg == 500.0
+
+
+# --- a description restated in other words is the same answer --------------------
+
+
+def _with(**fields: object) -> ShipmentRecord:
+    return _blank_record().model_copy(update=fields)
+
+
+def test_a_restated_commodity_is_not_a_conflict_and_keeps_the_fuller_wording() -> None:
+    """Live 2026-10-20 (P5): the reply's "lithium ion batteries packed with
+    equipment" was raised as a conflict with the enquiry's "lithium ion
+    batteries (UN3481, packed with equipment)", and the client was asked to
+    pick between two wordings of the same thing."""
+    existing = _with(commodity="lithium ion batteries (UN3481, packed with equipment)")
+
+    result = merge_shipment(
+        existing, ExtractedFields(commodity="lithium ion batteries packed with equipment")
+    )
+
+    assert result.conflicts == ()
+    assert result.record.commodity == "lithium ion batteries (UN3481, packed with equipment)"
+    assert FieldName.COMMODITY in result.unchanged
+
+
+def test_a_reply_adding_detail_to_the_commodity_keeps_the_detail() -> None:
+    result = merge_shipment(
+        _with(commodity="batteries"), ExtractedFields(commodity="Lithium-ion batteries, UN3481")
+    )
+
+    assert result.conflicts == ()
+    assert result.record.commodity == "Lithium-ion batteries, UN3481"
+    assert FieldName.COMMODITY in result.changed
+
+
+def test_a_negated_description_is_still_a_conflict() -> None:
+    for before, after in (
+        ("hazardous chemicals", "non hazardous chemicals"),
+        ("hazardous", "non-hazardous"),
+        ("chemical", "not chemical"),
+    ):
+        result = merge_shipment(_with(cargo_type=before), ExtractedFields(cargo_type=after))
+        assert [c.field for c in result.conflicts] == [FieldName.CARGO_TYPE], (before, after)
+        assert result.record.cargo_type == before
+
+
+def test_a_genuinely_different_commodity_is_still_a_conflict() -> None:
+    result = merge_shipment(_with(commodity="garments"), ExtractedFields(commodity="shoes"))
+
+    assert [c.field for c in result.conflicts] == [FieldName.COMMODITY]
+    assert result.record.commodity == "garments"
+
+
+def test_places_are_not_folded_like_descriptions() -> None:
+    result = merge_shipment(_with(origin="Mumbai"), ExtractedFields(origin="Navi Mumbai"))
+
+    assert [c.field for c in result.conflicts] == [FieldName.ORIGIN]

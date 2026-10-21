@@ -9,6 +9,7 @@ the surrounding infrastructure or a contract is broken.
 from translog_quote.errors.taxonomy import (
     ContractViolation,
     ExtractionUnavailable,
+    GmailAuthorizationRevoked,
     IllegalTransition,
     OutboundUnavailable,
     PermanentFailure,
@@ -22,6 +23,7 @@ from translog_quote.errors.taxonomy import (
 __all__ = [
     "ContractViolation",
     "ExtractionUnavailable",
+    "GmailAuthorizationRevoked",
     "IllegalTransition",
     "OutboundUnavailable",
     "PermanentFailure",

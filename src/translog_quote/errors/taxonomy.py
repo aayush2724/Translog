@@ -20,6 +20,16 @@ class PermanentFailure(TranslogError):
     """
 
 
+class GmailAuthorizationRevoked(PermanentFailure):
+    """Google rejected a mailbox's stored credential (e.g. ``invalid_grant``).
+
+    It never recovers by retrying: the mailbox stays unread until someone runs
+    the consent again for it. A class of its own so the desk can say exactly
+    that — which mailbox, and that it needs re-authorising — instead of a
+    generic "reconnecting" that suggests it will come back by itself.
+    """
+
+
 class WebCargoSessionLost(PermanentFailure):
     """The persistent WebCargo session no longer reaches the authenticated app.
 

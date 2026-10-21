@@ -62,7 +62,7 @@ from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 from translog_quote.pipeline.state_machine import StateMachine
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from translog_quote.domain.clarification import ClarificationMessage, UnresolvedPlace
     from translog_quote.domain.email import RawEmail
@@ -221,12 +221,18 @@ class ClarificationWorkflow:
         clock: ClockPort,
         audit: AuditSink | None = None,
         max_rounds: int = DEFAULT_MAX_ROUNDS,
+        place_check: Callable[[ShipmentRecord], Sequence[UnresolvedPlace]] | None = None,
     ) -> None:
         self._extractor = extractor
         self._sink = sink
         self._store = store
         self._clock = clock
         self._audit = audit
+        # The stated origin/destination that cannot be resolved to an airport
+        # without guessing. Optional: the caller that owns the airport resolver
+        # supplies it, so a place the client must name more precisely is asked
+        # in the SAME draft as anything else missing, not a round later.
+        self._place_check = place_check
         self._machine = StateMachine()
         self._max_rounds = max_rounds
         self._rounds: dict[str, int] = {}
@@ -514,6 +520,7 @@ class ClarificationWorkflow:
             )
 
         clarification: ClarificationMessage | None = None
+        asked_places: frozenset[str] = frozenset()
         if not futile and not analysis.is_stuck:
             if over_budget and analysis.needs_clarification:
                 # The reply did not complete the shipment and the clarification
@@ -534,6 +541,9 @@ class ClarificationWorkflow:
                     },
                 )
             else:
+                analysis, asked_places = self._with_unresolved_places(
+                    request_id, merge.record, analysis
+                )
                 state, clarification = self._decide(request_id, state, email, analysis)
 
         # A question asking the client which of two values they gave is correct
@@ -550,6 +560,10 @@ class ClarificationWorkflow:
                 for u in clarification.unresolved
                 if u.reason is UnresolvedReason.CONFLICT
             }
+            # A place asked about in this same draft is cleared for the same
+            # reason: the client's airport fills it rather than conflicting with
+            # the wording we could not resolve.
+            asked_to_choose |= asked_places
             if asked_to_choose:
                 saved_record = merge.record.model_copy(update=dict.fromkeys(asked_to_choose))
 
@@ -614,6 +628,46 @@ class ClarificationWorkflow:
         return tuple(escalated)
 
     # ------------------------------------------------------------- decision --
+
+    def _with_unresolved_places(
+        self, request_id: str, record: ShipmentRecord, analysis: UnresolvedAnalysis
+    ) -> tuple[UnresolvedAnalysis, frozenset[str]]:
+        """Fold a stated-but-unresolvable origin/destination into a draft that is
+        being written anyway.
+
+        The airport check used to run only once a request had validated, so an
+        enquiry missing, say, its dimensions and naming "Dubai" (DXB or DWC) got
+        two separate questions a round apart (live, 2026-10-20). When a draft is
+        going out regardless, the place is asked in the same one. Returns the
+        widened analysis and the place fields asked, which the caller clears in
+        the saved record so the client's airport fills them. A request with
+        nothing else missing is unchanged: it validates, and the rate-search
+        step asks about the place exactly as before.
+        """
+        if self._place_check is None or not analysis.needs_clarification:
+            return analysis, frozenset()
+        already = {u.field for u in analysis.unresolved}
+        places = [p for p in self._place_check(record) if p.field not in already]
+        if not places:
+            return analysis, frozenset()
+        extra = tuple(
+            UnresolvedField(
+                field=place.field,
+                reason=UnresolvedReason.AMBIGUOUS,
+                question=location_question(
+                    place.field, place.stated, same_as_other_end=place.same_as_other_end
+                ),
+                detail=place.stated,
+            )
+            for place in places
+        )
+        self._emit(
+            request_id,
+            AuditEventType.LOCATION_UNRESOLVED,
+            {"fields": [p.field.value for p in places], "stated": [p.stated for p in places]},
+        )
+        widened = analysis.model_copy(update={"unresolved": (*analysis.unresolved, *extra)})
+        return widened, frozenset(p.field.value for p in places)
 
     def _decide(
         self,
@@ -878,7 +932,8 @@ class ClarificationWorkflow:
         return held.message if held else None
 
     def approve_clarification(self, request_id: str, *, by: str) -> Approved:
-        """A person approved the draft. The only path out of NEEDS_INFO.
+        """A person approved the draft. The only path out of NEEDS_INFO that
+        sends anything (the other, ``close_clarification``, sends nothing).
 
         This is the business control the stakeholder asked for: the system
         drafts and shows; a human decides. There is no timeout into approval and
@@ -936,6 +991,43 @@ class ClarificationWorkflow:
         )
         self._store.save_request(stored.model_copy(update={"state": state, "asked_about": asked}))
         return approval
+
+    def close_clarification(self, request_id: str, *, by: str, note: str = "") -> None:
+        """A person closed the request instead of sending its draft.
+
+        The other exit from NEEDS_INFO (NEEDS_INFO -> RESOLVED): for a draft that
+        must not go out — an enquiry for a service we do not quote, a duplicate
+        of one already answered. The draft is discarded, nothing is sent, and
+        who closed it (with the optional note) is kept on the request and in the
+        audit, exactly like a resolved manual review.
+        """
+        if request_id not in self._pending:
+            raise IllegalTransition(f"no clarification draft is awaiting approval for {request_id}")
+        stored = self._store.get_request(request_id)
+        if stored is None:  # pragma: no cover - a draft implies a stored request
+            raise IllegalTransition(f"no request {request_id} to close")
+
+        now = self._clock.now()
+        text = note.strip() or None
+        state = self._advance(request_id, stored.state, RequestState.RESOLVED)
+        del self._pending[request_id]
+        self._emit(
+            request_id,
+            AuditEventType.CLARIFICATION_CLOSED,
+            {"by": by, "note": text or ""},
+        )
+        self._store.save_request(
+            stored.model_copy(
+                update={
+                    "state": state,
+                    "resolved_by": by,
+                    "resolved_at": now,
+                    "resolution_note": text,
+                    # Closing IS settling: the same instant starts the History window.
+                    "settled_at": now,
+                }
+            )
+        )
 
     # -------------------------------------------------------------- helpers --
 
