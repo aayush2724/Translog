@@ -127,6 +127,10 @@ class MultiAccountSession:
         # Same configuration for every account, so any session answers.
         return next(iter(self.sessions.values())).goods_type_hold_options()
 
+    @property
+    def general_cargo_label(self) -> str:
+        return next(iter(self.sessions.values())).general_cargo_label
+
     def start_demonstration(self) -> None:
         for session in self.sessions.values():
             session.start_demonstration()
@@ -209,11 +213,18 @@ class MultiAccountSession:
             request_id, option=option, rate_ref=rate_ref, client_note=client_note
         )
 
-    def decide_goods_type(self, request_id: str, *, goods_type: str, by: str) -> None:
-        self._owner(request_id).decide_goods_type(request_id, goods_type=goods_type, by=by)
+    def decide_goods_type(
+        self, request_id: str, *, goods_type: str, by: str, confirm_general_cargo: bool = False
+    ) -> None:
+        self._owner(request_id).decide_goods_type(
+            request_id, goods_type=goods_type, by=by, confirm_general_cargo=confirm_general_cargo
+        )
 
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
         return self._owner(request_id).resolve_manual_review(request_id, by=by, note=note)
+
+    def close_clarification(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
+        return self._owner(request_id).close_clarification(request_id, by=by, note=note)
 
     def close(self) -> None:
         """Release every account session's pooled connections."""

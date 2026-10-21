@@ -17,6 +17,10 @@ Three rules, applied independently per field:
        chosen. The merged record keeps the existing value untouched — recording a
        conflict is not the same as resolving one, and no resolution policy is
        invented here (that is a human or a later, explicit decision).
+       One exception, for the free-text descriptions only (commodity, cargo
+       type): a wording that merely restates the other — every word of one in
+       the other, no negation among the extra words — is the same answer, not a
+       disagreement, and the fuller wording is kept (``_restated``).
 
 A fourth case is not one of the three business rules but follows directly from
 BR-8: if the new extraction says nothing about a field (``None``), the existing
@@ -26,6 +30,8 @@ bury the two or three fields that actually changed.
 """
 
 from __future__ import annotations
+
+import re
 
 from pydantic import BaseModel, ConfigDict
 
@@ -43,6 +49,44 @@ span ``str``, ``float``, ``int``, ``bool`` and two value types, and no single
 narrower alias reads better than the field-specific types already declared on
 ``ShipmentRecord`` and ``ExtractedFields`` themselves.
 """
+
+
+#: Free-text descriptions where a client restating the same thing in other words
+#: ("lithium ion batteries (UN3481, packed with equipment)", then "lithium ion
+#: batteries packed with equipment") is not a disagreement. Places, numbers,
+#: dates, booleans and addresses are deliberately not here: a different word in
+#: a place or an address is a different place.
+_DESCRIPTIVE_FIELDS = frozenset({FieldName.COMMODITY, FieldName.CARGO_TYPE})
+
+#: Words whose presence in the extra wording turns a restatement into a real
+#: change of meaning ("hazardous" vs "non hazardous", "chemical" vs "not chemical").
+#: Hyphenated forms ("non-hazardous") are single words already, so they never
+#: look like a subset of the plain form.
+_NEGATIONS = frozenset({"no", "non", "not", "without", "nil"})
+
+_WORD = re.compile(r"[0-9a-z]+(?:-[0-9a-z]+)*")
+
+
+def _words(text: str) -> frozenset[str]:
+    return frozenset(_WORD.findall(text.casefold()))
+
+
+def _restated(existing: str, incoming: str) -> str | None:
+    """The more detailed of two descriptions when one only restates the other.
+
+    One wording restates the other when all its words appear in the other,
+    punctuation and brackets aside, and the extra words carry no negation.
+    Returns the fuller wording (so nothing the client said is dropped), or
+    ``None`` when they genuinely differ.
+    """
+    old, new = _words(existing), _words(incoming)
+    if not old or not new:
+        return None
+    if new <= old and not (old - new) & _NEGATIONS:
+        return existing
+    if old <= new and not (new - old) & _NEGATIONS:
+        return incoming
+    return None
 
 
 def _same_value(existing: object, incoming: object) -> bool:
@@ -80,7 +124,8 @@ class MergeResult(BaseModel):
 
     record: ShipmentRecord
     changed: tuple[FieldName, ...] = ()
-    """Fields that went from missing to present."""
+    """Fields that went from missing to present, or a description the client
+    restated in fuller words (see ``_restated``)."""
 
     unchanged: tuple[FieldName, ...] = ()
     """Fields where the new extraction confirmed the existing value exactly."""
@@ -117,6 +162,19 @@ def merge_shipment(existing: ShipmentRecord, incoming: ExtractedFields) -> Merge
             changed.append(field)
         elif _same_value(existing_value, new_value):
             unchanged.append(field)
+        elif (
+            field in _DESCRIPTIVE_FIELDS
+            and isinstance(existing_value, str)
+            and isinstance(new_value, str)
+            and (fuller := _restated(existing_value, new_value)) is not None
+        ):
+            # The client said the same thing in other words. Not a conflict to
+            # ask them about; the fuller wording is kept so no detail is lost.
+            if fuller is existing_value:
+                unchanged.append(field)
+            else:
+                updates[field.value] = fuller
+                changed.append(field)
         else:
             conflicts.append(
                 FieldConflict(field=field, existing_value=existing_value, new_value=new_value)
