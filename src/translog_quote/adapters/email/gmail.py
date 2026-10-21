@@ -47,7 +47,12 @@ from translog_quote.adapters.extraction.transport import (
     _parse_retry_after,
 )
 from translog_quote.domain.email import RawEmail
-from translog_quote.errors import ContractViolation, PermanentFailure, TransientFailure
+from translog_quote.errors import (
+    ContractViolation,
+    GmailAuthorizationRevoked,
+    PermanentFailure,
+    TransientFailure,
+)
 from translog_quote.observability import get_logger
 
 if TYPE_CHECKING:
@@ -357,8 +362,12 @@ class HttpxGmailTransport:
 
         if response.status_code != 200:
             # The OAuth error *code* (e.g. invalid_grant) is diagnostic and
-            # safe; nothing else from the exchange is repeated anywhere.
-            raise PermanentFailure(
+            # safe; nothing else from the exchange is repeated anywhere. A 400
+            # or 401 is Google refusing the stored grant itself (revoked or
+            # expired): only a new consent brings the mailbox back, so it is
+            # raised as such and the desk can say so.
+            revoked = response.status_code in (400, 401)
+            raise (GmailAuthorizationRevoked if revoked else PermanentFailure)(
                 f"Gmail token refresh was rejected ({response.status_code}: "
                 f"{_oauth_error_code(response)}). Re-run the gmail-auth consent command."
             )

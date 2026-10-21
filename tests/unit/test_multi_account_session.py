@@ -198,7 +198,9 @@ def test_approve_and_goods_type_route_to_the_owning_account(
         monkeypatch.setattr(
             sess,
             "decide_goods_type",
-            lambda request_id, *, goods_type, by, _a=account_id: seen.__setitem__("goods", _a),
+            lambda request_id, *, goods_type, by, confirm_general_cargo=False, _a=account_id: (
+                seen.__setitem__("goods", _a)
+            ),
         )
 
     ms.approve_clarification(by="op", request_id="alpha:R-2")
@@ -236,6 +238,43 @@ def test_one_accounts_failed_poll_does_not_stop_the_others(
     assert polled == ["beta"]  # beta still polled
     assert ms.sessions["alpha"].last_poll_error == "RuntimeError"
     assert ms.last_poll_error == "RuntimeError"  # aggregated
+
+
+def test_a_revoked_mailbox_is_named_and_flagged_for_re_authorising(tmp_path: Path) -> None:
+    """Live 2026-10-20: account-a's grant was revoked and the desk only showed
+    an amber "Reconnecting" with "Retrying automatically" — which mailbox, and
+    that it would never retry its way back, were nowhere on screen."""
+    from translog_quote.errors import GmailAuthorizationRevoked
+
+    settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
+    ms = MultiAccountSession.build(settings)
+
+    def revoked() -> None:
+        raise GmailAuthorizationRevoked("Gmail token refresh was rejected (400: invalid_grant).")
+
+    ms.sessions["alpha"].poll = revoked  # type: ignore[method-assign]
+    ms.sessions["beta"].poll = lambda: None  # type: ignore[method-assign]
+    ms.poll()
+
+    problems = live_serialize.snapshot(ms)["poll"]["mailbox_problems"]  # type: ignore[index]
+    assert problems == [{"account": "alpha", "address": "alpha@example.com", "needs_reauth": True}]
+
+
+def test_a_transient_poll_failure_is_named_but_not_flagged_for_re_authorising(
+    tmp_path: Path,
+) -> None:
+    settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
+    ms = MultiAccountSession.build(settings)
+
+    def flaky() -> None:
+        raise RuntimeError("timed out")
+
+    ms.sessions["alpha"].poll = lambda: None  # type: ignore[method-assign]
+    ms.sessions["beta"].poll = flaky  # type: ignore[method-assign]
+    ms.poll()
+
+    problems = live_serialize.snapshot(ms)["poll"]["mailbox_problems"]  # type: ignore[index]
+    assert problems == [{"account": "beta", "address": "beta@example.com", "needs_reauth": False}]
 
 
 # --- unified snapshot -----------------------------------------------------------

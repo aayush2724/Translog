@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from translog_quote.domain.goods_type import dangerous_goods_declared
 from translog_quote.domain.quotation import NOTE_MAX_CHARS, SIMULATED_RATE_NOTICE
 from translog_quote.domain.rates import RateStrategy, rate_options
 from translog_quote.domain.rates.offers import offer_for, other_offers
@@ -771,6 +772,12 @@ def _goods_type_hold(session: LiveSession, request: LiveRequest) -> Json | None:
         "cargo_type": request.record.cargo_type,
         "is_chemical": request.record.is_chemical,
         "msds": _msds_note(request.record.msds_attached),
+        # The client's own words declaring dangerous goods, if any. General Cargo
+        # is refused for such cargo unless the operator confirms it explicitly.
+        "dangerous_goods": list(
+            dangerous_goods_declared(request.record.commodity, request.record.cargo_type)
+        ),
+        "general_cargo_label": session.general_cargo_label,
         "catalog": options,
         "catalog_configured": configured,
     }
@@ -918,6 +925,16 @@ def request_detail(session: LiveSession, request: LiveRequest) -> Json:
             "by": request.resolved_by,
             "at": request.resolved_at.isoformat() if request.resolved_at else None,
             "note": request.resolution_note,
+            # Which hand settled it: a clarification closed without sending, or a
+            # manual review marked done. Read from the request's own audit, so the
+            # card is titled for what actually happened.
+            "kind": "clarification_closed"
+            if any(
+                event.request_id == request.request_id
+                and event.event is AuditEventType.CLARIFICATION_CLOSED
+                for event in session.audit.events
+            )
+            else "manual_review",
         },
         "validation": validation_json(request.validation),
         "cargo_warnings": cargo_warnings(request),
@@ -1129,7 +1146,25 @@ def snapshot(
             # running", and the error is a class name — never provider detail.
             "last_checked_at": session.last_poll_at.isoformat() if session.last_poll_at else None,
             "error": session.last_poll_error,
+            "mailbox_problems": [_mailbox_problem(None, session)]
+            if session.last_poll_error
+            else [],
         },
+    }
+
+
+#: Poll errors that never clear by retrying: the mailbox's stored Google grant
+#: was refused, and only a new consent brings it back.
+_REAUTH_ERRORS = frozenset({"GmailAuthorizationRevoked"})
+
+
+def _mailbox_problem(account: str | None, session: LiveSession) -> Json:
+    """One mailbox whose last poll failed: which, and whether a person must
+    re-authorise it (it will not come back by itself) or it is retrying."""
+    return {
+        "account": account,
+        "address": session.mailbox_address,
+        "needs_reauth": session.last_poll_error in _REAUTH_ERRORS,
     }
 
 
@@ -1237,5 +1272,12 @@ def _multi_snapshot(
             "unrecognised": sum(1 for row in active_rows if not row["is_enquiry"]),
             "last_checked_at": session.last_poll_at.isoformat() if session.last_poll_at else None,
             "error": poll_error,
+            # Every account whose last poll failed, by mailbox, so the desk sees
+            # WHICH inbox is not being read and whether it needs re-authorising.
+            "mailbox_problems": [
+                _mailbox_problem(account_id, sess)
+                for account_id, sess in session.sessions.items()
+                if sess.last_poll_error
+            ],
         },
     }

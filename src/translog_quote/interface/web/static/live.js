@@ -400,13 +400,21 @@ function renderLiveIndicator() {
   if (!ui.snap) return;
   const poll = ui.snap.poll;
   const failing = Boolean(poll.error);
+  /* A revoked mailbox grant is not "reconnecting": it stays down until someone
+     re-authorises it, so the label says so and names the mailbox. */
+  const problems = poll.mailbox_problems || [];
+  const revoked = problems.filter((p) => p.needs_reauth);
+  const named = (list) => list.map((p) => p.address || p.account || "a mailbox").join(", ");
   indicator.className = failing ? "live live-stalled" : "live";
-  document.getElementById("live-label").textContent = failing ? "Reconnecting" : "Live";
+  document.getElementById("live-label").textContent =
+    revoked.length ? "Mailbox down" : failing ? "Reconnecting" : "Live";
   const checked = fmtStamp(poll.last_checked_at);
   indicator.setAttribute(
     "title",
-    failing
-      ? "The mailbox could not be reached on the last attempt. Retrying automatically."
+    revoked.length
+      ? `Not reading ${named(revoked)}: Google revoked its access. It will not recover until it is re-authorised.`
+      : failing
+      ? `${problems.length ? named(problems) : "The mailbox"} could not be reached on the last attempt. Retrying automatically.`
       : checked
         ? `Mailbox last checked ${checked}`
         : "Watching the mailbox"
@@ -461,8 +469,13 @@ function renderDashboard() {
      its own heading and reads better without a second one above it. */
   document.getElementById("page-head").hidden = !snap.requests.length;
 
+  /* A mailbox that stopped being read is the one fault an empty or quiet desk
+     hides, so it is said at the top of the page, not only in a tooltip. */
+  const mailboxDown = mailboxDownBanner(snap.poll);
+
   if (!snap.requests.length) {
-    holder.replaceChildren(emptyState(), ...(historySection ? [historySection] : []));
+    holder.replaceChildren(
+      ...(mailboxDown ? [mailboxDown] : []), emptyState(), ...(historySection ? [historySection] : []));
     return;
   }
 
@@ -480,13 +493,27 @@ function renderDashboard() {
     el("h2", { class: "group-head" }, `Active (${enquiries.length})`),
     el("div", { class: "request-list" }, ...enquiries.map(requestCard)));
 
-  const groups = [activeSection];
+  const groups = mailboxDown ? [mailboxDown, activeSection] : [activeSection];
 
   if (historySection) {
     groups.push(historySection);
   }
 
   holder.replaceChildren(...groups);
+}
+
+/* One banner for every mailbox whose Google access was revoked. Null when none
+   is: a transient read failure is left to the header badge, which retries. */
+function mailboxDownBanner(poll) {
+  const revoked = ((poll && poll.mailbox_problems) || []).filter((p) => p.needs_reauth);
+  if (!revoked.length) return null;
+  const names = revoked.map((p) => p.address || p.account || "a mailbox").join(", ");
+  return el("div", { class: "banner banner-red mailbox-down" },
+    `⚠ Not reading ${names} — Google revoked its access`,
+    el("span", { class: "sub" },
+      "Enquiries sent to this mailbox are not reaching the desk, and it will not recover " +
+      "on its own. It needs re-authorising by an administrator (Gmail consent for this " +
+      "mailbox, then redeploy)."));
 }
 
 /* History, folded by default and kept the way the operator left it: the fold is
@@ -785,9 +812,26 @@ function sectionClarification(detail) {
     const approve = button("Approve & send to client", "approve",
       () => post("clarification/approve", { by: ui.approver }, "Sending clarification…"),
       !canDecide());
+    /* The other way out: a draft that must not go out at all (a service we do
+       not quote, a duplicate enquiry). Without it the only exit was Approve, so
+       such a request sat in Active until someone mailed a pointless question. */
+    const closeNote = el("textarea", {
+      class: "resolution-input",
+      rows: "2",
+      placeholder: "Why it is closed (optional)",
+      "aria-label": "Why it is closed (optional)",
+      onFocus: () => { ui.editing = true; },
+      onBlur: () => { ui.editing = false; },
+    });
+    const close = button("Close without sending", "decline",
+      () => post("clarification/close", { by: ui.approver, note: closeNote.value || "" },
+        "Closing request…"),
+      !canDecide());
     children.push(
-      el("div", { class: "decision-actions" }, approverField(approve), approve),
-      el("p", { class: "action-note" }, "Sends a real email from the Translog mailbox. Nothing is sent until you click, and a name is required.")
+      el("div", { class: "decision-actions" }, approverField(approve, close), approve),
+      el("p", { class: "action-note" }, "Sends a real email from the Translog mailbox. Nothing is sent until you click, and a name is required."),
+      el("div", { class: "decision-actions" }, closeNote, close),
+      el("p", { class: "action-note" }, "Closes the request and moves it to History. Nothing is sent to the client.")
     );
   } else if (clar.sent_by) {
     children.push(el("div", { class: "banner banner-green" }, "✓ Clarification sent to the client", el("span", { class: "sub" }, `Approved by ${clar.sent_by}.`)));
@@ -820,8 +864,19 @@ function goodsTypeHoldCard(detail) {
   }
   const select = el("select", { class: "gt-select", "aria-label": "WebCargo Goods Type" },
     ...hold.catalog.map((label) => el("option", { value: label }, label)));
+  /* The client declared this cargo dangerous goods. General Cargo is the wrong
+     product and the wrong price for it, so the server refuses that pick unless
+     this box is ticked — the warning says why, in the client's own words. */
+  const declared = hold.dangerous_goods || [];
+  const confirm = declared.length
+    ? el("input", { type: "checkbox", class: "gt-confirm", "aria-label": "Confirm General Cargo" })
+    : null;
   const use = button("Use this goods type", "approve",
-    () => post("goods-type/decide", { goods_type: select.value, by: ui.approver }, "Recording goods type…"),
+    () => post("goods-type/decide", {
+      goods_type: select.value,
+      by: ui.approver,
+      confirm_general_cargo: Boolean(confirm && confirm.checked),
+    }, "Recording goods type…"),
     !canDecide());
   return card(
     [el("h2", null, "Goods type — operator decision"), pill("HELD", "amber")],
@@ -830,7 +885,18 @@ function goodsTypeHoldCard(detail) {
       "matches this cargo — the client's free-text commodity is the description, " +
       "not the Goods Type."),
     facts,
+    declared.length
+      ? el("div", { class: "banner banner-red" },
+          `The client declared dangerous goods: ${declared.join(", ")}`,
+          el("span", { class: "sub" },
+            `Pick a dangerous-goods Goods Type. ${hold.general_cargo_label || "General Cargo"} ` +
+            "is refused for this cargo unless you confirm below that it is correct."))
+      : null,
     el("div", { class: "decision-actions" }, approverField(use), select, use),
+    confirm
+      ? el("label", { class: "action-note" }, confirm,
+          ` I have checked: ${hold.general_cargo_label || "General Cargo"} is correct for this cargo.`)
+      : null,
     el("p", { class: "action-note" }, "Nothing is searched until you pick. A name is required."));
 }
 
@@ -960,10 +1026,11 @@ function sectionManualReview(detail) {
   /* Settled by an operator: say who, when and why, and nothing else to do. */
   if (state === "resolved" && detail.resolution) {
     const resolution = detail.resolution;
+    const closed = resolution.kind === "clarification_closed";
     return card(
-      [el("h2", null, "Manual review"), pill("RESOLVED", "gray")],
+      [el("h2", null, closed ? "Closed without sending" : "Manual review"), pill("RESOLVED", "gray")],
       el("p", null,
-        `Resolved by ${resolution.by || "an operator"}` +
+        `${closed ? "Closed" : "Resolved"} by ${resolution.by || "an operator"}` +
         (resolution.at ? ` at ${fmtStamp(resolution.at)}` : "") + "."),
       resolution.note ? el("p", { class: "resolution-note" }, resolution.note) : null,
       reasons);

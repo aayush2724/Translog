@@ -551,6 +551,7 @@ td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: t
 .banner-green { background: var(--success-soft); border: 1px solid var(--success-border); color: var(--success-ink); }
 .banner-blue { background: var(--teal-soft); border: 1px solid #bcd9d4; color: var(--teal-ink); }
 .banner-amber { background: var(--amber-soft); border: 1px solid var(--amber-border); color: var(--amber-ink); }
+.banner-red { background: var(--danger-soft); border: 1px solid #e6c4be; color: var(--danger-ink); }
 
 .banner .sub { font-weight: 400; color: var(--muted); font-size: 0.84rem; }
 

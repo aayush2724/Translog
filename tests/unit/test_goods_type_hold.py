@@ -361,3 +361,95 @@ def test_a_requests_record_written_before_this_change_loads() -> None:
     assert loaded.operator_goods_type is None
     assert loaded.operator_goods_type_fingerprint is None
     assert loaded.operator_goods_type_by is None
+
+
+# --- General Cargo for cargo the client declared dangerous goods ----------------
+
+
+_DG_CARGO_TYPE = "dangerous goods, lithium ion batteries packed with equipment, UN3481, Class 9"
+
+
+def _held_as_declared_dg(
+    session: LiveSession,
+) -> str:
+    """Drive to the hold, then give the record the client's DG declaration (live
+    2026-10-20, P5), as the reply that stated it would have."""
+    _drive_to_validated(session)
+    request = _only(session)
+    request.record = request.record.model_copy(update={"cargo_type": _DG_CARGO_TYPE})
+    return request.request_id
+
+
+def test_general_cargo_for_declared_dangerous_goods_is_refused_without_confirmation(
+    sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = QueueSpy()
+    _install_queue(monkeypatch, spy)
+    _forbid_demo_provider(monkeypatch)
+    session = _build_session(_hold_settings(), sink)
+    request_id = _held_as_declared_dg(session)
+
+    declared = r"dangerous goods \(dangerous goods, UN3481, Class 9\)"
+    with pytest.raises(LiveSequenceError, match=declared):
+        session.decide_goods_type(request_id, goods_type="0000 - General Cargo", by="Dana")
+
+    assert session.requests[request_id].awaiting_goods_type is True, "still held"
+    session.poll()
+    assert spy.enqueued == [], "nothing searched as General Cargo"
+
+
+def test_general_cargo_for_declared_dangerous_goods_goes_through_when_confirmed(
+    sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_queue(monkeypatch, QueueSpy())
+    _forbid_demo_provider(monkeypatch)
+    session = _build_session(_hold_settings(), sink)
+    request_id = _held_as_declared_dg(session)
+
+    session.decide_goods_type(
+        request_id, goods_type="0000 - General Cargo", by="Dana", confirm_general_cargo=True
+    )
+
+    assert session.requests[request_id].operator_goods_type == "0000 - General Cargo"
+
+
+def test_another_label_for_declared_dangerous_goods_needs_no_confirmation(
+    sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_queue(monkeypatch, QueueSpy())
+    _forbid_demo_provider(monkeypatch)
+    session = _build_session(_hold_settings(), sink)
+    request_id = _held_as_declared_dg(session)
+
+    session.decide_goods_type(request_id, goods_type="1234 - Machinery", by="Dana")
+
+    assert session.requests[request_id].operator_goods_type == "1234 - Machinery"
+
+
+def test_general_cargo_for_undeclared_cargo_needs_no_confirmation(
+    sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_queue(monkeypatch, QueueSpy())
+    _forbid_demo_provider(monkeypatch)
+    session = _build_session(_hold_settings(), sink)
+    _drive_to_validated(session)
+    request = _only(session)
+
+    session.decide_goods_type(request.request_id, goods_type="0000 - General Cargo", by="Dana")
+
+    assert request.operator_goods_type == "0000 - General Cargo"
+
+
+def test_the_hold_names_the_clients_dangerous_goods_declaration(
+    sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_queue(monkeypatch, QueueSpy())
+    _forbid_demo_provider(monkeypatch)
+    session = _build_session(_hold_settings(), sink)
+    _held_as_declared_dg(session)
+
+    hold = live_serialize.request_detail(session, _only(session))["goods_type_hold"]
+
+    assert hold is not None
+    assert hold["dangerous_goods"] == ["dangerous goods", "UN3481", "Class 9"]
+    assert hold["general_cargo_label"] == "0000 - General Cargo"

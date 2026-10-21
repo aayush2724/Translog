@@ -115,7 +115,7 @@ function load(fetchStub) {
     "\n;globalThis.__t = { ui, canDecide, sectionClarification, sectionApproval," +
     " renderDashboard, renderTimeline, render, post, sectionRates, refresh," +
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview," +
-    " sectionShipment, sectionMerged, formatPrice, sectionQuotation," +
+    " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
     " syncApprover: () => syncApprover && syncApprover()," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
@@ -1133,6 +1133,109 @@ check("resolve: a resolved request shows who, when and why, with nothing left to
   eq(/Resolved by Aayush/.test(text), true, "who resolved it");
   eq(/Priced by phone\./.test(text), true, "the note");
   eq(section.find(isButton), null, "no action left");
+});
+
+/* The other way out of a held draft: close it without sending anything. */
+check("close: a held draft offers Close without sending, gated on a name, posting name and note", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ requests: [] }) });
+  });
+  const section = t.sectionClarification(awaitingClarification());
+  const close = section.find((n) => isButton(n) && /Close without sending/.test(n.textContent));
+  eq(close !== null, true, "a close action is offered beside approve");
+  eq(close.disabled, true, "disabled until a name is typed");
+
+  section.find(isInput).fire("input", { target: { value: "Aayush" } });
+  section.find(isTextarea).value = "Sea freight, not quoted.";
+  eq(close.disabled, false, "the same name field enables it");
+  close.fire("click");
+
+  eq(calls.length, 1, "one request");
+  eq(calls[0].url, "/api/live/clarification/close", "endpoint");
+  eq(calls[0].body.by, "Aayush", "closer name in the body");
+  eq(calls[0].body.note, "Sea freight, not quoted.", "the optional note in the body");
+  eq(/Nothing is sent to the client/.test(section.textContent), true, "says nothing is sent");
+});
+
+check("close: a closed draft's card says it was closed, not resolved from manual review", () => {
+  const t = load();
+  const section = t.sectionManualReview({
+    status: { state: "resolved" },
+    manual_review_notes: [],
+    resolution: { by: "Aayush", at: null, note: "Duplicate enquiry.", kind: "clarification_closed" },
+  });
+  const text = section.textContent;
+  eq(/Closed without sending/.test(text), true, "titled for what happened");
+  eq(/Closed by Aayush/.test(text), true, "who closed it");
+  eq(/Manual review/.test(text), false, "not called a manual review");
+  eq(/Duplicate enquiry\./.test(text), true, "the note");
+});
+
+/* Declared dangerous goods: warn in the client's words, and send the explicit
+   General Cargo confirmation the server requires. */
+function dgHold(dangerous) {
+  return {
+    goods_type_hold: {
+      commodity: "lithium ion batteries (UN3481, packed with equipment)",
+      cargo_type: "dangerous goods, UN3481, Class 9",
+      is_chemical: false,
+      catalog_configured: true,
+      catalog: ["0000 - General Cargo", "9000 - DG"],
+      general_cargo_label: "0000 - General Cargo",
+      dangerous_goods: dangerous,
+    },
+  };
+}
+const isCheckbox = (n) => n.tagName === "input" && n.attrs && n.attrs.type === "checkbox";
+
+check("dg: a declared-DG hold warns and sends the confirmation box's state", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ requests: [] }) });
+  });
+  const section = t.sectionRates(dgHold(["dangerous goods", "UN3481", "Class 9"]));
+  const text = section.textContent;
+  eq(/declared dangerous goods: dangerous goods, UN3481, Class 9/.test(text), true, "names the declaration");
+  eq(/0000 - General Cargo is refused for this cargo unless you confirm/.test(text), true, "says what is refused");
+  const box = section.find(isCheckbox);
+  eq(box !== null, true, "a confirmation box is offered");
+
+  section.find(isInput).fire("input", { target: { value: "Aayush" } });
+  const use = section.find((n) => isButton(n) && /Use this goods type/.test(n.textContent));
+  use.fire("click");
+  eq(calls[0].url, "/api/live/goods-type/decide", "endpoint");
+  eq(calls[0].body.confirm_general_cargo, false, "unticked box sends false");
+});
+
+check("dg: an ordinary hold has no warning and no confirmation box", () => {
+  const t = load();
+  const section = t.sectionRates(dgHold([]));
+  eq(/dangerous goods:/.test(section.textContent), false, "no warning");
+  eq(section.find(isCheckbox), null, "no box");
+});
+
+/* A revoked mailbox grant is named at the top of the desk, not hidden behind a
+   "Reconnecting" badge that suggests it will come back by itself. */
+check("mailbox: a revoked grant gets a red banner naming the mailbox", () => {
+  const t = load();
+  const banner = t.mailboxDownBanner({
+    mailbox_problems: [{ account: "account-a", address: "aks446611@gmail.com", needs_reauth: true }],
+  });
+  eq(banner !== null, true, "a banner");
+  eq(/Not reading aks446611@gmail\.com/.test(banner.textContent), true, "names the mailbox");
+  eq(/will not recover on its own/.test(banner.textContent), true, "says it needs a person");
+  eq(/banner-red/.test(banner.className), true, "red");
+});
+
+check("mailbox: a transient failure or a healthy poll gets no banner", () => {
+  const t = load();
+  eq(t.mailboxDownBanner({ mailbox_problems: [
+    { account: "account-b", address: "b@example.com", needs_reauth: false }] }), null, "transient");
+  eq(t.mailboxDownBanner({ mailbox_problems: [] }), null, "healthy");
+  eq(t.mailboxDownBanner({}), null, "an older server without the field");
 });
 
 check("resolve: the manual-review next step points at resolving it", () => {
