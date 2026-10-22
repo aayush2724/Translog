@@ -39,3 +39,6 @@ evaluation/ground_truth.json
 
 # Personal documentation
 docs/ai/
+
+# Render is retired; Railway (deploy/railway/) is the only deployment.
+render.yaml
