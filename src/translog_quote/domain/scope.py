@@ -1,0 +1,68 @@
+"""Whether a first-contact enquiry is for a mode this desk does not quote.
+
+The desk quotes AIR freight: rates come from WebCargo's air search. An ocean
+enquiry used to go through the air pipeline unchanged (live, 2026-10-20: "1 x
+20ft FCL, Nhava Sheva to Jebel Ali" was asked for carton dimensions and
+airports, and "12 tonnes" became 12,000,000 kg). Nothing here can price it, so
+the caller hands such an enquiry to a person instead of clarifying or searching.
+
+Deterministic and conservative: an email that names sea freight AND anything air
+("air freight", "by air", "airport", an AWB) is left alone — the desk can still
+quote the air part, and a person sees the request either way.
+
+Pure: it reads the subject and body and returns fixed labels, never the client's
+own text, so the result is safe to put in an audit event.
+"""
+
+from __future__ import annotations
+
+import re
+
+#: (label, pattern) — a sea-freight term, by the label recorded in the audit.
+_SEA_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("sea freight", re.compile(r"\bsea[\s-]*freight\b")),
+    ("ocean freight", re.compile(r"\bocean[\s-]*freight\b")),
+    ("by sea", re.compile(r"\bby\s+sea\b")),
+    ("FCL", re.compile(r"\bfcl\b")),
+    ("LCL", re.compile(r"\blcl\b")),
+    ("TEU", re.compile(r"\bteus?\b")),
+    (
+        "container size",
+        re.compile(
+            r"\b(?:20|40|45)\s*(?:ft|feet|foot|'|’)\s*"
+            r"(?:hc|hq|high[\s-]*cube|gp|dv|dry)?\s*(?:container|box|fcl)\b"
+            r"|\b(?:20|40|45)\s*(?:gp|hc|hq|dv)\b"
+        ),
+    ),
+    ("port to port", re.compile(r"\bport[\s-]+to[\s-]+port\b")),
+    ("vessel", re.compile(r"\bvessels?\b")),
+    ("bill of lading", re.compile(r"\bbill\s+of\s+lading\b")),
+)
+
+#: Anything that says the client wants (or also wants) air freight.
+_AIR_MARKER = re.compile(
+    r"\bair[\s-]*freight\b|\bairfreight\b|\bby\s+air\b|\bair[\s-]*cargo\b"
+    r"|\bair[\s-]*shipment\b|\bairports?\b|\bawb\b|\bair[\s-]*way[\s-]*bill\b"
+)
+
+
+def sea_freight_markers(subject: str, body: str) -> tuple[str, ...]:
+    """The sea-freight terms in this email, when it never mentions air.
+
+    Empty when the email is not a sea enquiry — no sea term, or an air term
+    alongside one. Labels are fixed strings in a stable order, never the
+    client's wording.
+    """
+    text = f"{subject}\n{body}".casefold()
+    if _AIR_MARKER.search(text):
+        return ()
+    return tuple(label for label, pattern in _SEA_MARKERS if pattern.search(text))
+
+
+def sea_freight_note(markers: tuple[str, ...]) -> str:
+    """The operator-facing reason for handing a sea enquiry to a person."""
+    return (
+        f"Sea-freight enquiry ({', '.join(markers)}). This desk quotes air freight "
+        "only: no clarification was drafted and no rate was searched. Reply to the "
+        "client yourself."
+    )

@@ -797,13 +797,15 @@ def _goods_type_auto(request: LiveRequest) -> Json | None:
 def _msds_note(msds_attached: bool | None) -> str | None:
     """The MSDS status in words for the operator judging a Goods Type hold.
 
-    ``False`` means the client explicitly answered "no MSDS" (whether the model
-    said so as ``STATED False`` or as a ``DENIED`` fix 1 carried to ``False``) —
-    the operator sees the shipment is a chemical with no MSDS on file."""
+    ``False`` means the client said no MSDS came with the enquiry (whether the
+    model said so as ``STATED False`` or as a ``DENIED`` fix 1 carried to
+    ``False``). That covers both "there is none" and "available on request", so
+    it reads "not attached", never "not available" — the operator sees there is
+    no MSDS on file, not a claim the client never made."""
     if msds_attached is True:
         return "attached"
     if msds_attached is False:
-        return "not available (client stated)"
+        return "not attached (client stated)"
     return None
 
 
