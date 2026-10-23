@@ -132,11 +132,12 @@ def test_the_hold_shows_the_cargo_facts_and_the_catalog(
 
 
 def test_msds_note_puts_a_client_stated_no_into_words() -> None:
-    """The operator sees WHY there is no MSDS on the hold card: an explicit
-    client "no" (however the model shaped it) reads as 'not available (client
-    stated)', an attached one as 'attached', and an unknown as nothing."""
+    """The operator sees that no MSDS is on file: a client "not attached"
+    (however the model shaped it) reads as 'not attached (client stated)', an
+    attached one as 'attached', and an unknown as nothing. Never "not
+    available": live 2026-10-23, "MSDS available" was shown that way."""
     assert live_serialize._msds_note(True) == "attached"
-    assert live_serialize._msds_note(False) == "not available (client stated)"
+    assert live_serialize._msds_note(False) == "not attached (client stated)"
     assert live_serialize._msds_note(None) is None
 
 

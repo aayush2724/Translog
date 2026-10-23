@@ -42,6 +42,7 @@ from translog_quote.domain.extraction import (
     to_extracted_fields,
 )
 from translog_quote.domain.quotation import Approved
+from translog_quote.domain.scope import sea_freight_markers, sea_freight_note
 from translog_quote.domain.shipment import (
     FieldName,
     RequestSource,
@@ -485,17 +486,20 @@ class ClarificationWorkflow:
             {"valid": validation.is_valid, "missing": len(validation.missing_fields)},
         )
 
-        # The client explicitly said there is no MSDS for a chemical shipment.
-        # It is a valid answer (VR-8 is satisfied), so the request proceeds — but
-        # the operator picking a Goods Type must see *why* there is no MSDS, so it
-        # is recorded here and surfaced on the hold card. Fires only on the turn
-        # the client states it, whether the model said STATED False or (wrongly)
-        # DENIED — fix 1 carries both to msds_attached=False.
+        # The client said no MSDS came with a chemical shipment. It is a valid
+        # answer (VR-8 is satisfied), so the request proceeds — but the operator
+        # picking a Goods Type must see that there is no MSDS on file, so it is
+        # recorded here and surfaced on the hold card. Fires only on the turn the
+        # client states it, whether the model said STATED False or (wrongly)
+        # DENIED — fix 1 carries both to msds_attached=False. That one value
+        # covers "there is none" AND "available on request" (live 2026-10-23:
+        # "MSDS available" was shown as "not available"), so it reads "not
+        # attached". The event keeps its old name for existing audit trails.
         if merge.record.is_chemical is True and _stated_no_msds(extraction):
             self._emit(
                 request_id,
                 AuditEventType.MSDS_UNAVAILABLE,
-                {"msds": "not available (client stated)"},
+                {"msds": "not attached (client stated)"},
             )
 
         analysis = identify_unresolved(validation, extraction, merge.conflicts)
@@ -519,9 +523,32 @@ class ClarificationWorkflow:
                 },
             )
 
+        # A first-contact enquiry for sea freight is out of scope: rates come
+        # from an air search, so clarifying it asks for carton sizes and
+        # airports the client cannot give, and searching it prices nonsense
+        # (live 2026-10-20: a 20ft FCL treated as air). Handed to a person with
+        # nothing drafted or searched. First contact only — a reply belongs to a
+        # thread the desk already accepted.
+        out_of_scope: tuple[str, ...] = ()
+        if existing is None and not futile and not analysis.is_stuck:
+            out_of_scope = sea_freight_markers(email.subject, email.body_text)
+            if out_of_scope:
+                notes = [sea_freight_note(out_of_scope)]
+                state = self._advance(request_id, state, RequestState.MANUAL_REVIEW)
+                self._emit(
+                    request_id,
+                    AuditEventType.MANUAL_REVIEW_ESCALATED,
+                    {
+                        "fields": [],
+                        "notes": notes,
+                        "reason": "out_of_scope_sea_freight",
+                        "markers": list(out_of_scope),
+                    },
+                )
+
         clarification: ClarificationMessage | None = None
         asked_places: frozenset[str] = frozenset()
-        if not futile and not analysis.is_stuck:
+        if not futile and not analysis.is_stuck and not out_of_scope:
             if over_budget and analysis.needs_clarification:
                 # The reply did not complete the shipment and the clarification
                 # budget is spent. Hand over — but name what is still open, so the

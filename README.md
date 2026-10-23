@@ -1,25 +1,21 @@
-# Translog Cargo Quotation Automation — Demo
+# Translog Cargo Quotation Desk
 
-An AI-assisted cargo quotation workflow, built as a **demonstration / proof of
-concept**. A client emails a shipment request; the system understands the email,
-asks for anything missing, searches for rates, selects the fastest eligible one,
-and stops so a human can approve before the quotation reaches the client.
+An AI-assisted air-freight quotation desk, **running live**. A client emails a
+shipment request to a monitored mailbox; the desk reads it, asks for anything
+missing, searches real WebCargo rates, recommends one, and stops so a person
+can approve before any quotation reaches the client.
 
-> **Status: the workflow runs end to end against real Gmail, on its own.**
-> A client emails a real mailbox; the server notices without being asked; Qwen
-> extracts it; deterministic validation finds what is missing; a person approves
-> a clarification that is really sent; the client's reply is detected, correlated
-> by RFC header chain and merged; rates are simulated and clearly labelled; a
-> person approves or declines; and only on approval does a quotation reach the
-> client. Drivable from the terminal, or from a browser where the only two
-> clicks in the whole flow are the two human gates.
+> **Status: in operation.** Two client mailboxes are read by the dashboard
+> service, rates come from a real signed-in WebCargo session driven by a
+> separate browser worker, and both run on Railway
+> ([`docs/railway-deployment.md`](docs/railway-deployment.md)). Every message to
+> a client — a clarification or a quotation — waits for a named person.
 >
-> Two things are still genuinely absent, and neither is faked: **the real
-> WebCargo integration** (no published contract) and **client ACCEPT / REJECT**
-> handling. See [What is not implemented](#what-is-not-implemented).
+> Still absent, and not faked: **client ACCEPT / REJECT** handling and pricing
+> of a **door-delivery leg** (handed to a person). **Sea freight** is out of
+> scope and handed to a person. See [What is not implemented](#what-is-not-implemented).
 >
-> 1,180 tests pass with no credentials configured; a model or a mailbox is
-> reached **only** when explicitly configured.
+> 2,391 tests; none needs a credential, a model or a mailbox.
 
 ---
 
@@ -30,64 +26,61 @@ Two human roles, and only two.
 **The client** communicates by email alone — no account, no portal, no
 authentication, and no contact with WebCargo.
 
-**The quotation maker** is the internal person who sees the extracted shipment,
-what is missing, clarification status, the WebCargo results and the recommended
-rate — then explicitly approves sending the quotation, and afterwards sees the
-client's acceptance or rejection.
+**The operator** works the desk: the internal person who sees the extracted
+shipment, what is missing, clarification status, the WebCargo results and the
+recommended rate — and explicitly approves every clarification and every
+quotation before it is sent.
 
-There is no client authentication, no client portal, and no customer account
-system in this proof of concept, and none is planned for it. The browser UI that
-exists is the quotation maker's own console — an internal operator view of the
-same workflow the terminal drives. It binds to localhost by default, and a
-deployed hostname has to be declared in `TRANSLOG_ALLOWED_HOSTS` before the
-server will accept a single state-changing request from it. No client ever
-sees it.
+The dashboard is the operator's console. It is protected by a dashboard token
+(`TRANSLOG_DASHBOARD_TOKEN`), and a deployed hostname has to be declared in
+`TRANSLOG_ALLOWED_HOSTS` before the server accepts a state-changing request from
+it. No client ever sees it.
 
 The AI has exactly one job: turning unstructured email into structured fields. It
-does not decide whether a shipment is valid, choose an airline, rank rates, approve
-quotations, send anything, or book cargo. Those are deterministic application logic
-or explicit human action.
+does not decide whether a shipment is valid, pick a goods type, choose an
+airline, rank rates, approve quotations, send anything, or book cargo. Those are
+deterministic application logic or explicit human action.
 
 ## The workflow
 
-Every step below is implemented and tested. The two marked otherwise are the
-only gaps.
-
 ```
-Client email  (real Gmail, read-only credential)
+Client email  (real Gmail, per-mailbox read-only credential, polled)
     ↓
-Qwen extraction  (live)
+scope check — not an enquiry (no shipment detail): ignored
+            — sea freight (FCL, container, port to port…): to a person
     ↓
-Canonical shipment
+LLM extraction  (OpenRouter)
+    ↓
+Canonical shipment — units converted (lb → kg, cm/mm → in), dates resolved
     ↓
 Deterministic validation
     │
-    ├── incomplete
+    ├── incomplete / ambiguous place / past date / conflicting values
     │       ↓
     │   clarification drafted   — deterministic wording, no model
     │       ↓
-    │   ┌───────────────────────────────┐
-    │   │  HUMAN GATE — named approval  │
-    │   └───────────────────────────────┘
+    │   ┌──────────────────────────────────────────────┐
+    │   │  HUMAN GATE — approve, or close without send │
+    │   └──────────────────────────────────────────────┘
     │       ↓
-    │   clarification sent  (real Gmail, send-only credential)
+    │   clarification sent  (real Gmail, per-mailbox send-only credential)
     │       ↓
-    │   client reply
+    │   client reply → RFC In-Reply-To / References correlation
     │       ↓
-    │   RFC In-Reply-To / References correlation
-    │       ↓
-    │   extraction + merge + re-validation
-    │
+    │   extraction + merge + re-validation   (one reminder for a non-answer,
+    │                                          then a person)
     └── valid
             ↓
-       rate search             — DemoRateProvider, SIMULATED and disclosed
-            ↓                    (real WebCargo: not implemented)
-       eligibility filtering
+       Goods Type — General Cargo by rule, otherwise held for the operator
+                    (declared dangerous goods need explicit confirmation)
             ↓
-       fastest eligible rate
+       rate search job  → Redis queue → browser worker → real WebCargo
             ↓
-       review packet emailed to the internal approver
+       eligibility filtering (every exclusion keeps its reason)
             ↓
+       recommended rate (fastest eligible; operator may pick cheapest or any
+       eligible rate)          — no eligible rate: "unable to quote" notice
+            ↓                  — door delivery: to a person for the door leg
        ┌───────────────────────────────────┐
        │  HUMAN GATE — approve or decline  │
        └───────────────────────────────────┘
@@ -101,10 +94,10 @@ Deterministic validation
 
 Neither can be bypassed, and neither has a default or a timeout.
 
-**Clarification.** A draft is held at `NEEDS_INFO`, and the transition table
-permits exactly one edge out of it: `CLARIFICATION_SENT`. Releasing it requires
-a named person, and the `CLARIFICATION_SENT` audit event is emitted only after
-the mail sink has accepted the message.
+**Clarification.** A draft is held at `NEEDS_INFO`. Releasing it requires a
+named person, and the `CLARIFICATION_SENT` audit event is emitted only after the
+mail sink has accepted the message. The operator may instead close the request
+without sending anything.
 
 **Quotation.** `ApprovalPort` is modelled as a *halt*, not a callback and not a
 timeout (BR-11). `Quotation` requires an `Approved` as a mandatory field, so
@@ -127,71 +120,70 @@ Everything in this list exists, is typed, and is covered by tests.
 |---|---|
 | Modular monolith, five layers, enforced by an import-layering test | `src/translog_quote/`, `tests/architecture/` |
 | Domain models — shipment, email, conversation, rates, quotation, decision, workflow | `domain/` |
-| Typed ports (interfaces only, no implementations) | `ports/` |
-| Request state machine — 12 states, transition table, enforcement | `domain/workflow/`, `pipeline/state_machine.py` |
-| Shipment normalization, merging across replies, conflict detection | `domain/shipment/` |
+| Request state machine — transition table and enforcement | `domain/workflow/`, `pipeline/state_machine.py` |
+| Shipment normalization, unit conversion, merging across replies, conflict detection | `domain/shipment/` |
 | Deterministic validation, all eleven business rules | `domain/validation/validator.py` |
 | Extraction contract — four-state fields, evidence, ambiguity, injection boundary | `domain/extraction/` |
-| OpenRouter / Qwen 3.7 Flash extraction adapter, bounded retries | `adapters/extraction/` |
-| **Clarification loop** — draft, hold, release on named approval | `pipeline/clarification_loop.py` |
-| **Clarification wording** — deterministic templates, no model | `domain/clarification/` |
+| OpenRouter extraction adapter, bounded retries | `adapters/extraction/` |
+| **Scope** — non-enquiries ignored; sea-freight enquiries handed to a person | `pipeline/clarification_loop.py`, `domain/scope.py` |
+| **Clarification loop** — draft, hold, release or close; one reminder for a non-answer | `pipeline/clarification_loop.py` |
+| **Place resolution** — an unresolvable city is asked about in the same draft | `adapters/routing/` |
 | **RFC header correlation** — In-Reply-To then References, refuses to guess | `domain/conversation/correlation.py` |
-| **Inbound routing** — place a message, then process it | `pipeline/inbound.py` |
-| **Gmail inbound** — one mailbox, `gmail.readonly`, GET-only transport | `adapters/email/gmail.py` |
-| **Gmail outbound** — `gmail.send`, POST to one endpoint, separate token | `adapters/email/gmail_send.py` |
-| **DemoRateProvider** — simulated rates priced from the shipment, flagged | `adapters/webcargo/demo.py` |
+| **Gmail, many mailboxes** — one read-only and one send-only grant per mailbox; a revoked grant shows a red banner | `adapters/email/`, `interface/web/multi_account_session.py` |
+| **Goods Type** — General Cargo by rule, otherwise an operator pick; declared DG guarded | `domain/goods_type.py` |
+| **WebCargo browser worker** — real rate search on a signed-in session, keep-alive, parks for sign-in | `adapters/webcargo/browser/`, `interface/worker/` |
+| **Job queue** — rate searches handed to the worker over Redis | `interface/jobs/` |
 | **Rate pipeline** — map, filter with reasons, rank, select one | `domain/rates/`, `pipeline/rate_search.py` |
 | **Quotation composition** — client copy and internal review packet, deterministic | `domain/quotation/compose.py` |
-| **Approval gates** — terminal prompt and browser-recorded decision | `adapters/approval/` |
-| **Quotation stage** — the only path from a selected rate to a client | `pipeline/quotation.py` |
-| **Durable state** — atomic JSON store, survives separate invocations | `adapters/store/json_file.py` |
+| **Approval gates** — browser-recorded named decision | `adapters/approval/` |
+| **Durable state** — Redis (production) or atomic JSON files (local) | `adapters/store/` |
 | **Audit trail** — append-only, persisted, drives the activity timeline | `pipeline/audit.py`, `interface/web/audit_log.py` |
-| **Terminal demos** — extraction, clarification, rates, and the full Gmail flow | `interface/demo/` |
-| **Web POC (scripted)** — the workflow over a fictional scenario, no credentials | `interface/web/`, `--` default |
-| **Web UI (live)** — the real Gmail workflow, driven from a browser | `interface/web/live_session.py`, `--live` |
-| **Automatic ingestion** — the server reads the mailbox on a timer; no control to press | `interface/web/live_poller.py` |
-| **Session scoping** — the cutoff is the moment the process starts, so an inbox full of history is out of scope without deleting or naming anything | `interface/web/demonstration.py` |
+| **Operator dashboard** — live desk, token sign-in, worker and mailbox health | `interface/web/` |
+| **Railway deployment** — web and worker images, entrypoints, sign-in (login) mode | `deploy/railway/` |
+| Simulated rate provider and terminal demos — local, credential-free | `adapters/webcargo/demo.py`, `interface/demo/` |
 
 ## What is not implemented
 
 Nothing in this list is stubbed, faked, or partially wired.
 
-| Not implemented | Why |
+| Not implemented | Why / what happens instead |
 |---|---|
-| **Real WebCargo rate search** | No published API contract, no confirmed authentication, and no verified transit-time source. `RealWebCargoAdapter` refuses with the reason rather than inventing one |
 | **Client ACCEPT / REJECT handling** | `ClientIntent` and the state edges exist; `read_client_intent` raises rather than guessing |
-| Database persistence | JSON files are the POC's durability. Not planned for the POC |
-| Frontend authentication, client portal, booking | Out of scope |
+| **Door-delivery leg pricing** | WebCargo prices airport to airport; a door request goes to a person with the airport rates attached |
+| **Sea / ocean freight** | Out of scope for an air desk; handed to a person with nothing drafted or searched |
+| **WebCargo API** | No published contract. The API adapter refuses; production uses the browser worker |
+| Frontend authentication beyond the dashboard token, client portal, booking | Out of scope |
 
-## Running the demos
+## Running it
 
-Both demos drive the same pipeline. Neither can send anything a person has not
-explicitly approved.
+### In production
 
-### Without any credentials
+Two Railway services — `translog-web` (dashboard + mailbox polling) and
+`translog-worker` (WebCargo browser) — sharing one Redis. Variables, secret
+bundle, volumes, the WebCargo sign-in on a container, and rollback:
+**[`docs/railway-deployment.md`](docs/railway-deployment.md)**. Onboarding a
+mailbox: `deploy/onboard-account.sh`.
+
+### Locally, without any credentials
 
 ```bash
 .venv/bin/python -m translog_quote.interface.web          # browser, scripted scenario
 .venv/bin/python -m translog_quote.interface.demo rates   # terminal, rate pipeline
 ```
 
-The scripted web POC runs the real merge, validation, clarification wording,
-filtering, selection and approval gate over a fictional enquiry, with no API
-key and no mailbox.
+These run the real merge, validation, clarification wording, filtering,
+selection and approval gate over a fictional enquiry with **simulated** rates,
+which carry `SIMULATED WEBCARGO DATA — DEMO ONLY` everywhere they are shown.
+No API key and no mailbox.
 
-### Against real Gmail
+### Locally, against real Gmail
 
-Two Gmail accounts and two separate OAuth grants — the read credential cannot
-send and the send credential cannot read. Setup:
-**[`docs/gmail-test-setup.md`](docs/gmail-test-setup.md)**.
+Setup: **[`docs/gmail-test-setup.md`](docs/gmail-test-setup.md)**.
 
 ```bash
 .venv/bin/python -m translog_quote.interface.demo gmail-auth        # grant gmail.readonly
 .venv/bin/python -m translog_quote.interface.demo gmail-auth-send   # grant gmail.send
-
 .venv/bin/python -m translog_quote.interface.web --live             # browser
-.venv/bin/python -m translog_quote.interface.demo gmail-quote \
-    --approved-by "your.name@company"                               # terminal
 ```
 
 | Command | What it does |
@@ -200,28 +192,13 @@ send and the send credential cannot read. Setup:
 | `gmail-process` | One real enquiry into the clarification loop, stopping at the gate |
 | `gmail-thread` | A real reply, correlated and merged. Sends nothing |
 | `gmail-quote` | The whole flow, including both gates and real sending |
-| `reset-state` | Clear local demo state. Touches no mailbox and no credential |
+| `reset-state` | Clear local state. Touches no mailbox and no credential |
 
-In the browser there is nothing to press to make the workflow run. Starting the
-server fixes the session's cutoff at that moment and starts a background poll,
-so mail already in the inbox is out of scope and every enquiry sent afterwards
-is read, extracted and validated on its own. The page watches the state the
-server produces, so a request appears, advances and reaches the approval gate
-while nobody touches the keyboard.
-
-The desk shows work in play and nothing else. It opens on *Waiting for new
-enquiry*; a request leaves it once the quotation has gone out or the gate has
-declined one, and stays readable by reference. The two gates appear as cards
-with an approver-name field, and they are the only two clicks in the whole
-demonstration.
-
-`TRANSLOG_DEMO__POLL_INTERVAL_SECONDS` sets how often the mailbox is read
-(default 10). A poll skips anything it has already handled before calling the
-model, so an idle demonstration costs Gmail requests and no model calls.
-
-Simulated rates carry `SIMULATED WEBCARGO DATA — DEMO ONLY` everywhere they are
-shown — beside every figure, on the approval card, and in the client's
-quotation email.
+The mailbox is read on a timer (`TRANSLOG_DEMO__POLL_INTERVAL_SECONDS`, default
+10); there is nothing to press to make the workflow run. A poll skips anything
+already handled before calling the model. `TRANSLOG_DEMO__STARTUP_MODE` chooses
+`demonstration` (ignore mail older than the process) or `operations` (resume
+from the stored watermark).
 
 ## Validation
 
@@ -310,7 +287,7 @@ policy has been specified or invented.
 
 ## Email fixtures
 
-Deterministic demo and test data — **not Gmail integration, and not any mailbox
+Deterministic test data — **not Gmail integration, and not any mailbox
 integration.** `FixtureEmailSource` reads plain-text `.eml`-style files from disk
 and returns `RawEmail` values. It speaks no mail protocol and has no network
 dependency.
@@ -357,7 +334,7 @@ bootstrap  ->  everything   (the only module naming a concrete adapter)
 
 | Layer | Package | Holds |
 |---|---|---|
-| L4 | `interface/` | terminal demos, CLI entry points, the web POC and the live browser UI |
+| L4 | `interface/` | the operator dashboard, the WebCargo worker, the job queue, CLI entry points and terminal demos |
 | L3 | `pipeline/` | orchestration, state machine, audit |
 | L2 | `domain/` | shipment, validation, clarification, conversation, rates, quotation, decision, workflow — **pure** |
 | L1 | `ports/` | interfaces only |
@@ -399,9 +376,10 @@ cheapest-wins example:
 Encoded as data in `domain/rates/strategy.py` (`FASTEST_ELIGIBLE`), so switching
 the business to cheapest-wins is a reordering of keys rather than a code change.
 
-The demo ends on the counter-intuitive result this ordering produces: the
-winner is the *most expensive* survivor, because filtering runs before ranking
-and the cheapest option is excluded by a hard rule. Every exclusion carries its
+This ordering can produce a counter-intuitive result: the winner may be the
+*most expensive* survivor, because filtering runs before ranking and the
+cheapest option can be excluded by a hard rule. The operator may still choose
+the cheapest eligible rate, or any eligible rate, at the approval gate. Every exclusion carries its
 reason, and the review packet shows them — silence there would be
 indistinguishable from a bug.
 
@@ -412,7 +390,7 @@ none has been resolved by guessing.
 
 | Question | Status | Blocks |
 |---|---|---|
-| **Real WebCargo transit-time source.** Must be verified before production implementation. Demo transit times are supplied by the mock adapter. The real adapter does not invent a source and assumes no field carries one. | Unresolved for production; resolved for the demo | Real adapter only |
+| **WebCargo API transit-time source.** The browser worker reads transit from the search results; the API adapter has no verified source and does not invent one. | Resolved for the browser worker | API adapter only |
 | **`RateQuery.date` — where the search date comes from.** No approved document establishes a rule for its origin. Rather than defaulting to today, tomorrow, next available, shipment date or quote date, `build_query` takes it as a required argument with no default: the caller states it and is accountable for it. | Unresolved; **not blocking** — stated, never invented | Production |
 | **Carrier eligibility rules and their input data.** The one documented restriction concerns liquid products, but nothing maps a commodity to its physical form. `cargo_is_liquid` is therefore a required argument that is never derived from a commodity name. | Unresolved | Real adapter |
 | **Does client rejection loop back to selection?** Built as terminal; the loop edge is specified but not wired. | Unresolved | Client ACCEPT / REJECT |
@@ -433,7 +411,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-The Gmail demo needs one extra package, and only for the one-time OAuth consent
+Gmail needs one extra package, and only for the one-time OAuth consent
 step — the runtime adapters need nothing beyond `httpx`:
 
 ```bash
@@ -454,8 +432,8 @@ Secrets come from the environment and are never committed.
 .venv/bin/python -m pytest
 ```
 
-1,180 tests pass with nothing configured. No model is called and no mailbox is
-contacted unless credentials are explicitly set.
+2,391 tests, with nothing configured. No model is called, no mailbox is
+contacted and no browser is launched unless credentials are explicitly set.
 
 The suite covers:
 
@@ -524,15 +502,18 @@ Type checking, linting, and formatting:
 | **5** | Qwen 3.7 Flash + OpenRouter adapter | ✅ **COMPLETE** |
 | **6** | Extraction → shipment → validation pipeline, clarification decision loop | ✅ **COMPLETE** |
 | **7** | Email/thread correlation and clarification reply handling | ✅ **COMPLETE** |
-| **8** | Simulated rate provider for deterministic demo behaviour | ✅ **COMPLETE** |
+| **8** | Simulated rate provider (local, credential-free) | ✅ **COMPLETE** |
 | **9** | Rate normalization and eligibility filtering | ✅ **COMPLETE** |
 | **10** | Fastest eligible rate selection | ✅ **COMPLETE** |
 | **10.3–10.5** | Real Gmail inbound, reply correlation over a live mailbox | ✅ **COMPLETE** |
 | **11** | Quotation-maker approval, outbound Gmail, quotation sending | ✅ **COMPLETE** |
 | **11.5** | Durable state, browser UI, demonstration scoping | ✅ **COMPLETE** |
 | **11.6** | Automatic mailbox ingestion, startup cutoff, operator console | ✅ **COMPLETE** |
+| **—** | Real WebCargo rates via a browser worker, Redis job queue | ✅ **COMPLETE** |
+| **—** | Many mailboxes, Goods Type, unit conversion, DG guard, sea-freight scope | ✅ **COMPLETE** |
+| **—** | Railway deployment (web + worker) | ✅ **LIVE** |
 | **12** | Client ACCEPT / REJECT workflow | Planned |
-| — | Real WebCargo integration | Blocked on a published API contract |
+| — | WebCargo API adapter | Blocked on a published API contract |
 
 New integrations arrive as an adapter behind an existing port plus one line in
 `bootstrap`. No domain change is required for any of them.
@@ -542,8 +523,9 @@ New integrations arrive as an adapter behind an existing port plus one line in
 | | |
 |---|---|
 | [`docs/architecture.md`](docs/architecture.md) | Module boundaries, dependency rules, data flow, state transitions, failure boundaries, mock strategy, extension points |
-| [`docs/gmail-test-setup.md`](docs/gmail-test-setup.md) | Both OAuth grants, the outbound demo, the browser UI, and the clean demonstration procedure |
-| [`docs/discovery/`](docs/discovery/) | What was verified about the Freightos and WebCargo APIs, and why the real adapter stays a refusal |
+| [`docs/gmail-test-setup.md`](docs/gmail-test-setup.md) | Both OAuth grants per mailbox and running against real Gmail locally |
+| [`docs/webcargo-operator-auth.md`](docs/webcargo-operator-auth.md) | Signing the WebCargo worker in, and keeping the session |
+| [`docs/discovery/`](docs/discovery/) | What was verified about the Freightos and WebCargo APIs, and why the API adapter stays a refusal |
 | [`docs/extraction-contract.md`](docs/extraction-contract.md) | What a model may report, field semantics, missing/negative/ambiguous behaviour, error handling, the injection boundary, worked examples |
 | [`fixtures/emails/README.md`](fixtures/emails/README.md) | Fixture format, scenarios, and what the fixture layer does not do |
 | [`docs/railway-deployment.md`](docs/railway-deployment.md) | Running the dashboard and the WebCargo browser worker as two Railway services: images, variables, volumes, the WebCargo sign-in on a container, cut-over and rollback |

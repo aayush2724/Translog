@@ -176,10 +176,11 @@ Fields, with the exact representation required:
                      and chemical. If only the cargo type is given, this field
                      is `not_stated`.
   msds_attached      true when the email says an MSDS is attached; false when
-                     the email says there is none. "No MSDS", "MSDS not
-                     available", "unavailable" and "MSDS to follow" are all
-                     `stated` false - an explicit "no", never `denied` and never
-                     `not_stated`. Note the promise in `note` when one is made.
+                     the email says none is attached. "No MSDS", "MSDS not
+                     available", "unavailable", "MSDS to follow" and "MSDS
+                     available on request" are all `stated` false - an explicit
+                     "not attached", never `denied` and never `not_stated`. Note
+                     the promise or availability in `note` when one is made.
   pcs                whole number of pieces, whatever noun the client uses -
                      bags, drums, cartons, crates, pallets. Count the outer
                      packages that travel: "5 pallets with 20 cartons each" is
