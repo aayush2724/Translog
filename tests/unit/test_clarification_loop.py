@@ -461,7 +461,8 @@ def test_i_a_chemical_with_no_msds_is_recorded_in_the_audit() -> None:
 
     wf.handle(REQ, email("chemical, MSDS not available"))
 
-    assert AuditEventType.MSDS_UNAVAILABLE in [event.event for event in audit.events]
+    msds = [e for e in audit.events if e.event is AuditEventType.MSDS_UNAVAILABLE]
+    assert [e.detail for e in msds] == [{"msds": "not attached (client stated)"}]
 
 
 # --- J. Terminal valid state, no further clarification ------------------------
