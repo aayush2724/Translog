@@ -162,6 +162,17 @@ class WebCargoSettings(BaseModel):
     reads, pagination. A job that cannot finish inside this is failed with the
     reason rather than left holding the worker."""
 
+    search_horizon_days: int = Field(default=13, ge=0)
+    """How far ahead WebCargo is trusted to list rates. A search that returns
+    no rows at all for a shipment date further ahead than this is handed to a
+    person instead of emailing the client "unable to quote".
+
+    Observed 2026-10-23: dates up to 13 days ahead (5 Nov) returned rates on
+    several lanes, and every date 14+ days ahead (6 Nov, 10 Nov) returned none
+    on three lanes, including BOM-DXB, which had 74 rates for 2 Nov. An empty
+    result that far out is most likely "not listed yet", not an empty market.
+    ``0`` turns the check off. Env: ``TRANSLOG_WEBCARGO__SEARCH_HORIZON_DAYS``."""
+
     keepalive_interval_seconds: int = Field(default=1800, ge=0)
     """How long the browser worker may sit idle before it loads the WebCargo
     search page once on its live session (``WebCargoBrowserAdapter.keep_alive``).

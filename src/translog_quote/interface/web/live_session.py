@@ -146,6 +146,17 @@ IMPLAUSIBLE_NO_RATES_NOTE = (
     "was sent: confirm the weight, dimensions and units with the client first."
 )
 
+
+def _beyond_horizon_note(ship_date: datetime.date, days_ahead: int) -> str:
+    """The hand-over note for an empty search on a date WebCargo may not list yet."""
+    return (
+        f"WebCargo returned no rates for {ship_date:%d %b %Y}, {days_ahead} days ahead. "
+        "WebCargo has not listed rates that far ahead in testing, so this is probably "
+        "too early to search, not an empty market. No 'unable to quote' email was "
+        "sent: search again nearer the date, or reply to the client."
+    )
+
+
 #: Plain wording for each exclusion reason, for the hand-over note shown to the
 #: operator (never the internal enum value).
 _EXCLUSION_WORDING: dict[ExclusionReason, str] = {
@@ -1498,7 +1509,10 @@ class LiveSession:
             # often a correction. Not extracted, but shown to the desk.
             late = self.requests[routed.request_id]
             late.late_messages.append(email)
-            self._note_late_rate_preference(late, email)
+            # Only the client's own words may set their speed-or-price
+            # preference; a message from another address is shown, not obeyed.
+            if email.from_address.strip().casefold() == late.client_address.strip().casefold():
+                self._note_late_rate_preference(late, email)
         if routed.ignored and routed.request_id is not None:
             # Unrelated mail (bulk/automated sender, or a first-contact message
             # that stated no shipment detail). The router recorded it as seen;
@@ -1773,12 +1787,16 @@ class LiveSession:
             # A place that cannot be resolved to an airport without guessing is a
             # client clarification, not a seven-day dead end. Re-run the resolver
             # (pure, no I/O) on the record: if a stated place still cannot
-            # resolve, draft the clarification and drop the failed job. Matching
-            # is by re-resolving, not by the error text/type, because the worker
-            # also raises UnresolvedLocation for a WebCargo autocomplete miss on
-            # a place that DID resolve to a code — that is a genuine search
-            # failure and must stay visible to the operator, never emailed.
-            unresolved = self._unresolved_places(request.record)
+            # resolve, draft the clarification and drop the failed job. A place
+            # that DID resolve to a code (one the client wrote in brackets) can
+            # still be refused by WebCargo itself; when the refusal names that
+            # end's own code it is asked about the same way — a held draft the
+            # operator approves or closes, never an automatic email. Any other
+            # failure stays a visible search failure.
+            record = request.record
+            unresolved = self._unresolved_places(record) or self._places_refused_by_provider(
+                record, status.error
+            )
             if unresolved:
                 request.rate_job_id = None
                 self._draft_location_clarification(request, unresolved)
@@ -1838,6 +1856,12 @@ class LiveSession:
         elif outcome.state is RequestState.NO_ELIGIBLE_RATE:
             if outcome.returned == 0 and request.validation.warnings:
                 self._hand_over_implausible_no_rates(request)
+            elif outcome.returned == 0 and (days := self._days_beyond_horizon(request)):
+                self._hand_over_no_rates(
+                    request,
+                    _beyond_horizon_note(request.record.ship_date, days),  # type: ignore[arg-type]
+                    {"reason": "no_rates_beyond_search_horizon", "days_ahead": days},
+                )
             elif outcome.returned == 0:
                 self._notify_no_rates(request)
             else:
@@ -1857,7 +1881,32 @@ class LiveSession:
         nor emails. Without a warning, an empty search is still a genuine
         "no rates" and ``_notify_no_rates`` runs as before.
         """
-        note = IMPLAUSIBLE_NO_RATES_NOTE
+        self._hand_over_no_rates(
+            request,
+            IMPLAUSIBLE_NO_RATES_NOTE,
+            {
+                "reason": "no_rates_with_cargo_warning",
+                "warnings": [issue.rule_id.value for issue in request.validation.warnings],
+            },
+        )
+
+    def _days_beyond_horizon(self, request: LiveRequest) -> int:
+        """How many days ahead the shipment date is, when that is beyond the
+        WebCargo search horizon (``search_horizon_days``); ``0`` otherwise or
+        when the check is off."""
+        horizon = self._settings.webcargo.search_horizon_days
+        ship_date = request.record.ship_date
+        if horizon <= 0 or ship_date is None:
+            return 0
+        ahead = (ship_date - self._clock.now().date()).days
+        return ahead if ahead > horizon else 0
+
+    def _hand_over_no_rates(
+        self, request: LiveRequest, note: str, detail: dict[str, object]
+    ) -> None:
+        """An empty search a person must judge: VALIDATED -> MANUAL_REVIEW with
+        ``note``, nothing emailed, committed durably so a restart neither
+        re-runs the search nor emails."""
         request.state = RequestState.MANUAL_REVIEW
         request.manual_review_notes = (note,)
         request.packet = None
@@ -1869,12 +1918,7 @@ class LiveSession:
                 request_id=request.request_id,
                 event=AuditEventType.MANUAL_REVIEW_ESCALATED,
                 at=self._clock.now(),
-                detail={
-                    "reason": "no_rates_with_cargo_warning",
-                    "notes": [note],
-                    "returned": 0,
-                    "warnings": [issue.rule_id.value for issue in request.validation.warnings],
-                },
+                detail={**detail, "notes": [note], "returned": 0},
             )
         )
         stored = self._working.get_request(request.request_id)
@@ -2096,6 +2140,37 @@ class LiveSession:
                     (FieldName.DESTINATION, record.destination),
                 )
             )
+        return tuple(places)
+
+    def _places_refused_by_provider(
+        self, record: ShipmentRecord, error: str | None
+    ) -> tuple[UnresolvedPlace, ...]:
+        """The stated place(s) WebCargo itself refused, read from a failed job.
+
+        The resolver trusts a code the client wrote in brackets, so "Atlantis
+        International (XYZ)" resolves to XYZ locally and only WebCargo can say
+        no such place exists (live 2026-10-24: the request then sat at VALIDATED
+        with a failure and no way to move it). The worker's refusal names the
+        code it queried (``pages._fill_location``); the end whose resolved code
+        is that one is asked about through the ordinary, operator-approved
+        location clarification. Exact match on our own resolved code only — a
+        failure that names neither end stays a visible search failure.
+        """
+        if not error or "UnresolvedLocation" not in error:
+            return ()
+        places: list[UnresolvedPlace] = []
+        for field_name, stated in (
+            (FieldName.ORIGIN, record.origin),
+            (FieldName.DESTINATION, record.destination),
+        ):
+            if not stated:
+                continue
+            try:
+                code = self._resolver.resolve(stated).code
+            except UnresolvedLocation:
+                continue
+            if f"location suggestion for {code!r}" in error:
+                places.append(UnresolvedPlace(field=field_name, stated=stated))
         return tuple(places)
 
     def _draft_location_clarification_if_unresolved(self, request: LiveRequest) -> bool:

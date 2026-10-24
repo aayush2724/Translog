@@ -373,6 +373,67 @@ def _dashboard_token() -> str | None:
     return os.environ.get(DASHBOARD_TOKEN_VAR, "").strip() or None
 
 
+#: A token shorter than this is warned about at startup (a long random token is
+#: the real defence; the limiter below only slows guessing).
+_MIN_TOKEN_CHARS = 20
+
+#: Failed sign-ins allowed per client address inside the window before /login
+#: answers 429. /login used to answer every guess immediately, so an 8-character
+#: token on a public URL could be brute-forced (2026-10-24 review). 10 per 15
+#: minutes is ~1,000 guesses a day per address: harmless to an operator who
+#: mistypes, useless to a guesser.
+_LOGIN_MAX_FAILURES = 10
+_LOGIN_WINDOW_SECONDS = 15 * 60
+
+
+class _LoginLimiter:
+    """Failed sign-in attempts per client address, in a sliding window.
+
+    In memory and per process — the dashboard is a single instance. A success
+    clears the address's failures."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+
+    def _recent(self, key: str, now: float) -> list[float]:
+        recent = [t for t in self._failures.get(key, []) if now - t < _LOGIN_WINDOW_SECONDS]
+        if recent:
+            self._failures[key] = recent
+        else:
+            self._failures.pop(key, None)
+        return recent
+
+    def retry_after(self, key: str, *, now: float | None = None) -> int:
+        """Seconds until this address may try again; 0 when it may now."""
+        now = time.time() if now is None else now
+        with self._lock:
+            recent = self._recent(key, now)
+            if len(recent) < _LOGIN_MAX_FAILURES:
+                return 0
+            return max(1, int(_LOGIN_WINDOW_SECONDS - (now - recent[0])) + 1)
+
+    def failed(self, key: str, *, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self._lock:
+            self._recent(key, now)
+            self._failures.setdefault(key, []).append(now)
+
+    def succeeded(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+
+
+_LOGIN_LIMITER = _LoginLimiter()
+
+#: How long a readiness verdict is reused. /health/ready is unauthenticated and
+#: opened a fresh Redis connection on every hit, so anyone could spend the
+#: Redis quota with a loop (2026-10-24 review); now at most one ping per window.
+_READINESS_TTL_SECONDS = 30.0
+_readiness_cache: tuple[float, dict[str, object], int] | None = None
+_readiness_lock = threading.Lock()
+
+
 def _password_matches(submitted: str, token: str) -> bool:
     """Whether a submitted access key equals the token, in constant time.
 
@@ -498,8 +559,20 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
 
         Demo/mock modes need nothing external, so ready is immediate. In browser
         mode the dashboard enqueues to Redis, so readiness pings it — a probe
-        touches the shared queue, so keep the interval sane. Reports, never
-        raises: an unreachable queue is a 503, not a traceback."""
+        touches the shared queue, so a verdict is reused for
+        ``_READINESS_TTL_SECONDS``. Reports, never raises: an unreachable queue
+        is a 503, not a traceback."""
+        global _readiness_cache  # noqa: PLW0603 - one process-wide cached verdict
+        with _readiness_lock:
+            now = time.monotonic()
+            if _readiness_cache is not None and now - _readiness_cache[0] < _READINESS_TTL_SECONDS:
+                return _readiness_cache[1], _readiness_cache[2]
+            payload, status = self._probe_readiness()
+            _readiness_cache = (now, payload, status)
+            return payload, status
+
+    def _probe_readiness(self) -> tuple[dict[str, object], int]:
+        """One uncached readiness probe (see ``_readiness``)."""
         from translog_quote.config import WebCargoMode, load_settings
 
         settings = load_settings()
@@ -697,11 +770,27 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True})
             return
 
+        client = self._client_key()
+        wait = _LOGIN_LIMITER.retry_after(client)
+        if wait:
+            self._send_json({"error": "too many attempts", "retry_after_seconds": wait}, status=429)
+            return
         password = body.get("password")
         if not isinstance(password, str) or not _password_matches(password, token):
+            _LOGIN_LIMITER.failed(client)
             self._send_json({"error": "invalid credentials"}, status=401)
             return
+        _LOGIN_LIMITER.succeeded(client)
         self._send_json({"ok": True}, set_cookie=_set_session_header(_mint_session(token)))
+
+    def _client_key(self) -> str:
+        """The address a sign-in attempt is counted against. Behind Railway's
+        proxy the socket is the proxy, so the LAST X-Forwarded-For hop — the one
+        the proxy appended, which a client cannot forge — is used; directly
+        served, the socket address."""
+        forwarded = self.headers.get("X-Forwarded-For") or ""
+        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+        return hops[-1] if hops else self.client_address[0]
 
     def _do_logout(self) -> None:
         """Clear the session cookie. Same-origin only; always succeeds, so a
@@ -887,6 +976,14 @@ def run(
             "127.0.0.1 for local use."
         )
         return 2
+    token = _dashboard_token()
+    if live and _binds_publicly(host) and token is not None and len(token) < _MIN_TOKEN_CHARS:
+        _log.warning(
+            "%s is %d characters; use a random value of at least %d for a public dashboard.",
+            DASHBOARD_TOKEN_VAR,
+            len(token),
+            _MIN_TOKEN_CHARS,
+        )
 
     # A public bind must be the real workflow, never the scripted POC — which runs
     # on simulated data end to end. Loopback stays open for the local demo.

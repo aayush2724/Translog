@@ -214,3 +214,27 @@ def test_non_hazardous_and_plain_cargo_are_not_dangerous_goods() -> None:
         ("first class seats", "general cargo"),
     ):
         assert dangerous_goods_declared(commodity, cargo_type) == (), (commodity, cargo_type)
+
+
+# --- a word that ends a sentence still counts (2026-10-24 review) ----------------
+
+
+def test_a_special_handling_word_followed_by_a_full_stop_still_holds() -> None:
+    """The commodity "Electronics with lithium." kept its stop and was auto-searched as
+    General Cargo; without the stop it held. Sentence punctuation no longer
+    hides a word."""
+    for commodity in ("Electronics with lithium.", "Mangoes, fresh!", "Dry ice; 5 kg"):
+        assert _decide(commodity=commodity).goods_type is None, commodity
+
+
+def test_a_dangerous_goods_word_ending_a_sentence_is_still_declared() -> None:
+    assert dangerous_goods_declared("Dangerous goods.", None) == ("dangerous goods",)
+    assert dangerous_goods_declared("Hazmat:", None) == ("hazmat",)
+    assert dangerous_goods_declared(None, "Hazardous.") == ("hazardous",)
+    assert dangerous_goods_declared("Non hazardous.", None) == ()
+
+
+def test_the_operator_pick_fingerprint_is_unchanged_by_the_token_fix() -> None:
+    """Persisted operator picks are keyed by the fingerprint; it still reads
+    the punctuation, so existing picks keep matching their records."""
+    assert record_fingerprint("Lithium.", "GC", False) != record_fingerprint("Lithium", "GC", False)

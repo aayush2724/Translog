@@ -355,6 +355,26 @@ def _normalise_units(payload: dict[str, Any]) -> None:
         return  # malformed — left for model_validate to reject
     sides = [float(s) for s in raw_sides]  # type: ignore[arg-type]  # checked just above
     seen = " x ".join(_number_text(s) for s in raw_sides)
+    chained = units.piece_prefixed_dims(dims.get("evidence"))
+    if chained is not None and sides != list(chained[1:]):
+        # "3 x 50x40x40 cm": the leading 3 is the piece count, not a side. Taken
+        # as the last three only when it IS the stated piece count; otherwise
+        # the client is asked, never guessed.
+        pcs = payload.get("pcs")
+        stated_pcs = isinstance(pcs, dict) and pcs.get("status") == "stated"
+        count = pcs.get("value") if stated_pcs else None  # type: ignore[union-attr]
+        if count == chained[0]:
+            _log.info("extraction: dimensions %s read past the piece count %d", seen, count)
+            sides = list(chained[1:])
+            seen = " x ".join(_number_text(s) for s in sides)
+        else:
+            written = " x ".join(_number_text(n) for n in chained)
+            payload["dimensions_in"] = {
+                "status": "ambiguous",
+                "evidence": dims.get("evidence"),
+                "note": units.unit_note("Dimensions", units.PIECE_PREFIX_MARKER, written),
+            }
+            return
     canon = units.length_unit(raw) if isinstance(raw, str) else None
     if canon is not None:
         converted = {side: units.to_inches(s, canon) for side, s in zip(_SIDES, sides, strict=True)}
