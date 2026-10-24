@@ -328,11 +328,13 @@ def test_a_failed_job_from_an_unresolved_place_becomes_a_draft(
     assert request.rate_failure is None
 
 
-def test_a_failed_job_that_still_resolves_keeps_the_rate_failure(
+def test_a_failed_job_that_still_resolves_goes_to_a_person(
     browser: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A WebCargo autocomplete miss on a place that DID resolve to a code is a
-    genuine search failure, not a client clarification — it must not email."""
+    """A WebCargo autocomplete miss on a place that DID resolve to a code, and
+    that names neither end, is not a client clarification — it must not email.
+    It recurs on every retry, so it goes to a person (resolvable from the desk)
+    instead of sitting at VALIDATED with no action (2026-10-24)."""
     spy = QueueSpy(
         fetch_returns=JobStatus(
             job_id="job-1",
@@ -352,8 +354,10 @@ def test_a_failed_job_that_still_resolves_keeps_the_rate_failure(
     session.poll()
 
     assert request.clarification is None
-    assert request.rate_failure is not None
-    assert request.state is RequestState.VALIDATED
+    assert request.state is RequestState.MANUAL_REVIEW
+    [note] = request.manual_review_notes
+    assert note.startswith("The WebCargo search failed for this request: WebCargo offered no")
+    assert "translog_quote.errors" not in note
 
 
 def test_a_bracketed_code_webcargo_refuses_becomes_a_draft_for_that_end(
@@ -396,7 +400,7 @@ def test_a_bracketed_code_webcargo_refuses_becomes_a_draft_for_that_end(
     assert sink.sent == []  # held for approval, never sent by itself
 
 
-def test_a_refusal_naming_neither_end_stays_a_visible_failure(
+def test_a_refusal_naming_neither_end_goes_to_a_person(
     browser: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spy = QueueSpy(
@@ -419,8 +423,10 @@ def test_a_refusal_naming_neither_end_stays_a_visible_failure(
     session.poll()
 
     assert request.clarification is None
-    assert request.rate_failure is not None
-    assert request.state is RequestState.VALIDATED
+    assert request.state is RequestState.MANUAL_REVIEW
+    [note] = request.manual_review_notes
+    assert note.startswith("The WebCargo search failed for this request: WebCargo offered no")
+    assert "translog_quote.errors" not in note
 
 
 def test_a_requeued_job_clears_a_stale_rate_failure(
