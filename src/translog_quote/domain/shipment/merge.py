@@ -68,7 +68,19 @@ _WORD = re.compile(r"[0-9a-z]+(?:-[0-9a-z]+)*")
 
 
 def _words(text: str) -> frozenset[str]:
-    return frozenset(_WORD.findall(text.casefold()))
+    """The words of a description, folded so a plural restates its singular.
+
+    "pharmaceuticals" answers "Vaccines (pharmaceutical, temperature
+    controlled)" with the same thing (live 2026-10-24: raised as a conflict and
+    the client was asked to choose between the two). A trailing "s" is dropped
+    from every word on both sides, so the comparison is between stems; the
+    negation words are untouched by it.
+    """
+    return frozenset(_stem(w) for w in _WORD.findall(text.casefold()))
+
+
+def _stem(word: str) -> str:
+    return word[:-1] if len(word) > 3 and word.endswith("s") else word
 
 
 def _restated(existing: str, incoming: str) -> str | None:

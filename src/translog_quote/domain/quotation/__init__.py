@@ -22,6 +22,7 @@ from translog_quote.domain.quotation.decide import (
     decision_from_choice,
 )
 from translog_quote.domain.quotation.model import (
+    EDITED_BODY_MAX_CHARS,
     NOTE_MAX_CHARS,
     ApprovalDecision,
     Approved,
@@ -31,6 +32,7 @@ from translog_quote.domain.quotation.model import (
 )
 
 __all__ = [
+    "EDITED_BODY_MAX_CHARS",
     "NOTE_MAX_CHARS",
     "IncompatibleService",
     "APPROVE",

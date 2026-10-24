@@ -16,7 +16,11 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from translog_quote.domain.goods_type import dangerous_goods_declared
-from translog_quote.domain.quotation import NOTE_MAX_CHARS, SIMULATED_RATE_NOTICE
+from translog_quote.domain.quotation import (
+    EDITED_BODY_MAX_CHARS,
+    NOTE_MAX_CHARS,
+    SIMULATED_RATE_NOTICE,
+)
 from translog_quote.domain.rates import RateStrategy, rate_options
 from translog_quote.domain.rates.offers import offer_for, other_offers
 from translog_quote.domain.workflow import RequestState
@@ -451,6 +455,7 @@ def approval_json(
         "cheapest_unavailable": options.cheapest_unavailable if options is not None else None,
         "late_preference": late_preference.value if late_preference is not None else None,
         "note_max_chars": NOTE_MAX_CHARS,
+        "edited_body_max_chars": EDITED_BODY_MAX_CHARS,
         **_other_rates_json(options, outcome),
         "late_preference_notice": _late_notice(late_preference, recommended_key),
         "completeness": outcome.completeness,
@@ -487,6 +492,10 @@ def decision_json(request: LiveRequest) -> Json | None:
         # What the approving person wrote, as sent / as kept internally.
         "client_note": request.packet.client_note if request.packet and approved else None,
         "internal_note": request.packet.internal_note if request.packet and approved else None,
+        # The email as rewritten by the approver, when they did; null otherwise.
+        "edited_body": (
+            (request.packet.edited_body or None) if request.packet and approved else None
+        ),
         "quoted_rate": None
         if not request.quotation_sent or request.packet is None
         else (
