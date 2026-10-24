@@ -233,14 +233,14 @@ class InboundRouter:
         own view and commit it durably."""
         return self._workflow.sweep_followup_deadlines()
 
-    def approve(self, request_id: str, *, by: str) -> Approved:
+    def approve(self, request_id: str, *, by: str, body_text: str = "") -> Approved:
         """Release a held draft on a named person's authority.
 
         A pass-through to the gate rather than a second gate: the router does
         not decide anything about approval, it only saves callers from reaching
         around it into the workflow. `by` stays required all the way down.
         """
-        return self._workflow.approve_clarification(request_id, by=by)
+        return self._workflow.approve_clarification(request_id, by=by, body_text=body_text)
 
     def close_clarification(self, request_id: str, *, by: str, note: str = "") -> None:
         """Close a request without sending its held draft. A pass-through, like

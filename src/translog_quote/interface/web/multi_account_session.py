@@ -171,12 +171,16 @@ class MultiAccountSession:
         self.last_poll_error = first_error
         self.worker_status = worker
 
-    def approve_clarification(self, *, by: str, request_id: str | None = None) -> None:
+    def approve_clarification(
+        self, *, by: str, request_id: str | None = None, body_text: str | None = None
+    ) -> None:
         if request_id is None:
             raise LiveSequenceError(
                 "A clarification approval must name a request in multi-account mode."
             )
-        self._owner(request_id).approve_clarification(by=by, request_id=request_id)
+        self._owner(request_id).approve_clarification(
+            by=by, request_id=request_id, body_text=body_text
+        )
 
     def decide(
         self,
