@@ -59,6 +59,38 @@ def sea_freight_markers(subject: str, body: str) -> tuple[str, ...]:
     return tuple(label for label, pattern in _SEA_MARKERS if pattern.search(text))
 
 
+#: Indian airports with scheduled cargo service — the desk's home market.
+#: Reviewed data, never inferred. Used only to recognise a domestic Indian
+#: lane, which WebCargo's international air search did not price in testing
+#: (live 2026-10-24: DEL->BOM twice failed with "could not reach the Full list
+#: view" and left the request stuck). Adding an airport is one entry.
+INDIAN_AIRPORTS: frozenset[str] = frozenset(
+    {
+        "AMD", "ATQ", "BBI", "BDQ", "BLR", "BOM", "CCJ", "CCU", "CJB", "COK",
+        "DEL", "GAU", "GOI", "GOX", "HYD", "IDR", "IXB", "IXC", "IXE", "IXM",
+        "IXR", "IXZ", "JAI", "LKO", "MAA", "NAG", "PAT", "PNQ", "RPR", "SXR",
+        "STV", "TRV", "TRZ", "UDR", "VGA", "VNS", "VTZ", "IXJ",
+    }
+)  # fmt: skip
+
+
+def is_domestic_india(origin_code: str | None, destination_code: str | None) -> bool:
+    """Whether both ends of a lane are Indian airports (and not the same one,
+    which is asked about separately)."""
+    if not origin_code or not destination_code or origin_code == destination_code:
+        return False
+    return origin_code in INDIAN_AIRPORTS and destination_code in INDIAN_AIRPORTS
+
+
+def domestic_note(origin: str, destination: str) -> str:
+    """The operator-facing reason for handing a domestic Indian lane to a person."""
+    return (
+        f"Domestic lane within India ({origin} to {destination}). WebCargo's search "
+        "did not return usable results for domestic lanes in testing, so no rate "
+        "was searched and no client email was sent. Reply to the client yourself."
+    )
+
+
 def sea_freight_note(markers: tuple[str, ...]) -> str:
     """The operator-facing reason for handing a sea enquiry to a person."""
     return (
