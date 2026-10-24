@@ -153,6 +153,8 @@ def _live_approve_clarification(
     session.approve_clarification(
         by=str(body.get("by", "")),
         request_id=_str_or_none(body.get("request_id")),
+        # The draft as the operator rewrote it on the card; blank = as composed.
+        body_text=_str_or_none(body.get("body_text")),
     )
 
 

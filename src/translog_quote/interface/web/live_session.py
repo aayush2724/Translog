@@ -830,8 +830,14 @@ class LiveSession:
             return self._demonstration.current.last_poll_watermark
         return self._demonstration.current.started_at
 
-    def approve_clarification(self, *, by: str, request_id: str | None = None) -> None:
+    def approve_clarification(
+        self, *, by: str, request_id: str | None = None, body_text: str | None = None
+    ) -> None:
         """Release one held draft on a named person's authority.
+
+        ``body_text`` is the draft as the person rewrote it on the desk, sent
+        verbatim instead of the composed text; bounded by `EDITED_BODY_MAX_CHARS`
+        and refused before anything is sent when longer. Blank: as composed.
 
         The email leaves here — through the existing send-only Gmail sink, from
         the server. This is the only path out of NEEDS_INFO that sends anything
@@ -850,7 +856,8 @@ class LiveSession:
             raise LiveSequenceError("A clarification can only be approved by a named person.")
 
         request = self._awaiting_clarification(request_id)
-        self._router.approve(request.request_id, by=who)
+        edited = _checked_edited_body(body_text)
+        self._router.approve(request.request_id, by=who, body_text=edited)
 
         stored = self._working.get_request(request.request_id)
         request.state = stored.state if stored else RequestState.CLARIFICATION_SENT

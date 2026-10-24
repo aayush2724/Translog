@@ -194,7 +194,9 @@ def test_approve_and_goods_type_route_to_the_owning_account(
         monkeypatch.setattr(
             sess,
             "approve_clarification",
-            lambda *, by, request_id, _a=account_id: seen.__setitem__("approve", _a),
+            lambda *, by, request_id, body_text=None, _a=account_id: (
+                seen.__setitem__("approve", _a)
+            ),
         )
         monkeypatch.setattr(
             sess,
