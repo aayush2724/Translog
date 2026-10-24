@@ -282,6 +282,15 @@ class ClarificationWorkflow:
                 self._machine.assert_transition(state, RequestState.EXTRACTED)
             return self._reply_not_accepted(request_id, record, state)
 
+        # A reply is correlated by its In-Reply-To/References headers alone, and
+        # those are not secret: anyone holding one message id of the thread could
+        # answer from their own address. Each accepted turn used to store that
+        # sender as the client, so the next clarification and the quotation went
+        # to them (2026-10-24 review). Only the client the thread belongs to may
+        # answer it; anyone else is recorded and shown to the desk, never merged.
+        if existing is not None and not _same_sender(email.from_address, existing.client_address):
+            return self._reply_not_accepted(request_id, record, state, reason="different_sender")
+
         # --- the model's only involvement -------------------------------------
         try:
             # Only the reply's own text is extracted. What our last
@@ -599,7 +608,9 @@ class ClarificationWorkflow:
                 request_id=request_id,
                 state=state,
                 record=saved_record,
-                client_address=email.from_address,
+                # The thread's client, fixed at first contact; never re-taken
+                # from a later message (see the sender check above).
+                client_address=existing.client_address if existing else email.from_address,
             )
         )
 
@@ -1059,16 +1070,25 @@ class ClarificationWorkflow:
     # -------------------------------------------------------------- helpers --
 
     def _reply_not_accepted(
-        self, request_id: str, record: ShipmentRecord, state: RequestState
+        self,
+        request_id: str,
+        record: ShipmentRecord,
+        state: RequestState,
+        *,
+        reason: str | None = None,
     ) -> TurnOutcome:
-        """A client message for a request that can no longer take one.
+        """A client message for a request that can no longer take one — or a
+        message into the thread from someone other than its client.
 
         No extraction, no merge, no transition, nothing saved: the request and
         its record stay exactly as they were. The audit says it arrived, so a
         client writing after their quotation is visible to the desk rather than
         silently absorbed. The caller records the message as seen.
         """
-        self._emit(request_id, AuditEventType.REPLY_NOT_ACCEPTED, {"state": state.value})
+        detail: dict[str, object] = {"state": state.value}
+        if reason is not None:
+            detail["reason"] = reason
+        self._emit(request_id, AuditEventType.REPLY_NOT_ACCEPTED, detail)
         empty = ExtractionResult()
         merge = merge_shipment(record, to_extracted_fields(empty))
         validation = self._validate(record)
@@ -1410,6 +1430,12 @@ def _abandoned_note_places(places: Sequence[UnresolvedPlace], rounds: int) -> st
 def _reply_subject(inbound: str, fallback: str) -> str:
     subject = inbound.strip() or fallback
     return subject if subject.lower().startswith("re:") else f"Re: {subject}"
+
+
+def _same_sender(sender: str, client: str) -> bool:
+    """Whether a message's sender is the thread's client, ignoring case and
+    surrounding space (the address part only; RawEmail already parsed it)."""
+    return sender.strip().casefold() == client.strip().casefold()
 
 
 def _accepts_client_reply(state: RequestState) -> bool:

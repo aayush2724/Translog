@@ -297,6 +297,32 @@ def times_pieces(value: float, unit: str, pcs: int) -> float:
     return to_kg(value * pcs, unit)
 
 
+#: Dimensions written with a leading piece count: "3 x 50x40x40 cm" is three
+#: packages of 50 x 40 x 40, not a 3 x 50 x 40 box. Live 2026-10-24 the model
+#: read it as length 3, width 50, height 40 — wrong dimensions reached a quote
+#: with nothing flagged. Exactly four numbers chained by x / × / *, so a plain
+#: "50 x 40 x 40" never matches and a longer chain is left alone.
+_DIM_NUMBER = r"\d+(?:\.\d+)?"
+_DIM_CHAIN = re.compile(rf"{_DIM_NUMBER}(?:\s*[x×*]\s*{_DIM_NUMBER})+", re.IGNORECASE)
+PIECE_PREFIX_MARKER = "given with a piece count that does not match the number of pieces"
+
+
+def piece_prefixed_dims(text: str | None) -> tuple[float, float, float, float] | None:
+    """The (count, length, width, height) of a "N x L x W x H" dimension, or
+    ``None`` when the text holds no such four-number chain. A whole-number
+    count only: "2.5 x 50 x 40 x 40" is not a piece count."""
+    if not text:
+        return None
+    for chain in _DIM_CHAIN.finditer(text):
+        numbers = [float(n) for n in re.findall(_DIM_NUMBER, chain.group())]
+        if len(numbers) != 4:
+            continue
+        count, length, width, height = numbers
+        if count.is_integer() and count >= 1:
+            return count, length, width, height
+    return None
+
+
 def thousand_weight_unit(raw: str) -> str | None:
     """ "k kg" / "kkgs" / "k lbs" — the thousands "k" folded into the unit — as
     the canonical weight unit, or ``None``. Only for a spelling that is not

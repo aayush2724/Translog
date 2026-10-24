@@ -356,6 +356,73 @@ def test_a_failed_job_that_still_resolves_keeps_the_rate_failure(
     assert request.state is RequestState.VALIDATED
 
 
+def test_a_bracketed_code_webcargo_refuses_becomes_a_draft_for_that_end(
+    browser: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live 2026-10-24: "Atlantis International (XYZ)" resolved locally to XYZ
+    (the client's own bracketed code), WebCargo offered nothing for it, and the
+    request sat at VALIDATED with a failure no dashboard action could move. The
+    refusal names XYZ, which is the origin's resolved code, so the origin — and
+    only the origin — is asked about through an operator-approved draft."""
+    spy = QueueSpy(
+        fetch_returns=JobStatus(
+            job_id="job-1",
+            state=JobState.FAILED,
+            result=None,
+            error=(
+                "translog_quote.errors.taxonomy.UnresolvedLocation: WebCargo offered no "
+                "matching location suggestion for 'XYZ' (queried as 'XYZ'); refusing rather "
+                "than guessing an airport ('XYZ' did not match exactly one provider option; "
+                "offered: [])"
+            ),
+        )
+    )
+    _install_queue(monkeypatch, spy)
+    sink = CollectingEmailSink()
+    session = _session(browser, source=_Source(()), extractor=_ScriptedExtractor(), sink=sink)
+    request = _seed_validated(
+        session, origin="Atlantis International (XYZ)", destination="Mumbai (BOM)"
+    )
+
+    session.poll()
+
+    assert request.state is RequestState.NEEDS_INFO
+    assert request.clarification is not None
+    asked = {u.field for u in request.clarification.unresolved}
+    assert asked == {FieldName.ORIGIN}
+    assert request.record.destination == "Mumbai (BOM)"
+    assert request.rate_job_id is None
+    assert request.rate_failure is None
+    assert sink.sent == []  # held for approval, never sent by itself
+
+
+def test_a_refusal_naming_neither_end_stays_a_visible_failure(
+    browser: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = QueueSpy(
+        fetch_returns=JobStatus(
+            job_id="job-1",
+            state=JobState.FAILED,
+            result=None,
+            error=(
+                "translog_quote.errors.taxonomy.UnresolvedLocation: WebCargo offered no "
+                "matching location suggestion for 'LHR' (queried as 'LHR')"
+            ),
+        )
+    )
+    _install_queue(monkeypatch, spy)
+    session = _session(
+        browser, source=_Source(()), extractor=_ScriptedExtractor(), sink=CollectingEmailSink()
+    )
+    request = _seed_validated(session, origin="Delhi (DEL)", destination="Dubai (DXB)")
+
+    session.poll()
+
+    assert request.clarification is None
+    assert request.rate_failure is not None
+    assert request.state is RequestState.VALIDATED
+
+
 def test_a_requeued_job_clears_a_stale_rate_failure(
     browser: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
