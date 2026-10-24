@@ -769,6 +769,29 @@ def _worker_notice(session: LiveSession, request: LiveRequest) -> str | None:
     return None
 
 
+def _sent_clarification_text(session: LiveSession, request: LiveRequest) -> str | None:
+    """The clarification as the approver rewrote it before sending, or ``None``
+    when the composed draft went out as drafted.
+
+    Read from the audit, which is durable and the only place the rewrite is
+    kept in full, and only when the rewrite belongs to the draft now on the
+    card: a draft composed after the last rewrite (a later round, a restart's
+    re-derivation) is a different message, so the rewrite is not shown over it.
+    """
+    edited = drafted = None
+    for event in session.audit.events:
+        if event.request_id != request.request_id:
+            continue
+        if event.event is AuditEventType.CLARIFICATION_EDITED:
+            edited = event
+        elif event.event is AuditEventType.CLARIFICATION_DRAFTED:
+            drafted = event
+    if edited is None or (drafted is not None and drafted.at > edited.at):
+        return None
+    body = edited.detail.get("body") if isinstance(edited.detail, dict) else None
+    return body if isinstance(body, str) and body else None
+
+
 def _goods_type_hold(session: LiveSession, request: LiveRequest) -> Json | None:
     """When a request is held for an operator Goods Type pick: the client's own
     cargo facts to judge by (commodity, cargo type, chemical status) and the
@@ -963,6 +986,10 @@ def request_detail(session: LiveSession, request: LiveRequest) -> Json:
                 for item in clarification.unresolved
             ],
             "sent_by": request.clarification_sent_by,
+            # The draft as the approver rewrote it before sending (after the
+            # send only); null when the composed draft went out as shown.
+            "sent_body": _sent_clarification_text(session, request),
+            "edited_body_max_chars": EDITED_BODY_MAX_CHARS,
             "awaiting_approval": request.awaiting_clarification_approval,
         },
         "clarification_sent_by": request.clarification_sent_by,

@@ -277,6 +277,53 @@ check("clicking approve posts the name to the clarification endpoint", () => {
   eq(calls[0].body.by, "Aayush", "approver name in the body");
 });
 
+check("the clarification draft can be edited; the edited text goes with Approve; a changed draft blocks it", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshotWith([])) });
+  });
+  t.ui.selected = "R-1";
+  let detail = awaitingClarification();
+  let section = t.sectionClarification(detail);
+  section.find((n) => isInput(n) && n.className === "approver-input").fire("input", { target: { value: "Aayush" } });
+  section = t.sectionClarification(detail);
+  eq(section.find((n) => n.tagName === "pre").textContent, "Please confirm the following.", "the composed draft shows");
+  section.findAll(isButton).find((b) => /Edit this draft/.test(b.textContent)).fire("click");
+  section = t.sectionClarification(detail);
+  const box = section.find((n) => n.tagName === "textarea" && n.className === "email-edit-input");
+  eq(box.value, "Please confirm the following.", "the box starts with the composed draft");
+  box.fire("input", { target: { value: "Dear client, is the cargo a chemical product?" } });
+  section = t.sectionClarification(detail);
+  const approve = section.findAll(isButton).find((b) => /^Approve & send/.test(b.textContent));
+  eq(/edited/.test(approve.textContent), true, "Approve says the edited draft goes");
+  approve.fire("click");
+  eq(calls[0].url, "/api/live/clarification/approve", "endpoint");
+  eq(calls[0].body.by, "Aayush", "with the name");
+  eq(calls[0].body.body_text, "Dear client, is the cargo a chemical product?", "and the edited text");
+  t.ui.busy = false;
+  t.ui.busyLabel = null;
+
+  detail = awaitingClarification();
+  detail.clarification.body_text = "A new round of questions.";
+  section = t.sectionClarification(detail);
+  eq(section.findAll(isButton).find((b) => /^Approve & send/.test(b.textContent)).attrs.disabled, "disabled",
+    "a draft the desk replaced blocks Approve");
+  eq(/Discard your edits/.test(section.textContent), true, "and the card says why");
+  section.findAll(isButton).find((b) => /Discard edits/.test(b.textContent)).fire("click");
+  section = t.sectionClarification(detail);
+  eq(section.find((n) => n.tagName === "textarea" && n.className === "email-edit-input"), null, "the box is gone");
+  eq(section.find((n) => n.tagName === "pre").textContent, "A new round of questions.", "the current draft shows");
+  eq(Boolean(section.findAll(isButton).find((b) => /^Approve & send/.test(b.textContent)).attrs.disabled), false,
+    "and Approve is back");
+
+  const sent = awaitingClarification();
+  Object.assign(sent.clarification, { awaiting_approval: false, sent_by: "Aayush", sent_body: "Dear client, sent as rewritten." });
+  section = t.sectionClarification(sent);
+  eq(section.find((n) => n.tagName === "pre").textContent, "Dear client, sent as rewritten.", "after the send the card shows what went out");
+  eq(/Sent as rewritten by the approver/.test(section.textContent), true, "and says it was rewritten");
+});
+
 check("a disabled button posts nothing even if clicked", () => {
   const calls = [];
   const t = load((url) => {

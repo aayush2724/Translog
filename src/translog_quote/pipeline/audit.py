@@ -29,6 +29,7 @@ class AuditEventType(StrEnum):
     VALIDATED = "validated"
     CLARIFICATION_DRAFTED = "clarification_drafted"
     CLARIFICATION_APPROVED = "clarification_approved"
+    CLARIFICATION_EDITED = "clarification_edited"
     CLARIFICATION_CLOSED = "clarification_closed"
     CLARIFICATION_SENT = "clarification_sent"
     CLARIFICATION_FOLLOWUP_SENT = "clarification_followup_sent"

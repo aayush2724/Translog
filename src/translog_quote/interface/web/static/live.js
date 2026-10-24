@@ -31,6 +31,9 @@ const ui = {
   /* The client email as the operator rewrote it in the preview, per card:
      { key: the rate it was written for, text }. Sent verbatim on APPROVE. */
   editedBody: {},
+  /* A clarification draft as the operator rewrote it, per request:
+     { key: the composed draft it was written over, text }. */
+  editedDraft: {},
   expandedFamilies: {},
   busy: false,
   busyLabel: null,
@@ -782,9 +785,18 @@ function cargoCheckBanner(warnings, title) {
 function sectionClarification(detail) {
   const clar = detail.clarification;
   if (!clar) return null;
+  /* The operator's rewrite of the draft, if any. One written over a draft the
+     desk has since replaced (a later round, a restart) is never sent: the
+     questions in it would be the old ones. */
+  const edit = clar.awaiting_approval ? ui.editedDraft[ui.selected] : null;
+  const stale = Boolean(edit && edit.key !== clar.body_text);
   const children = [
     el("ul", { class: "issue-list" }, ...clar.unresolved.map((item) => el("li", null, `${item.title}: ${item.question}`))),
-    el("pre", { class: "email-body" }, clar.body_text),
+    edit ? draftEditPanel(clar, edit, stale)
+      : el("pre", { class: "email-body" }, clar.sent_body || clar.body_text),
+    !edit && clar.sent_body
+      ? el("p", { class: "muted small" }, "Sent as rewritten by the approver, in place of the composed draft.")
+      : null,
   ];
   if (clar.awaiting_approval && !detail.is_enquiry) {
     /* Extraction found no shipment in this message, so the "missing fields"
@@ -812,9 +824,15 @@ function sectionClarification(detail) {
             "sent. Approve it and the reply is picked up on the next mailbox check."))
       );
     }
-    const approve = button("Approve & send to client", "approve",
-      () => post("clarification/approve", { by: ui.approver }, "Sending clarification…"),
-      !canDecide());
+    const approve = button(`Approve & send to client${edit && !stale ? " (edited)" : ""}`, "approve",
+      () => post("clarification/approve",
+        Object.assign({ by: ui.approver }, edit && !stale ? { body_text: edit.text } : {}),
+        "Sending clarification…"),
+      !canDecide() || stale);
+    const editDraft = edit ? null : button("Edit this draft before sending", "secondary", () => {
+      ui.editedDraft[ui.selected] = { key: clar.body_text, text: clar.body_text };
+      render();
+    }, false);
     /* The other way out: a draft that must not go out at all (a service we do
        not quote, a duplicate enquiry). Without it the only exit was Approve, so
        such a request sat in Active until someone mailed a pointless question. */
@@ -831,7 +849,9 @@ function sectionClarification(detail) {
         "Closing request…"),
       !canDecide());
     children.push(
-      el("div", { class: "decision-actions" }, approverField(approve, close), approve),
+      el("div", { class: "decision-actions" }, approverField(approve, close), approve, editDraft),
+      stale ? el("p", { class: "preview-stale" },
+        "The draft changed since you started editing it. Discard your edits to see the current draft.") : null,
       el("p", { class: "action-note" }, "Sends a real email from the Translog mailbox. Nothing is sent until you click, and a name is required."),
       el("div", { class: "decision-actions" }, closeNote, close),
       el("p", { class: "action-note" }, "Closes the request and moves it to History. Nothing is sent to the client.")
@@ -843,6 +863,38 @@ function sectionClarification(detail) {
     [el("h2", null, "Clarification"), pill(clar.awaiting_approval ? "AWAITING YOUR APPROVAL" : "SENT", clar.awaiting_approval ? "amber" : "green")],
     ...children
   );
+}
+
+/* The clarification draft turned into a text box. What is typed is what the
+   client receives, exactly — in place of the composed draft. */
+function draftEditPanel(clar, edit, stale) {
+  const max = clar.edited_body_max_chars || 12000;
+  const counter = el("span", { class: "note-count muted small" }, `${edit.text.length}/${max}`);
+  const area = el("textarea", {
+    class: "email-edit-input",
+    rows: "14",
+    maxlength: String(max),
+    "aria-label": "Clarification email, editable — sent exactly as written",
+    onFocus: () => { ui.editing = true; },
+    onBlur: () => { ui.editing = false; },
+    onInput: (event) => {
+      edit.text = event.target.value;
+      counter.textContent = `${event.target.value.length}/${max}`;
+    },
+  });
+  area.value = edit.text;
+  return el("div", { class: "email-edit" },
+    stale
+      ? el("p", { class: "preview-stale" },
+          "The desk rewrote this draft since you started editing (a new round, or a restart). " +
+          "Discard your edits to see the current draft.")
+      : el("p", { class: "muted small" },
+          "Sent exactly as written below, in place of the composed draft. The recipient and subject " +
+          "stay as shown, and the client's reply is still read against the questions listed above."),
+    area, counter,
+    el("div", { class: "preview-actions" },
+      button("Discard edits — send the draft as composed", "secondary",
+        () => { delete ui.editedDraft[ui.selected]; render(); }, false)));
 }
 
 function goodsTypeHoldCard(detail) {

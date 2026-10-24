@@ -969,9 +969,17 @@ class ClarificationWorkflow:
         held = self._pending.get(request_id)
         return held.message if held else None
 
-    def approve_clarification(self, request_id: str, *, by: str) -> Approved:
+    def approve_clarification(
+        self, request_id: str, *, by: str, body_text: str = ""
+    ) -> Approved:
         """A person approved the draft. The only path out of NEEDS_INFO that
         sends anything (the other, ``close_clarification``, sends nothing).
+
+        ``body_text`` is the draft as the person rewrote it on the desk: sent
+        verbatim in place of the composed text (recipient, subject and the
+        fields asked about unchanged), and kept in full in the audit, since the
+        card shows the composed draft and nothing else records the rewrite.
+        Blank means the draft goes out as composed.
 
         This is the business control the stakeholder asked for: the system
         drafts and shows; a human decides. There is no timeout into approval and
@@ -1010,11 +1018,12 @@ class ClarificationWorkflow:
         # message. If `send` raises, it propagates: the draft is still pending,
         # the state is still NEEDS_INFO, nothing was persisted, and the operator
         # can approve again once the cause is fixed.
+        edited = body_text.replace("\r\n", "\n").strip()
         self._sink.send(
             OutboundMessage(
                 to_address=held.to_address,
                 subject=held.subject,
-                body_text=held.message.body_text,
+                body_text=edited or held.message.body_text,
                 in_reply_to=held.in_reply_to,
             )
         )
@@ -1023,6 +1032,12 @@ class ClarificationWorkflow:
         del self._pending[request_id]
         state = self._advance(request_id, stored.state, RequestState.CLARIFICATION_SENT)
         self._emit(request_id, AuditEventType.CLARIFICATION_SENT, {"approved_by": by})
+        if edited:
+            self._emit(
+                request_id,
+                AuditEventType.CLARIFICATION_EDITED,
+                {"by": by, "chars": len(edited), "body": edited},
+            )
         asked = tuple(_asked_item(u) for u in held.message.unresolved)
         self._store.save_request(stored.model_copy(update={"state": state, "asked_about": asked}))
         return approval
