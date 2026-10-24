@@ -41,6 +41,7 @@ from translog_quote import bootstrap
 from translog_quote.config import WebCargoMode
 from translog_quote.domain.clarification import UnresolvedPlace
 from translog_quote.domain.quotation import (
+    EDITED_BODY_MAX_CHARS,
     INTERNAL_SUBJECT_PREFIX,
     NOTE_MAX_CHARS,
     Approved,
@@ -898,6 +899,7 @@ class LiveSession:
         rate_ref: str | None = None,
         client_note: str | None = None,
         internal_note: str | None = None,
+        body_text: str | None = None,
     ) -> LiveRequest:
         """Apply one explicit human decision to the quotation gate.
 
@@ -925,6 +927,12 @@ class LiveSession:
         ``internal_note`` reaches only the approver email and the audit. Both are
         plain text up to `NOTE_MAX_CHARS`; longer is refused before anything is
         recorded. A decline sends nothing, so it ignores both.
+
+        ``body_text`` is the client email as the approving person rewrote it on
+        the desk (the preview, edited). Sent verbatim in place of the composed
+        text, bounded by `EDITED_BODY_MAX_CHARS`, recorded in the audit and on
+        the packet; blank means the standard text. The subject, the recipient
+        and the chosen rate are not affected by it.
         """
         request = self.requests.get(request_id)
         if request is None:
@@ -938,14 +946,17 @@ class LiveSession:
 
         chosen = self._chosen_option(request, option, rate_ref)
         to_client, internal = _checked_note(client_note), _checked_note(internal_note)
+        edited = _checked_edited_body(body_text)
         decision = decision_from_choice(choice, by=by, at=self._clock.now(), reason=reason)
         packet = request.packet
         if isinstance(decision, Approved):
             packet, chosen = self._packet_for_option(request, chosen, rate_ref)
-            packet = packet.model_copy(update={"client_note": to_client, "internal_note": internal})
-            if to_client or internal:
-                from translog_quote.pipeline.audit import AuditEvent, AuditEventType
+            packet = packet.model_copy(
+                update={"client_note": to_client, "internal_note": internal, "edited_body": edited}
+            )
+            from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 
+            if to_client or internal:
                 self.audit.record(
                     AuditEvent(
                         request_id=request.request_id,
@@ -956,6 +967,15 @@ class LiveSession:
                             "client_note": to_client,
                             "internal_note": internal,
                         },
+                    )
+                )
+            if edited:
+                self.audit.record(
+                    AuditEvent(
+                        request_id=request.request_id,
+                        event=AuditEventType.QUOTATION_EDITED,
+                        at=self._clock.now(),
+                        detail={"by": decision.by, "chars": len(edited)},
                     )
                 )
         self._gate.record(decision)
@@ -2713,6 +2733,19 @@ def _checked_note(note: str | None) -> str:
             f"A note can be at most {NOTE_MAX_CHARS} characters; this one is {len(text)}."
         )
     return text
+
+
+def _checked_edited_body(text: str | None) -> str:
+    """The client email as the approving person rewrote it: newlines folded,
+    trimmed, refused when longer than `EDITED_BODY_MAX_CHARS` — never cut.
+    ``None`` or blank means no rewrite: the standard text is sent."""
+    body = (text or "").replace("\r\n", "\n").strip()
+    if len(body) > EDITED_BODY_MAX_CHARS:
+        raise LiveSequenceError(
+            f"The edited email can be at most {EDITED_BODY_MAX_CHARS} characters; "
+            f"this one is {len(body)}."
+        )
+    return body
 
 
 _CLASS_PREFIX = re.compile(r"^[A-Za-z_][\w.]*: ")

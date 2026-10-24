@@ -28,6 +28,9 @@ const ui = {
   clientNote: {},
   internalNote: {},
   preview: {},
+  /* The client email as the operator rewrote it in the preview, per card:
+     { key: the rate it was written for, text }. Sent verbatim on APPROVE. */
+  editedBody: {},
   expandedFamilies: {},
   busy: false,
   busyLabel: null,
@@ -1462,22 +1465,71 @@ async function fetchPreview(approval) {
 
 function previewPanel(approval) {
   const entry = ui.preview[approval.reference];
+  const edit = ui.editedBody[approval.reference];
   const show = button(entry ? "Refresh the client email preview" : "Preview the client email", "secondary",
     () => fetchPreview(approval), false);
-  if (!entry) return el("div", { class: "preview-panel" }, show);
-  const stale = entry.key !== currentChoices(approval).selected
-    || entry.note !== (ui.clientNote[approval.reference] || "");
+  if (!entry && !edit) return el("div", { class: "preview-panel" }, show);
+  const stale = entry && !entry.loading && !entry.error
+    && (entry.key !== currentChoices(approval).selected
+      || entry.note !== (ui.clientNote[approval.reference] || ""));
   return el("div", { class: "preview-panel" },
     el("div", { class: "preview-actions" }, show,
-      button("Hide preview", "secondary", () => { delete ui.preview[approval.reference]; render(); }, false)),
-    entry.loading ? el("p", { class: "muted small" }, "Composing the email…")
-      : entry.error ? el("p", { class: "preview-error" }, entry.error)
+      entry ? button("Hide preview", "secondary", () => { delete ui.preview[approval.reference]; render(); }, false) : null),
+    entry && entry.loading ? el("p", { class: "muted small" }, "Composing the email…")
+      : entry && entry.error ? el("p", { class: "preview-error" }, entry.error)
       : el("div", { class: "email-preview" },
-          stale ? el("p", { class: "preview-stale" },
+          stale && !edit ? el("p", { class: "preview-stale" },
             "The rate or the note changed since this preview — refresh it to see what will be sent.") : null,
-          el("p", { class: "email-preview-head small" }, `To: ${entry.to}`),
-          el("p", { class: "email-preview-head small" }, `Subject: ${entry.subject}`),
-          el("pre", { class: "email-preview-body" }, entry.body)));
+          entry ? el("p", { class: "email-preview-head small" }, `To: ${entry.to}`) : null,
+          entry ? el("p", { class: "email-preview-head small" }, `Subject: ${entry.subject}`) : null,
+          edit ? editPanel(approval, edit)
+            : el("pre", { class: "email-preview-body" }, entry.body),
+          !edit && !stale ? button("Edit this email before sending", "secondary", () => {
+              ui.editedBody[approval.reference] = { key: entry.key, text: entry.body };
+              render();
+            }, false) : null));
+}
+
+/* The edited client email for a card: what the operator rewrote, and whether
+   it was written for the rate now selected. An edit for another rate is never
+   sent — the figures in it would be wrong. */
+function editedBodyFor(approval) {
+  const edit = approval ? ui.editedBody[approval.reference] : null;
+  if (!edit) return null;
+  return { text: edit.text, stale: edit.key !== currentChoices(approval).selected };
+}
+
+/* The preview turned into a text box. What is typed here is what the client
+   receives, exactly — instead of the composed text, not in addition to it. */
+function editPanel(approval, edit) {
+  const max = approval.edited_body_max_chars || 12000;
+  const counter = el("span", { class: "note-count muted small" }, `${edit.text.length}/${max}`);
+  const area = el("textarea", {
+    class: "email-edit-input",
+    rows: "18",
+    maxlength: String(max),
+    "aria-label": "Client email, editable — sent exactly as written",
+    onFocus: () => { ui.editing = true; },
+    onBlur: () => { ui.editing = false; },
+    onInput: (event) => {
+      edit.text = event.target.value;
+      counter.textContent = `${event.target.value.length}/${max}`;
+    },
+  });
+  area.value = edit.text;
+  const forAnotherRate = edit.key !== currentChoices(approval).selected;
+  return el("div", { class: "email-edit" },
+    forAnotherRate
+      ? el("p", { class: "preview-stale" },
+          "This edited email was written for a different rate, so it will not be sent. " +
+          "Discard it, or select that rate again.")
+      : el("p", { class: "muted small" },
+          "Sent exactly as written below, in place of the standard text. The note to the client " +
+          "above is not added to it; the recipient and subject stay as shown."),
+    area, counter,
+    el("div", { class: "preview-actions" },
+      button("Discard edits — send the standard text", "secondary",
+        () => { delete ui.editedBody[approval.reference]; render(); }, false)));
 }
 
 /* The three columns. A rate that is both fastest and cheapest is shown once,
@@ -1550,7 +1602,13 @@ function rateComparison(approval) {
 function decisionRow(approval) {
   const hasOptions = Boolean(approval && (approval.options || []).length);
   const choices = hasOptions ? currentChoices(approval) : null;
-  const label = choices ? `APPROVE — send ${choiceLabel(choices)}` : "APPROVE — send quotation";
+  /* An email the operator rewrote goes with the decision; one written for a
+     rate no longer selected blocks APPROVE instead of being sent with the
+     wrong figures. */
+  const edit = editedBodyFor(approval);
+  const blocked = Boolean(edit && edit.stale);
+  const label = (choices ? `APPROVE — send ${choiceLabel(choices)}` : "APPROVE — send quotation")
+    + (edit && !edit.stale ? " (edited email)" : "");
   const approve = button(label, "approve",
     () => post("quotation/decide",
       Object.assign(
@@ -1559,14 +1617,17 @@ function decisionRow(approval) {
         approval ? {
           client_note: ui.clientNote[approval.reference] || "",
           internal_note: ui.internalNote[approval.reference] || "",
-        } : {}),
+        } : {},
+        edit && !edit.stale ? { body_text: edit.text } : {}),
       "Sending quotation…"),
-    !canDecide());
+    !canDecide() || blocked);
   const decline = button("DECLINE — send nothing", "decline",
     () => post("quotation/decide", { decision: "decline", by: ui.approver, reason: ui.declineReason }, "Recording decline…"),
     !canDecide());
   return el("div", { class: "decision-actions" },
-    approverField(approve, decline), approve, decline);
+    approverField(approve, decline), approve, decline,
+    blocked ? el("p", { class: "preview-stale" },
+      "The edited email above was written for a different rate. Discard it or select that rate to approve.") : null);
 }
 
 function renderDetail() {

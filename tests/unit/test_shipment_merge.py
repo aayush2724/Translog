@@ -287,6 +287,20 @@ def test_a_restated_commodity_is_not_a_conflict_and_keeps_the_fuller_wording() -
     assert FieldName.COMMODITY in result.unchanged
 
 
+def test_a_plural_restatement_is_not_a_conflict() -> None:
+    """Live 2026-10-24 (F3): a cargo-type reply of "pharmaceuticals" was also
+    read as the commodity and raised as a conflict with the enquiry's
+    "Vaccines (pharmaceutical, temperature controlled)"; the client was then
+    asked to choose between two wordings of the same cargo."""
+    existing = _with(commodity="Vaccines (pharmaceutical, temperature controlled)")
+
+    result = merge_shipment(existing, ExtractedFields(commodity="pharmaceuticals"))
+
+    assert result.conflicts == ()
+    assert result.record.commodity == "Vaccines (pharmaceutical, temperature controlled)"
+    assert FieldName.COMMODITY in result.unchanged
+
+
 def test_a_reply_adding_detail_to_the_commodity_keeps_the_detail() -> None:
     result = merge_shipment(
         _with(commodity="batteries"), ExtractedFields(commodity="Lithium-ion batteries, UN3481")

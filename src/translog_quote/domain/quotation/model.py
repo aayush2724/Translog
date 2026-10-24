@@ -27,6 +27,10 @@ from translog_quote.domain.validation import ValidationResult
 NOTE_MAX_CHARS = 1000
 
 
+EDITED_BODY_MAX_CHARS = 12000
+"""Upper bound on a client email the approving person rewrote by hand."""
+
+
 class ReviewPacket(BaseModel):
     """Everything the quotation maker sees before deciding.
 
@@ -61,6 +65,10 @@ class ReviewPacket(BaseModel):
     internal_note: str = ""
     """An optional note for the approver email and the audit only. Never part
     of anything sent to the client."""
+    edited_body: str = ""
+    """The client email as the approving person rewrote it before approving,
+    sent instead of the composed text. Empty: the standard quotation goes out.
+    The subject and the recipient are never editable here."""
 
 
 class Approved(BaseModel):

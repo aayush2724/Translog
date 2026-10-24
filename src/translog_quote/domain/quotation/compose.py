@@ -318,6 +318,13 @@ def compose_review_body(packet: ReviewPacket, *, is_simulated: bool) -> str:
     if packet.internal_note.strip():
         lines += ["", "INTERNAL NOTE (not sent to the client)", "-" * 60]
         lines += [f"  {line}" for line in packet.internal_note.strip().splitlines()]
+    if packet.edited_body.strip():
+        lines += [
+            "",
+            "CLIENT EMAIL AS REWRITTEN BY THE APPROVER (sent instead of the standard text)",
+            "-" * 60,
+        ]
+        lines += [f"  {line}" for line in packet.edited_body.strip().splitlines()]
 
     if is_simulated:
         lines += ["", "-" * 60, SIMULATED_RATE_NOTICE]
@@ -474,7 +481,12 @@ def build_quotation(packet: ReviewPacket, approved: Approved, *, is_simulated: b
         request_id=packet.request_id,
         record=packet.record,
         selection=packet.selection,
-        body_text=compose_quotation_body(
+        # The approving person may have rewritten the client email on the
+        # desk; what they approved is what goes out, verbatim. Otherwise the
+        # standard text, composed from the same packet the preview used.
+        body_text=packet.edited_body
+        if packet.edited_body.strip()
+        else compose_quotation_body(
             packet.record,
             packet.selection,
             reference=packet.request_id,

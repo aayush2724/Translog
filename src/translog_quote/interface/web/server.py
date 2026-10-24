@@ -182,6 +182,9 @@ def _live_decide(session: LiveSession | MultiAccountSession, body: dict[str, obj
         # with the quotation, and an internal note for the approver email/audit.
         client_note=_str_or_none(body.get("client_note")),
         internal_note=_str_or_none(body.get("internal_note")),
+        # The client email as the operator rewrote it in the preview, sent in
+        # place of the composed text. Bounded by the session; blank = standard.
+        body_text=_str_or_none(body.get("body_text")),
     )
 
 

@@ -1680,7 +1680,7 @@ checkAsync("notes are sent with APPROVE, and the preview asks the server and fla
     calls.push({ url, body: JSON.parse(options.body) });
     const payload = url.endsWith("/quotation/preview")
       ? { to: "client@example.com", subject: "Air freight quotation R-9", body: "QUOTATION\n...\nNOTE FROM TRANSLOG" }
-      : { requests: [] };
+      : snapshotWith([]);  /* the decision at the end completes and re-reads the state */
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
   });
   t.ui.selected = "R-9";
@@ -1709,6 +1709,54 @@ checkAsync("notes are sent with APPROVE, and the preview asks the server and fla
   const decide = calls.find((c) => c.url === "/api/live/quotation/decide");
   eq(decide.body.client_note, "Please confirm by Friday.", "client note posted");
   eq(decide.body.internal_note, "ops ok", "internal note posted");
+});
+
+checkAsync("the preview can be edited; the edited text goes with APPROVE; an edit for another rate blocks it", async () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    const payload = url.endsWith("/quotation/preview")
+      ? { to: "client@example.com", subject: "Air freight quotation R-9", body: "QUOTATION\nAir freight: 18499 Rs" }
+      : snapshotWith([]);  /* a decision completes and re-reads the state */
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
+  });
+  t.ui.selected = "R-9";
+  const approval = comparisonApproval({ edited_body_max_chars: 12000 });
+  let section = t.sectionApproval(detailWith(approval));
+  eq(section.findAll(isButton).some((b) => /Edit this email/.test(b.textContent)), false,
+    "no edit before the email has been composed");
+  await section.findAll(isButton).find((b) => /Preview the client email/.test(b.textContent)).listeners.click[0]();
+  section = t.sectionApproval(detailWith(approval));
+  section.findAll(isButton).find((b) => /Edit this email/.test(b.textContent)).fire("click");
+  section = t.sectionApproval(detailWith(approval));
+  const box = section.find((n) => n.tagName === "textarea" && n.className === "email-edit-input");
+  eq(box.value, "QUOTATION\nAir freight: 18499 Rs", "the box starts with the composed email");
+  box.fire("input", { target: { value: "Dear client, 18499 Rs all in." } });
+  section.find((n) => isInput(n) && n.className === "approver-input").fire("input", { target: { value: "Aayush" } });
+  section = t.sectionApproval(detailWith(approval));
+  eq(/edited email/.test(approveButton(section).textContent), true, "APPROVE says the edited email goes");
+  approveButton(section).fire("click");
+  const decide = calls.find((c) => c.url === "/api/live/quotation/decide");
+  eq(decide.body.body_text, "Dear client, 18499 Rs all in.", "the edited text is posted with the decision");
+  eq(decide.body.option, "cheapest", "for the rate it was written for");
+  /* The posted decision is left in flight, as every other check leaves its
+     last click; only the busy flag it set is cleared so the rest of this check
+     can read the buttons. (Yielding to the event loop here would also run the
+     earlier checks' in-flight posts, which the runner never waits for.) */
+  t.ui.busy = false;
+  t.ui.busyLabel = null;
+
+  t.ui.rateOption["R-9"] = "fastest";
+  section = t.sectionApproval(detailWith(approval));
+  eq(approveButton(section).attrs.disabled, "disabled", "an edit written for another rate blocks APPROVE");
+  eq(/written for a different rate/.test(section.textContent), true, "and the card says why");
+  section.findAll(isButton).find((b) => /Discard edits/.test(b.textContent)).fire("click");
+  section = t.sectionApproval(detailWith(approval));
+  eq(section.find((n) => n.tagName === "textarea" && n.className === "email-edit-input"), null, "the box is gone");
+  eq(Boolean(approveButton(section).attrs.disabled), false, "and APPROVE is back");
+  approveButton(section).fire("click");
+  const plain = calls.filter((c) => c.url === "/api/live/quotation/decide").pop();
+  eq("body_text" in plain.body, false, "no edited text is posted after a discard");
 });
 
 check("on simulated data the banner appears once, on the approval card", () => {
