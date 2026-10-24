@@ -60,6 +60,7 @@ from translog_quote.domain.rates import (
     recommended_strategy,
     select_rate,
 )
+from translog_quote.domain.scope import domestic_note, is_domestic_india
 from translog_quote.domain.shipment import DeliveryType, FieldName
 from translog_quote.domain.validation import validate_shipment
 from translog_quote.domain.workflow import TERMINAL_STATES, RequestState
@@ -1685,6 +1686,14 @@ class LiveSession:
                 request
             ):
                 continue
+            # WebCargo-specific, so live browser mode only: the simulated
+            # provider still prices a domestic lane in a local demo.
+            if (
+                browser_mode
+                and request.rate_job_id is None
+                and self._hand_over_if_domestic(request)
+            ):
+                continue
             if browser_mode:
                 self._advance_browser_rate_search(request)
             else:
@@ -1805,7 +1814,24 @@ class LiveSession:
                 # its own TTL and is not auto re-enqueued, so a broken search
                 # does not hammer the single browser worker on every poll. The
                 # operator sees a plain message, not the raw exception class.
-                request.rate_failure = _plain_failure(status.error)
+                # A failure that is a property of THIS request (the provider's
+                # page did not behave for it, or refused a place we cannot tie
+                # to either end) will fail the same way on every retry: it goes
+                # to a person, resolvable from the desk, instead of sitting at
+                # VALIDATED with no action (live 2026-10-24, DEL->BOM). Session,
+                # login and timeout failures stay visible and are retried.
+                if _is_request_failure(status.error):
+                    plain = _plain_failure(status.error)
+                    self._hand_over_to_person(
+                        request,
+                        f"The WebCargo search failed for this request: {plain} "
+                        "Handed to a person; no client email was sent. If several "
+                        "requests fail the same way, WebCargo's page may have changed: "
+                        "check the worker before quoting by hand.",
+                        {"reason": "rate_search_failed", "error": plain[:300]},
+                    )
+                else:
+                    request.rate_failure = _plain_failure(status.error)
         else:
             # QUEUED / STARTED: in flight. Clear any stale failure so a job the
             # worker REQUEUED after a session loss (it briefly showed FAILED, and
@@ -1904,12 +1930,20 @@ class LiveSession:
     def _hand_over_no_rates(
         self, request: LiveRequest, note: str, detail: dict[str, object]
     ) -> None:
-        """An empty search a person must judge: VALIDATED -> MANUAL_REVIEW with
-        ``note``, nothing emailed, committed durably so a restart neither
-        re-runs the search nor emails."""
+        """An empty search a person must judge (see ``_hand_over_to_person``)."""
+        self._hand_over_to_person(request, note, {**detail, "returned": 0})
+
+    def _hand_over_to_person(
+        self, request: LiveRequest, note: str, detail: dict[str, object]
+    ) -> None:
+        """VALIDATED -> MANUAL_REVIEW with ``note``, nothing emailed, committed
+        durably so a restart neither re-runs the search nor emails. The operator
+        resolves it from the desk."""
         request.state = RequestState.MANUAL_REVIEW
         request.manual_review_notes = (note,)
         request.packet = None
+        request.rate_job_id = None
+        request.rate_failure = None
 
         from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 
@@ -1918,7 +1952,7 @@ class LiveSession:
                 request_id=request.request_id,
                 event=AuditEventType.MANUAL_REVIEW_ESCALATED,
                 at=self._clock.now(),
-                detail={**detail, "notes": [note], "returned": 0},
+                detail={**detail, "notes": [note]},
             )
         )
         stored = self._working.get_request(request.request_id)
@@ -2172,6 +2206,26 @@ class LiveSession:
             if f"location suggestion for {code!r}" in error:
                 places.append(UnresolvedPlace(field=field_name, stated=stated))
         return tuple(places)
+
+    def _hand_over_if_domestic(self, request: LiveRequest) -> bool:
+        """Hand a domestic Indian lane to a person before any search. Returns
+        ``True`` when it did, so the caller does not enqueue."""
+        record = request.record
+        if not record.origin or not record.destination:
+            return False
+        try:
+            origin = self._resolver.resolve(record.origin).code
+            destination = self._resolver.resolve(record.destination).code
+        except UnresolvedLocation:
+            return False
+        if not is_domestic_india(origin, destination):
+            return False
+        self._hand_over_to_person(
+            request,
+            domestic_note(record.origin, record.destination),
+            {"reason": "domestic_lane", "origin": origin, "destination": destination},
+        )
+        return True
 
     def _draft_location_clarification_if_unresolved(self, request: LiveRequest) -> bool:
         """Draft a location clarification when a stated place cannot be resolved.
@@ -2661,7 +2715,16 @@ def _checked_note(note: str | None) -> str:
     return text
 
 
-_CLASS_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9_]*: ")
+_CLASS_PREFIX = re.compile(r"^[A-Za-z_][\w.]*: ")
+
+#: Worker failures that belong to one request and recur on every retry.
+_REQUEST_FAILURES = ("ContractViolation", "UnresolvedLocation")
+
+
+def _is_request_failure(error: str | None) -> bool:
+    """Whether a failed job's error is a property of the request, not of the
+    worker's session or the network (those stay visible and are retried)."""
+    return bool(error) and any(name in error for name in _REQUEST_FAILURES)  # type: ignore[operator]
 
 
 def _plain_failure(error: str | None) -> str:
