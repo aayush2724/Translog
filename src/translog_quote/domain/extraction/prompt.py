@@ -157,7 +157,9 @@ Fields, with the exact representation required:
                      appear in. "24 (width) x 34 (length) x 6 (breadth)" is
                      length 34, width 24, height 6. When no axes are labelled,
                      take the numbers in the order written as length, width,
-                     height. Feet and inches together ("2'6\" x 1'8\" x 1'4\"",
+                     height. A leading piece count is never a side: "3 x
+                     50x40x40 cm" for 3 pieces is length 50, width 40,
+                     height 40. Feet and inches together ("2'6\" x 1'8\" x 1'4\"",
                      "2 ft 6 in") cannot be one number: give each side as a
                      string exactly as written and set "unit": "ft-in", for
                      example {"length": "2 ft 6 in", "width": "1 ft 8 in",

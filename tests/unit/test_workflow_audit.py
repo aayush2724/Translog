@@ -182,11 +182,14 @@ def test_a_complete_enquiry_runs_to_quotation(settings: Settings) -> None:
 # --- C. a reply from a different address ----------------------------------------
 
 
-def test_a_reply_correlates_by_headers_not_by_sender(settings: Settings) -> None:
-    """The client answers from a different address than they wrote from.
+def test_a_reply_from_another_address_is_shown_not_merged(settings: Settings) -> None:
+    """Someone other than the client answers in the client's thread.
 
-    Correlation is by RFC header chain, so this must still land on the right
-    request — and must not be mistaken for a new enquiry.
+    Correlation is by RFC header chain, so it still lands on the right request
+    and is never mistaken for a new enquiry. But headers are not secret: until
+    2026-10-24 the reply was merged and its sender became the client, so the
+    quotation went to whoever replied. Now it is shown to the desk (a late
+    message) and nothing is merged or redirected.
     """
     sink = CollectingEmailSink()
     first = enquiry("DELHI", "buyer@example.com", 0)
@@ -201,16 +204,41 @@ def test_a_reply_correlates_by_headers_not_by_sender(settings: Settings) -> None
     request = find(session, "Delhi")
     session.approve_clarification(by=APPROVER, request_id=request.request_id)  # type: ignore[attr-defined]
 
-    colleague = reply_to(first, "REPLY", 30).model_copy(
-        update={"from_address": "assistant@example.com"}
+    other = reply_to(first, "REPLY", 30).model_copy(
+        update={"from_address": "someone-else@example.net"}
     )
-    mailbox.add(colleague)
+    mailbox.add(other)
     session.poll()
 
-    settled = find(session, "Delhi")
-    assert settled.reply_received is True  # type: ignore[attr-defined]
-    assert settled.state is RequestState.RATE_SELECTED  # type: ignore[attr-defined]
+    held = find(session, "Delhi")
+    assert held.state is RequestState.CLARIFICATION_SENT  # type: ignore[attr-defined]
+    assert held.client_address == "buyer@example.com"  # type: ignore[attr-defined]
+    assert [m.message_id for m in held.late_messages] == [other.message_id]  # type: ignore[attr-defined]
     assert len(session.requests) == 1, "the reply must not become a second request"
+
+
+def test_the_client_replying_with_different_case_is_still_the_client(
+    settings: Settings,
+) -> None:
+    sink = CollectingEmailSink()
+    first = enquiry("DELHI", "buyer@example.com", 0)
+    mailbox = Mailbox(first)
+    session = build(
+        settings,
+        mailbox,
+        KeyedExtractor({"DELHI": partial("Delhi", "Muscat"), "REPLY": only_delivery()}),
+        sink,
+    )
+    session.poll()
+    request = find(session, "Delhi")
+    session.approve_clarification(by=APPROVER, request_id=request.request_id)  # type: ignore[attr-defined]
+
+    mailbox.add(
+        reply_to(first, "REPLY", 30).model_copy(update={"from_address": "Buyer@Example.com"})
+    )
+    session.poll()
+
+    assert find(session, "Delhi").state is RequestState.RATE_SELECTED  # type: ignore[attr-defined]
 
 
 # --- D. several requests at once, replied to out of order -----------------------

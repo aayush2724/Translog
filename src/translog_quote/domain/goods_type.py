@@ -76,8 +76,16 @@ def _normalise(text: str | None) -> str:
     return " ".join(text.casefold().translate(_PUNCTUATION).split())
 
 
+#: Sentence punctuation, flattened too before WORD matching. Without it a word
+#: that ends a sentence keeps its stop and never matches: "Electronics with
+#: lithium." and "Dangerous goods." were auto-searched as General Cargo with no
+#: hold (2026-10-24 review). Only the token path: ``_normalise`` also feeds the
+#: operator-pick fingerprint, which must not change under existing picks.
+_SENTENCE_PUNCTUATION = str.maketrans(dict.fromkeys(".:;!?", " "))
+
+
 def _tokens(text: str | None) -> list[str]:
-    return _normalise(text).split()
+    return _normalise(text).translate(_SENTENCE_PUNCTUATION).split()
 
 
 def _has_special_handling(commodity: str, special_handling: tuple[str, ...]) -> bool:

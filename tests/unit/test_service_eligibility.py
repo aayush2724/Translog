@@ -338,8 +338,13 @@ def test_a_zero_row_dead_end_notifies_once_and_persists_the_closed_state(
     """
     store = InMemoryStore()
     sink = CollectingEmailSink()
+    # This session runs on the real clock, so the stated date lands far ahead;
+    # the horizon hand-over is off here — this test is about the notice itself.
+    no_horizon = settings.model_copy(
+        update={"webcargo": settings.webcargo.model_copy(update={"search_horizon_days": 0})}
+    )
     session = LiveSession(
-        settings,
+        no_horizon,
         source=StubSource(_enquiry()),  # type: ignore[arg-type]
         sink=sink,
         extractor=ScriptedExtractor(_door_extraction()),  # type: ignore[arg-type]
