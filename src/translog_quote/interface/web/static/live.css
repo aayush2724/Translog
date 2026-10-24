@@ -692,6 +692,20 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   overflow: auto;
 }
 .preview-stale { margin: 0 0 0.4rem; color: #92400e; font-size: 0.8rem; }
+/* The preview turned into a text box: what is typed is what the client gets. */
+.email-edit { display: grid; gap: 0.3rem; margin-top: 0.4rem; }
+.email-edit-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--wc-line);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  resize: vertical;
+  background: #fff;
+}
 .preview-error { color: #b42318; font-size: 0.82rem; }
 /* The decision stays in reach while the columns are scrolled. */
 .approval-card .decision-actions {

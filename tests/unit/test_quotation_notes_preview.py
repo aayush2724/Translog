@@ -25,7 +25,7 @@ from tests.unit.test_rate_strategy_options import (
 from tests.unit.test_webcargo_extraction import record
 
 from translog_quote.adapters.webcargo.browser.mapper import map_record
-from translog_quote.domain.quotation import NOTE_MAX_CHARS
+from translog_quote.domain.quotation import EDITED_BODY_MAX_CHARS, NOTE_MAX_CHARS
 from translog_quote.interface.web import live_serialize
 from translog_quote.interface.web.live_session import LiveSequenceError
 from translog_quote.interface.web.server import _LIVE_ACTIONS, _LIVE_READS
@@ -135,6 +135,102 @@ def test_a_decline_ignores_the_notes_and_sends_nothing(
 
     assert len(web.to_client(sink)) == to_client_before
     assert not [e for e in session.audit.events if e.event is AuditEventType.QUOTATION_NOTE]  # type: ignore[union-attr]
+
+
+# --- the edited email -------------------------------------------------------------
+
+EDITED = (
+    "Dear Priya,\n\nOur rate for your 4 cartons is Rs 18,499 all in.\n\n"
+    "Kind regards,\nTranslog"
+)
+
+
+def test_an_edited_email_is_sent_verbatim_and_recorded(
+    settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _ready(settings, sink, monkeypatch)
+
+    session.decide(
+        _rid(session),
+        choice="approve",
+        by=APPROVER,
+        option="cheapest",
+        client_note=NOTE,
+        body_text="\r\n" + EDITED + "\r\n",
+    )
+
+    assert _quotation_body(sink) == EDITED  # exactly as written, nothing appended
+    review = _review(sink)
+    assert "CLIENT EMAIL AS REWRITTEN BY THE APPROVER" in review
+    assert "  Our rate for your 4 cartons is Rs 18,499 all in." in review
+    events = session.audit.events  # type: ignore[union-attr]
+    edits = [e for e in events if e.event is AuditEventType.QUOTATION_EDITED]
+    assert len(edits) == 1
+    assert edits[0].detail == {"by": APPROVER, "chars": len(EDITED)}
+    record_json = live_serialize.decision_json(only_request(session))  # type: ignore[arg-type]
+    assert record_json is not None
+    assert record_json["edited_body"] == EDITED
+    assert only_request(session).packet.edited_body == EDITED  # type: ignore[attr-defined,union-attr]
+
+
+def test_a_blank_edit_sends_the_standard_text(
+    settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _ready(settings, sink, monkeypatch)
+
+    session.decide(_rid(session), choice="approve", by=APPROVER, client_note=NOTE, body_text=" \n ")
+
+    body = _quotation_body(sink)
+    assert "Air freight:" in body
+    assert "NOTE FROM TRANSLOG" in body
+    events = session.audit.events  # type: ignore[union-attr]
+    assert not [e for e in events if e.event is AuditEventType.QUOTATION_EDITED]
+    record_json = live_serialize.decision_json(only_request(session))  # type: ignore[arg-type]
+    assert record_json is not None
+    assert record_json["edited_body"] is None
+
+
+def test_a_too_long_edit_is_refused_before_anything_happens(
+    settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _ready(settings, sink, monkeypatch)
+    before = len(sink.sent)
+
+    with pytest.raises(LiveSequenceError, match=f"at most {EDITED_BODY_MAX_CHARS} characters"):
+        session.decide(
+            _rid(session),
+            choice="approve",
+            by=APPROVER,
+            body_text="x" * (EDITED_BODY_MAX_CHARS + 1),
+        )
+
+    assert len(sink.sent) == before
+    assert only_request(session).decision is None  # type: ignore[attr-defined]
+
+
+def test_a_decline_ignores_the_edit_and_sends_nothing(
+    settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _ready(settings, sink, monkeypatch)
+    to_client_before = len(web.to_client(sink))
+
+    session.decide(_rid(session), choice="decline", by=APPROVER, reason="no", body_text=EDITED)
+
+    assert len(web.to_client(sink)) == to_client_before
+    assert not [e for e in session.audit.events if e.event is AuditEventType.QUOTATION_EDITED]  # type: ignore[union-attr]
+
+
+def test_the_decide_route_passes_the_edited_text_through() -> None:
+    seen: dict[str, object] = {}
+
+    class _Session:
+        def decide(self, request_id: str, **kwargs: object) -> None:
+            seen.update(kwargs, request_id=request_id)
+
+    body = {"request_id": "R-1", "decision": "approve", "by": "A", "body_text": EDITED}
+    _LIVE_ACTIONS["quotation/decide"](_Session(), body)  # type: ignore[arg-type]
+    assert seen["body_text"] == EDITED
+    assert seen["request_id"] == "R-1"
 
 
 # --- preview ----------------------------------------------------------------------

@@ -43,6 +43,7 @@ class AuditEventType(StrEnum):
     RATE_SELECTED = "rate_selected"
     RATE_OPTION_CHOSEN = "rate_option_chosen"
     QUOTATION_NOTE = "quotation_note"
+    QUOTATION_EDITED = "quotation_edited"
     NO_RATES_NOTICE_SENT = "no_rates_notice_sent"
     APPROVAL_REQUESTED = "approval_requested"
     APPROVAL_DECIDED = "approval_decided"

@@ -1023,10 +1023,7 @@ class ClarificationWorkflow:
         del self._pending[request_id]
         state = self._advance(request_id, stored.state, RequestState.CLARIFICATION_SENT)
         self._emit(request_id, AuditEventType.CLARIFICATION_SENT, {"approved_by": by})
-        asked = tuple(
-            f"{FIELD_LABELS[u.field]}: {u.detail}" if u.detail else FIELD_LABELS[u.field]
-            for u in held.message.unresolved
-        )
+        asked = tuple(_asked_item(u) for u in held.message.unresolved)
         self._store.save_request(stored.model_copy(update={"state": state, "asked_about": asked}))
         return approval
 
@@ -1430,6 +1427,26 @@ def _abandoned_note_places(places: Sequence[UnresolvedPlace], rounds: int) -> st
 def _reply_subject(inbound: str, fallback: str) -> str:
     subject = inbound.strip() or fallback
     return subject if subject.lower().startswith("re:") else f"Re: {subject}"
+
+
+def _asked_item(unresolved: UnresolvedField) -> str:
+    """One line of the "QUESTIONS THE DESK ASKED" context for the next reply.
+
+    Most items read "Label: detail", where the detail is what the client wrote
+    earlier ("Dimensions: 50 x 40 x 40" so a reply of "cm" is read against those
+    numbers). A place is the exception: its detail is the wording we could NOT
+    use ("Dubai International Airport"), and written as "Destination: Dubai
+    International Airport" the model read it as the destination and discarded
+    the client's actual answer ("dxb") — three rounds in a row, live
+    2026-10-24, until the round budget handed the request to a person. For a
+    place the question itself is the context, so the earlier wording appears
+    only as the thing that could not be resolved.
+    """
+    if unresolved.field in (FieldName.ORIGIN, FieldName.DESTINATION):
+        return unresolved.question
+    if unresolved.detail:
+        return f"{FIELD_LABELS[unresolved.field]}: {unresolved.detail}"
+    return FIELD_LABELS[unresolved.field]
 
 
 def _same_sender(sender: str, client: str) -> bool:

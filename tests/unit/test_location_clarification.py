@@ -76,10 +76,12 @@ class _Source:
 class _ScriptedExtractor:
     def __init__(self, *results: ExtractionResult) -> None:
         self._results = list(results)
+        self.asked: list[tuple[str, ...]] = []
 
     def extract_shipment(
         self, _text: str, *, asked_about: tuple[str, ...] = ()
     ) -> ExtractionResult:
+        self.asked.append(asked_about)
         return self._results.pop(0)
 
 
@@ -517,6 +519,36 @@ def test_a_reply_replaces_the_place_and_enqueues(
     assert request.clarification is None
     assert len(spy.enqueued) == 1
     assert spy.enqueued[0].destination == "Dubai (DXB)"
+
+
+def test_the_reply_context_for_a_place_is_the_question_not_the_old_wording(
+    browser: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live 2026-10-24: the context handed to the model with the client's reply
+    read "Destination: Dubai International Airport" — the wording we could not
+    use, formatted like an answer. The model took it as the destination and
+    discarded the real reply ("dxb") three rounds running, until the budget
+    handed the request to a person. A place's context is the question asked."""
+    _install_queue(monkeypatch, QueueSpy())
+    enquiry = _email("<enq@x>", "Delhi to Dubai", 0)
+    reply = _email("<rep@x>", "Re: Delhi to Dubai", 5, in_reply_to="<enq@x>")
+    extractor = _ScriptedExtractor(_complete("Delhi, India", "Dubai, UAE"), _reply("DXB"))
+    session = _session(
+        browser,
+        source=_Source((enquiry,), (enquiry, reply)),
+        extractor=extractor,
+        sink=CollectingEmailSink(),
+    )
+
+    session.poll()
+    held = _held(session)
+    session.approve_clarification(by=APPROVER, request_id=held.request_id)
+    session.poll()
+
+    assert extractor.asked[0] == ()  # the first email answers nothing
+    assert extractor.asked[1] == (location_question(FieldName.DESTINATION, "Dubai, UAE"),)
+    assert "Destination: Dubai, UAE" not in extractor.asked[1]
+    assert session.requests[held.request_id].record.destination == "DXB"
 
 
 def test_repeated_unresolvable_replies_escalate_to_manual_review(

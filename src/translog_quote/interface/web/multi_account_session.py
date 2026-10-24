@@ -189,6 +189,7 @@ class MultiAccountSession:
         rate_ref: str | None = None,
         client_note: str | None = None,
         internal_note: str | None = None,
+        body_text: str | None = None,
     ) -> LiveRequest:
         return self._owner(request_id).decide(
             request_id,
@@ -199,6 +200,7 @@ class MultiAccountSession:
             rate_ref=rate_ref,
             client_note=client_note,
             internal_note=internal_note,
+            body_text=body_text,
         )
 
     def preview_quotation(
