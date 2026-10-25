@@ -888,6 +888,32 @@ def test_a_non_answer_sends_exactly_one_followup_and_keeps_waiting() -> None:
     assert stored.clarification_followup_sent_at is not None, "deadline persisted"
 
 
+def test_a_terse_reply_after_a_followup_keeps_the_clarification_context() -> None:
+    """Regression: the reminder keeps the request at CLARIFICATION_SENT, so the
+    next reply must still be read against the question the desk asked. The
+    follow-up save rebuilt a fresh request and dropped ``asked_about``, so a
+    terse answer ("3", "cm", "5 Nov") reached the model with no context and was
+    mis-escalated. The save now preserves it (as every sibling save does)."""
+    initial = complete(pcs=ExtractedValue[int].not_stated())
+    extractor = ScriptedExtractor(
+        initial, ExtractionResult(), complete(pcs=ExtractedValue[int].stated(3))
+    )
+    store = InMemoryStore()
+    sink = CollectingEmailSink()
+    wf = ClarificationWorkflow(extractor=extractor, sink=sink, store=store, clock=FixedClock())
+
+    wf.handle(REQ, email("no piece count", n=1))
+    approve(wf)  # stores the pieces question on the request as asked_about
+    wf.handle(REQ, email("still checking, will send shortly", n=2))  # non-answer -> follow-up
+
+    held = store.get_request(REQ)
+    assert held is not None and held.state is RequestState.CLARIFICATION_SENT
+    assert held.asked_about, "the clarification question survives the follow-up save"
+
+    wf.handle(REQ, email("3", n=3))  # the terse answer the reminder asked for
+    assert extractor.asked[-1], "the terse reply was read against the clarification question"
+
+
 def test_a_further_non_answer_inside_the_window_sends_no_second_reminder() -> None:
     """Repeated non-answer must not send unlimited reminders."""
     initial = complete(pcs=ExtractedValue[int].not_stated())

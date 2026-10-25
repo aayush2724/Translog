@@ -1131,6 +1131,28 @@ def test_a_results_page_that_never_settles_fails_loudly() -> None:
         search_with(driver)
 
 
+class _ExpiresMidSearch(FakeDriver):
+    """Authenticated when the search begins (passes the pre-search check), but
+    the session lapses before the results settle, so the submit lands on the
+    login page: the password field is now present while results never settle."""
+
+    def wait_attached(self, selector: str, timeout_seconds: float) -> bool:
+        if selector == pages.LOGIN_PASSWORD_FIELD:
+            return True  # the login page is now showing — the session expired mid-search
+        return super().wait_attached(selector, timeout_seconds)
+
+
+def test_a_session_expiring_mid_search_is_a_session_loss_not_a_settle_timeout() -> None:
+    """A session that lapses AFTER the pre-search authentication check sends the
+    submit to the login page, where the results surface can never settle. That
+    must be raised as WebCargoSessionLost — routed into the established requeue +
+    needs_login recovery — not stranded as a generic settle-timeout failure."""
+    driver = _ExpiresMidSearch(rows=rows_payload(1), never_settles=True)
+
+    with pytest.raises(WebCargoSessionLost, match="login page during the search"):
+        search_with(driver)
+
+
 # --- the settle-timeout carries bounded evidence (diagnostic-only) -----------------
 
 
