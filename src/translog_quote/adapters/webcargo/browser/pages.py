@@ -1060,9 +1060,25 @@ def run_rate_search(
 
     driver.click(SEARCH_BUTTON)
 
-    settled = _await_results(
-        driver, timeout_seconds=search_timeout_seconds, poll_interval_seconds=poll_interval_seconds
-    )
+    try:
+        settled = _await_results(
+            driver,
+            timeout_seconds=search_timeout_seconds,
+            poll_interval_seconds=poll_interval_seconds,
+        )
+    except ContractViolation as exc:
+        # A session that lapsed AFTER the pre-search `verify_authenticated`
+        # check sends this submit back to the login page, where the results
+        # surface can never settle. Recognise that as a session loss — routed
+        # into the established requeue + needs_login recovery (adapter.search ->
+        # mark_session_expired; the worker requeues once and flags login) —
+        # rather than a generic settle-timeout that strands the job FAILED.
+        if login_page_visible(driver, timeout_seconds=navigation_timeout_seconds):
+            raise WebCargoSessionLost(
+                "WebCargo returned its login page during the search; the "
+                "session expired after the pre-search authentication check"
+            ) from exc
+        raise
     _log_search_summary(driver, query)
     if not settled:  # the provider's own "no rates" — a valid empty outcome
         # Kept as evidence: a "0 rates" quote is a business outcome someone may

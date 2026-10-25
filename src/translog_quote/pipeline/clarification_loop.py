@@ -1261,15 +1261,32 @@ class ClarificationWorkflow:
             AuditEventType.CLARIFICATION_FOLLOWUP_SENT,
             {"window_minutes": int(FOLLOWUP_WINDOW.total_seconds() // 60)},
         )
-        self._store.save_request(
-            QuotationRequest(
+        # A reminder keeps the request at CLARIFICATION_SENT, so the save must
+        # keep `asked_about` too — the questions the NEXT reply is read against
+        # (handle() reads it only in this state). The sibling saves use
+        # `model_copy` for exactly this; rebuilding a fresh request here dropped
+        # it, so a terse answer to the reminder ("cm", "5 Nov") was then read
+        # with no context and mis-escalated. A request with nothing stored yet
+        # has no context to keep, so it falls back to the plain construct.
+        stored = self._store.get_request(request_id)
+        if stored is not None:
+            followup = stored.model_copy(
+                update={
+                    "state": RequestState.CLARIFICATION_SENT,
+                    "record": merge.record,
+                    "client_address": email.from_address,
+                    "clarification_followup_sent_at": now,
+                }
+            )
+        else:
+            followup = QuotationRequest(
                 request_id=request_id,
                 state=RequestState.CLARIFICATION_SENT,
                 record=merge.record,
                 client_address=email.from_address,
                 clarification_followup_sent_at=now,
             )
-        )
+        self._store.save_request(followup)
         return self._waiting_outcome(request_id, merge, extraction)
 
     def _send_unattended(self, request_id: str, message: OutboundMessage) -> None:
