@@ -1806,6 +1806,37 @@ checkAsync("the preview can be edited; the edited text goes with APPROVE; an edi
   eq("body_text" in plain.body, false, "no edited text is posted after a discard");
 });
 
+checkAsync("APPROVE sends the rewrite as it stands at click time, not a snapshot from when the box opened", async () => {
+  /* Regression: the operator opens the edit box, types, and clicks APPROVE
+     with no render in between (typing the body or the name never re-renders the
+     row). APPROVE must read the live draft, not a copy captured when the button
+     was built — a live desk sent the composed text because of that. */
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    const payload = url.endsWith("/quotation/preview")
+      ? { to: "client@example.com", subject: "Air freight quotation R-9", body: "QUOTATION\nAir freight: 18499 Rs" }
+      : snapshotWith([]);
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
+  });
+  t.ui.selected = "R-9";
+  t.ui.approver = "Aayush";  /* named up front, so APPROVE is live without a re-render */
+  const approval = comparisonApproval({ edited_body_max_chars: 12000 });
+  let section = t.sectionApproval(detailWith(approval));
+  await section.findAll(isButton).find((b) => /Preview the client email/.test(b.textContent)).listeners.click[0]();
+  section = t.sectionApproval(detailWith(approval));
+  section.findAll(isButton).find((b) => /Edit this email/.test(b.textContent)).fire("click");
+  /* The last render. Nothing re-renders after it: the operator types into the
+     box and clicks the button this render built, exactly as on the desk. */
+  section = t.sectionApproval(detailWith(approval));
+  const box = section.find((n) => n.tagName === "textarea" && n.className === "email-edit-input");
+  box.fire("input", { target: { value: "Dear client, a specially confirmed rate for you." } });
+  approveButton(section).fire("click");
+  const decide = calls.find((c) => c.url === "/api/live/quotation/decide");
+  eq(decide.body.body_text, "Dear client, a specially confirmed rate for you.",
+    "the edit typed after the box opened is what APPROVE sends, not the composed text");
+});
+
 check("on simulated data the banner appears once, on the approval card", () => {
   const t = load();
   const rates = {

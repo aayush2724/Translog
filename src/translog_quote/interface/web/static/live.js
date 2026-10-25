@@ -1662,16 +1662,25 @@ function decisionRow(approval) {
   const label = (choices ? `APPROVE — send ${choiceLabel(choices)}` : "APPROVE — send quotation")
     + (edit && !edit.stale ? " (edited email)" : "");
   const approve = button(label, "approve",
-    () => post("quotation/decide",
-      Object.assign(
-        { decision: "approve", by: ui.approver },
-        choices ? choiceBody(choices.selected) : {},
-        approval ? {
-          client_note: ui.clientNote[approval.reference] || "",
-          internal_note: ui.internalNote[approval.reference] || "",
-        } : {},
-        edit && !edit.stale ? { body_text: edit.text } : {}),
-      "Sending quotation…"),
+    () => {
+      /* Read the rewrite at click time, not render time. Typing in the edit
+         box mutates the stored draft without re-rendering this row, so a
+         snapshot taken when the button was built would miss every edit made
+         after the panel opened — APPROVE would send the composed text the box
+         started with. (The clarification gate reads its live draft the same
+         way.) */
+      const live = editedBodyFor(approval);
+      post("quotation/decide",
+        Object.assign(
+          { decision: "approve", by: ui.approver },
+          choices ? choiceBody(choices.selected) : {},
+          approval ? {
+            client_note: ui.clientNote[approval.reference] || "",
+            internal_note: ui.internalNote[approval.reference] || "",
+          } : {},
+          live && !live.stale ? { body_text: live.text } : {}),
+        "Sending quotation…");
+    },
     !canDecide() || blocked);
   const decline = button("DECLINE — send nothing", "decline",
     () => post("quotation/decide", { decision: "decline", by: ui.approver, reason: ui.declineReason }, "Recording decline…"),
