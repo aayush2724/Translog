@@ -292,6 +292,11 @@ def build_mime(message: OutboundMessage, *, sender_address: str) -> str:
         mime["In-Reply-To"] = parent
         mime["References"] = parent
     mime.set_content(message.body_text)
+    if message.html_body is not None:
+        # multipart/alternative: the plain text set above stays as the fallback a
+        # text-only client shows; the HTML is the richer rendering of the SAME
+        # message. A client that understands HTML shows the last part (the HTML).
+        mime.add_alternative(message.html_body, subtype="html")
 
     return base64.urlsafe_b64encode(mime.as_bytes()).decode("ascii")
 

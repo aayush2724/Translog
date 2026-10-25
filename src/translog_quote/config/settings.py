@@ -11,6 +11,7 @@ import json
 import os
 import re
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -559,6 +560,40 @@ class GoodsTypeSettings(BaseModel):
     aerosol); a configured list replaces it."""
 
 
+class OriginChargeSettings(BaseModel):
+    """One fixed origin local charge. The configuration mirror of the domain's
+    ``OriginCharge``; bootstrap maps the two so the domain stays config-free."""
+
+    model_config = ConfigDict(frozen=True)
+
+    label: str
+    amount: Decimal
+    currency: str = "INR"
+
+
+class QuotationBrandingSettings(BaseModel):
+    """How a client quotation is presented and the standing terms it carries —
+    the configuration mirror of the domain's ``QuotationBranding``. ``enabled``
+    off reverts to the plain-text-only quotation.
+
+    Only the company name is assumed; everything else is empty by default and
+    omitted from the email until it is configured with verified values, so the
+    quotation never carries a term, validity or charge the business has not set.
+    A ``validity_days`` of 0 omits the validity line (the rate states none)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool = True
+    company_name: str = "Translog Express Pvt. Ltd."
+    company_location: str = ""
+    sales_rep_name: str = ""
+    sales_rep_email: str = ""
+    client_label: str = ""
+    validity_days: int = 0
+    terms: tuple[str, ...] = ()
+    origin_charges: tuple[OriginChargeSettings, ...] = ()
+
+
 class Settings(BaseSettings):
     """Root settings. Nested sections use a double-underscore delimiter:
 
@@ -583,6 +618,12 @@ class Settings(BaseSettings):
     gmail: GmailSettings = GmailSettings()
     demo: DemoSettings = DemoSettings()
     goods_type: GoodsTypeSettings = GoodsTypeSettings()
+    quotation_branding: QuotationBrandingSettings = QuotationBrandingSettings()
+    """How a client quotation is presented and what standing terms it carries.
+    Set `TRANSLOG_QUOTATION_BRANDING__ENABLED=false` to revert to the plain-text
+    quotation, or configure the sales contact, client, validity, terms and any
+    fixed origin charges via `TRANSLOG_QUOTATION_BRANDING__*`. Bootstrap maps
+    this to the domain's QuotationBranding, so the domain stays config-free."""
 
 
 def load_settings(env_file: str | Path | None = None) -> Settings:

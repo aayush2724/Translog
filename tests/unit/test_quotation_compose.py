@@ -14,8 +14,10 @@ from translog_quote.domain.quotation import (
     INTERNAL_SUBJECT_PREFIX,
     SIMULATED_RATE_NOTICE,
     Approved,
+    QuotationBranding,
     build_quotation,
     compose_quotation_body,
+    compose_quotation_html,
     compose_review_body,
     compose_review_request,
     quotation_message,
@@ -34,6 +36,50 @@ def client_body(*, is_simulated: bool = True) -> str:
     return compose_quotation_body(
         packet.record, packet.selection, reference=packet.request_id, is_simulated=is_simulated
     )
+
+
+# --- the HTML quotation (branding) ----------------------------------------------
+
+
+def test_build_quotation_adds_an_html_body_when_branding_is_enabled() -> None:
+    packet = packet_for()
+    quotation = build_quotation(
+        packet, approval(), is_simulated=False, branding=QuotationBranding()
+    )
+    assert quotation.html_body is not None
+    assert packet.selection.rate.carrier_name in quotation.html_body
+    assert quotation.body_text, "the plain-text fallback is still composed"
+
+
+def test_build_quotation_sends_no_html_when_branding_is_disabled() -> None:
+    quotation = build_quotation(
+        packet_for(), approval(), is_simulated=False, branding=QuotationBranding(enabled=False)
+    )
+    assert quotation.html_body is None
+
+
+def test_build_quotation_sends_no_html_when_the_body_was_edited() -> None:
+    packet = packet_for().model_copy(update={"edited_body": "A short custom message."})
+    quotation = build_quotation(
+        packet, approval(), is_simulated=False, branding=QuotationBranding()
+    )
+    assert quotation.body_text == "A short custom message."
+    assert quotation.html_body is None, "an edited plain message is never re-skinned into HTML"
+
+
+def test_the_html_quotation_escapes_text_taken_from_the_client() -> None:
+    packet = packet_for()
+    record = packet.record.model_copy(update={"commodity": "<b>bolt</b>"})
+    html = compose_quotation_html(
+        record,
+        packet.selection,
+        reference=packet.request_id,
+        quote_date=CLOCK.now().date(),
+        is_simulated=False,
+        branding=QuotationBranding(),
+    )
+    assert "&lt;b&gt;bolt&lt;/b&gt;" in html
+    assert "<b>bolt</b>" not in html
 
 
 # --- determinism ----------------------------------------------------------------

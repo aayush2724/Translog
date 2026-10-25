@@ -39,4 +39,9 @@ class OutboundMessage(BaseModel):
     to_address: str
     subject: str
     body_text: str
+    html_body: str | None = None
+    """An optional HTML rendering of the same message, sent as a
+    ``multipart/alternative`` beside ``body_text``. ``None`` sends plain text
+    only, exactly as before. The plain ``body_text`` is always present as the
+    fallback a text-only client shows, so the two must say the same thing."""
     in_reply_to: str | None = None

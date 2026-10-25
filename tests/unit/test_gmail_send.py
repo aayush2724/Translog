@@ -91,6 +91,25 @@ def test_the_body_survives_the_round_trip_unchanged() -> None:
     assert mime.get_content().strip() == MESSAGE.body_text.strip()
 
 
+def test_an_html_body_is_sent_as_a_multipart_alternative_beside_the_plain_text() -> None:
+    message = MESSAGE.model_copy(update={"html_body": "<p>Rich quotation</p>"})
+
+    mime = decoded({"raw": build_mime(message, sender_address=SENDER)})
+
+    assert mime.is_multipart()
+    assert [p.get_content_type() for p in mime.iter_parts()] == ["text/plain", "text/html"]
+    parts = {p.get_content_type(): p.get_content() for p in mime.iter_parts()}
+    assert MESSAGE.body_text.strip() in parts["text/plain"]  # the fallback is kept
+    assert "Rich quotation" in parts["text/html"]
+
+
+def test_no_html_body_stays_a_single_plain_text_part() -> None:
+    mime = decoded({"raw": build_mime(MESSAGE, sender_address=SENDER)})
+
+    assert not mime.is_multipart()
+    assert mime.get_content_type() == "text/plain"
+
+
 def test_a_reply_carries_both_threading_headers() -> None:
     """In-Reply-To alone threads inconsistently across clients; References is
     what actually places the quotation in the client's existing conversation."""
