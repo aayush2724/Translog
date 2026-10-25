@@ -23,10 +23,17 @@ this project. What is unavailable says so.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
+from html import escape as _esc
 from typing import TYPE_CHECKING
 
 from translog_quote.domain.email import OutboundMessage
-from translog_quote.domain.quotation.model import Approved, Quotation, ReviewPacket
+from translog_quote.domain.quotation.model import (
+    Approved,
+    Quotation,
+    QuotationBranding,
+    ReviewPacket,
+)
 from translog_quote.domain.rates import RatePreference, RateStrategy
 from translog_quote.domain.shipment import CargoDimensions, DeliveryType
 
@@ -456,7 +463,207 @@ class IncompatibleService(ValueError):
     """
 
 
-def build_quotation(packet: ReviewPacket, approved: Approved, *, is_simulated: bool) -> Quotation:
+# --- the client-facing HTML quotation ------------------------------------------
+
+_INK = "#1f2d3d"
+_MUTED = "#6b7280"
+_BAND = "#eef1f5"
+
+
+def _money(amount: object, currency: str | None) -> str:
+    if amount is None or not currency:
+        return _UNAVAILABLE
+    return f"{amount:,.2f} {currency}"
+
+
+def _kv_row(label: str, value: str) -> str:
+    return (
+        f'<tr><td style="padding:3px 14px 3px 0;color:{_MUTED};'
+        f'vertical-align:top;white-space:nowrap">{label}</td>'
+        f'<td style="padding:3px 0;color:{_INK}">{value}</td></tr>'
+    )
+
+
+def _section(title: str, inner: str) -> str:
+    return (
+        f'<tr><td style="padding:18px 0 6px 0;border-bottom:2px solid {_INK};'
+        f'font-size:15px;font-weight:bold;color:{_INK}">{title}</td></tr>'
+        f'<tr><td style="padding:10px 0">{inner}</td></tr>'
+    )
+
+
+def compose_quotation_html(
+    record: ShipmentRecord,
+    selection: Selection,
+    *,
+    reference: str,
+    quote_date: date,
+    is_simulated: bool,
+    branding: QuotationBranding,
+    note: str = "",
+) -> str:
+    """The client quotation as an inline-styled HTML email: the same single rate
+    and figures as ``compose_quotation_body`` (BR-10), laid out in the house
+    style. Every value taken from the client's own text is HTML-escaped; the
+    figures come from the selected rate and the record, never from a model."""
+    rate = selection.rate
+    pcs = record.pcs if record.pcs and record.pcs > 0 else 1
+
+    gross = record.weight_kg
+    currency = rate.currency
+    freight_amount = rate.total_amount
+    origin_rows = list(branding.origin_charges)
+    origin_total = sum((c.amount for c in origin_rows if c.currency == currency), start=0)
+    grand_total = (
+        freight_amount + origin_total if freight_amount is not None else None
+    )
+
+    # -- header: who it is from, the reference, the date --------------------------
+    header_right = "<br>".join(
+        p
+        for p in (
+            f"<strong>Quotation {_esc(reference)}</strong>",
+            f"Date: {quote_date.strftime('%d/%m/%Y')}",
+        )
+        if p
+    )
+    company = _esc(branding.company_name)
+    if branding.company_location:
+        company += f" &mdash; {_esc(branding.company_location)}"
+
+    # -- the summary table -------------------------------------------------------
+    summary: list[str] = [
+        _kv_row("Origin", _esc(record.origin or _UNAVAILABLE)),
+        _kv_row("Destination", _esc(record.destination or _UNAVAILABLE)),
+        _kv_row("Service", _esc(_delivery_scope(record))),
+        _kv_row("Commodity", _esc(record.commodity or "General Cargo")),
+    ]
+    if branding.sales_rep_name:
+        contact = _esc(branding.sales_rep_name)
+        if branding.sales_rep_email:
+            contact += f" ({_esc(branding.sales_rep_email)})"
+        summary.append(_kv_row("Sales", contact))
+    if branding.client_label:
+        summary.append(_kv_row("Client", _esc(branding.client_label)))
+    if branding.validity_days > 0:
+        until = quote_date + timedelta(days=branding.validity_days)
+        summary.append(
+            _kv_row(
+                "Validity",
+                f"{quote_date.strftime('%d/%m/%Y')} &ndash; {until.strftime('%d/%m/%Y')}",
+            )
+        )
+
+    # -- shipment details: only figures the quote is actually priced on ----------
+    # Dimensions, volumetric and chargeable weight are deliberately omitted: the
+    # record stores dimensions rounded to whole inches, so showing them back (in
+    # any unit) can differ from what the client wrote, and a recomputed
+    # volumetric/chargeable weight need not match the basis WebCargo priced on.
+    details = [
+        _kv_row("Pieces", str(pcs)),
+        _kv_row("Gross weight", f"{gross:g} kg" if gross is not None else _UNAVAILABLE),
+    ]
+
+    # -- the airfreight rate -----------------------------------------------------
+    rate_rows = [
+        _kv_row("Carrier", f"{_esc(rate.carrier_name)} ({_esc(rate.carrier_code)})"),
+        _kv_row("Product / service", _esc(rate.product or "General")),
+        _kv_row("Transit time", _esc(_transit(selection))),
+    ]
+    if rate.rate_per_kg_label:
+        rate_rows.append(_kv_row("Rate", _esc(rate.rate_per_kg_label)))
+    rate_rows.append(
+        _kv_row("Air freight", f"<strong>{_money(freight_amount, currency)}</strong>")
+    )
+
+    sections = [
+        _section(
+            "Quotation",
+            f'<table style="border-collapse:collapse">{"".join(summary)}</table>',
+        ),
+        _section(
+            "Shipment details",
+            f'<table style="border-collapse:collapse">{"".join(details)}</table>',
+        ),
+        _section(
+            "Air freight rate",
+            f'<table style="border-collapse:collapse">{"".join(rate_rows)}</table>',
+        ),
+    ]
+
+    # -- optional origin local charges + grand total -----------------------------
+    if origin_rows:
+        charge_rows = "".join(
+            f'<tr><td style="padding:3px 14px 3px 0;color:{_INK}">{_esc(c.label)}</td>'
+            f'<td style="padding:3px 0;text-align:right;color:{_INK}">'
+            f"{_money(c.amount, c.currency)}</td></tr>"
+            for c in origin_rows
+        )
+        sections.append(
+            _section(
+                "Origin local charges",
+                f'<table style="border-collapse:collapse;width:100%">{charge_rows}</table>',
+            )
+        )
+    # The grand total appears only when there are origin charges to add to the
+    # air freight; with none, the air-freight line above is the total, and a
+    # separate "Total" would only restate it (or imply charges that are not here).
+    if origin_rows and grand_total is not None:
+        sections.append(
+            f'<tr><td style="padding:14px 0;border-top:2px solid {_INK};font-size:15px;'
+            f'color:{_INK}"><strong>Total:&nbsp;&nbsp;{_money(grand_total, currency)}'
+            f"</strong></td></tr>"
+        )
+
+    note = note.strip()
+    if note:
+        sections.append(
+            f'<tr><td style="padding:12px 0;color:{_INK}">{_esc(note)}</td></tr>'
+        )
+    if branding.terms:
+        terms = "".join(
+            f'<li style="margin:2px 0">{_esc(t)}</li>' for t in branding.terms
+        )
+        sections.append(
+            _section(
+                "Terms and conditions",
+                f'<ul style="margin:0;padding-left:18px;color:{_MUTED};'
+                f'font-size:12px">{terms}</ul>',
+            )
+        )
+    if is_simulated:
+        sections.append(
+            f'<tr><td style="padding:10px 0;color:#b45309;font-size:12px">'
+            f"{_esc(SIMULATED_RATE_NOTICE)}</td></tr>"
+        )
+
+    body = "".join(sections)
+    return (
+        '<div style="font-family:Arial,Helvetica,sans-serif;max-width:640px;margin:0 auto;'
+        f'color:{_INK};font-size:13px;line-height:1.45">'
+        '<table style="width:100%;border-collapse:collapse">'
+        '<tr>'
+        f'<td style="font-size:17px;font-weight:bold;color:{_INK}">{company}</td>'
+        f'<td style="text-align:right;color:{_MUTED};font-size:12px">{header_right}</td>'
+        "</tr></table>"
+        f'<p style="color:{_INK}">Dear Sir/Madam,</p>'
+        f'<p style="color:{_INK}">Thank you for your enquiry. Please find our air '
+        "freight quotation below.</p>"
+        '<table style="width:100%;border-collapse:collapse">'
+        f"{body}"
+        "</table>"
+        f'<p style="color:{_INK};margin-top:18px">Kind regards,<br>{company}</p>'
+        "</div>"
+    )
+
+
+def build_quotation(
+    packet: ReviewPacket,
+    approved: Approved,
+    *,
+    is_simulated: bool,
+    branding: QuotationBranding | None = None,
+) -> Quotation:
     """The approved quotation, ready to send.
 
     ``approved`` is a required positional argument of type ``Approved``. A
@@ -477,22 +684,41 @@ def build_quotation(packet: ReviewPacket, approved: Approved, *, is_simulated: b
             "but the shipment requires it. Refusing to compose a quotation that "
             "implies a service the carrier has not offered."
         )
-    return Quotation(
-        request_id=packet.request_id,
-        record=packet.record,
-        selection=packet.selection,
-        # The approving person may have rewritten the client email on the
-        # desk; what they approved is what goes out, verbatim. Otherwise the
-        # standard text, composed from the same packet the preview used.
-        body_text=packet.edited_body
-        if packet.edited_body.strip()
+    # The approving person may have rewritten the client email on the desk; what
+    # they approved is what goes out, verbatim. Otherwise the standard text,
+    # composed from the same packet the preview used.
+    edited = packet.edited_body.strip()
+    body_text = (
+        packet.edited_body
+        if edited
         else compose_quotation_body(
             packet.record,
             packet.selection,
             reference=packet.request_id,
             is_simulated=is_simulated,
             note=packet.client_note,
-        ),
+        )
+    )
+    # The HTML rendering accompanies the standard quotation only. An edited body
+    # is the operator's own words, sent as plain text exactly as written — never
+    # re-skinned into a layout that would restate figures they chose to replace.
+    html_body: str | None = None
+    if not edited and branding is not None and branding.enabled:
+        html_body = compose_quotation_html(
+            packet.record,
+            packet.selection,
+            reference=packet.request_id,
+            quote_date=approved.at.date(),
+            is_simulated=is_simulated,
+            branding=branding,
+            note=packet.client_note,
+        )
+    return Quotation(
+        request_id=packet.request_id,
+        record=packet.record,
+        selection=packet.selection,
+        body_text=body_text,
+        html_body=html_body,
         approved=approved,
     )
 
@@ -510,6 +736,7 @@ def quotation_message(
         to_address=to_address,
         subject=compose_quotation_subject(quotation.record, reference=quotation.request_id),
         body_text=quotation.body_text,
+        html_body=quotation.html_body,
         in_reply_to=in_reply_to,
     )
 
