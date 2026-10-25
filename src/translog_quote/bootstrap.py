@@ -555,6 +555,13 @@ def build_quotation_stage(
             "in .env (see .env.example). The quotation review must reach a person."
         )
 
+    # The config model mirrors the domain's QuotationBranding field for field;
+    # map it here, where importing both layers is allowed, so the domain stays
+    # free of configuration (the layering rule config may not import domain).
+    from translog_quote.domain.quotation import QuotationBranding
+
+    branding = QuotationBranding.model_validate(settings.quotation_branding.model_dump())
+
     return QuotationStage(
         sink=sink,
         approval=approval,
@@ -562,6 +569,7 @@ def build_quotation_stage(
         approver_address=approver_address,
         store=store,
         audit=audit,
+        branding=branding,
     )
 
 

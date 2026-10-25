@@ -50,7 +50,11 @@ from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 from translog_quote.pipeline.state_machine import StateMachine
 
 if TYPE_CHECKING:
-    from translog_quote.domain.quotation import ApprovalDecision, ReviewPacket
+    from translog_quote.domain.quotation import (
+        ApprovalDecision,
+        QuotationBranding,
+        ReviewPacket,
+    )
     from translog_quote.pipeline.audit import AuditSink
     from translog_quote.ports import ApprovalPort, ClockPort, EmailSink, StorePort
 
@@ -99,6 +103,7 @@ class QuotationStage:
         approver_address: str,
         store: StorePort | None = None,
         audit: AuditSink | None = None,
+        branding: QuotationBranding | None = None,
     ) -> None:
         if not approver_address:
             # Refusing here rather than sending nowhere. A review nobody
@@ -113,6 +118,7 @@ class QuotationStage:
         self._approver_address = approver_address
         self._store = store
         self._audit = audit
+        self._branding = branding
         self._machine = StateMachine()
         self._decided: dict[str, ApprovalDecision] = {}
         self._dispatched: dict[str, Approved] = {}
@@ -201,7 +207,9 @@ class QuotationStage:
                 sent=False,
             )
 
-        quotation = build_quotation(packet, decision, is_simulated=is_simulated)
+        quotation = build_quotation(
+            packet, decision, is_simulated=is_simulated, branding=self._branding
+        )
         self._dispatch(quotation, to_address=client_address, in_reply_to=in_reply_to)
         state = self._advance(request_id, state, RequestState.QUOTATION_SENT)
         self._emit(
