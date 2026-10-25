@@ -25,6 +25,7 @@ from translog_quote.domain.shipment import CargoDimensions, FieldName, ShipmentR
 from translog_quote.domain.shipment.merge import merge_shipment
 from translog_quote.domain.shipment.units import (
     UNIT_MISSING_MARKER,
+    dot_thousands_in,
     is_unit_note,
     length_unit,
     to_inches,
@@ -330,6 +331,79 @@ def test_the_separator_question_offers_both_readings() -> None:
     assert out.clarification is not None
     assert 'you wrote "2.500 kg"' in out.clarification.body_text
     assert "2,500 kg or 2.5 kg" in out.clarification.body_text
+
+
+def test_a_grouped_european_number_does_not_crash_extraction() -> None:
+    """Regression: a grouped European number in the weight evidence (e.g.
+    "1.500.000") reached float("1.500.000") inside dot_thousands_in and raised
+    ValueError, which escaped the extraction contract and wedged the mailbox
+    poll. The full adapter path must now complete without raising."""
+    _extract(
+        {
+            "weight_kg": {
+                "status": "stated",
+                "value": 1500000,
+                "unit": "kg",
+                "evidence": "gross weight 1.500.000 kg",
+            }
+        }
+    )  # no ValueError
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "gross weight 1.500.000 g",  # two groups, whitespace-bounded
+        "ref 1.200.300, then 2.5 kg",  # two groups, comma-bounded
+        "7.000.000.000 units",  # many groups
+    ],
+)
+def test_grouped_numbers_are_not_flagged_and_never_reach_float(text: str) -> None:
+    """A multi-group number is unambiguously thousands (no reading leaves it a
+    small decimal), so it is never the separator-ambiguity case — and must never
+    reach float() and crash, whatever numeric value the model paired with it."""
+    for value in (1.5, 1_500_000.0, 7.0):
+        assert dot_thousands_in(text, value) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "expected"),
+    [
+        ("1.200 kg", 1.2, "1.200"),  # the genuinely ambiguous single group
+        ("weight 25.000 kg", 25.0, "25.000"),
+        ("ordinary 1.5 kg", 1.5, None),  # a real decimal, untouched
+        ("12.25 kg", 12.25, None),  # a real decimal, untouched
+        ("", 1.2, None),  # no text
+    ],
+)
+def test_single_group_separator_detection_is_unchanged(
+    text: str, value: float, expected: str | None
+) -> None:
+    assert dot_thousands_in(text, value) == expected
+
+
+def test_an_unexpected_normalisation_error_becomes_a_contract_violation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defence in depth: a crash while normalising model numbers surfaces as a
+    ContractViolation — the same contract a model_validate failure uses — which
+    the workflow isolates per message, so it can never crash the poll loop."""
+    from translog_quote.adapters.extraction import openrouter
+    from translog_quote.errors import ContractViolation
+
+    def boom(_payload: object) -> None:
+        raise ValueError("synthetic normalisation failure")
+
+    monkeypatch.setattr(openrouter, "_normalise_units", boom)
+    adapter, _ = adapter_for(
+        envelope(
+            json.dumps(
+                {"weight_kg": {"status": "stated", "value": 5, "unit": "kg", "evidence": "5 kg"}}
+            )
+        )
+    )
+    with pytest.raises(ContractViolation, match="could not be normalised"):
+        adapter.extract_shipment("body")
 
 
 def test_a_date_that_reads_either_way_round_is_confirmed() -> None:

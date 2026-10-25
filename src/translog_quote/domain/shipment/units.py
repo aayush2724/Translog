@@ -143,7 +143,12 @@ def quoted_from_note(note: str) -> str:
 #: meant. ("1.5" or "12.25" are ordinary decimals and are not touched.)
 SEPARATOR_MARKER = "written with a dot that may be a thousands separator"
 
-_DOT_THOUSANDS = re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3})+)(?![\d.,])")
+# Exactly one group of three — "1.200", "25.000" — the only shape that is
+# genuinely ambiguous (1,200 vs 1.2). A multi-group number like "1.500.000" is
+# unambiguously thousands (no reading leaves it a small decimal), so it is not
+# this case and is deliberately NOT matched; matching it also fed a two-dot
+# string to `float()` below, which raised and escaped the extraction contract.
+_DOT_THOUSANDS = re.compile(r"(?<![\d.,])(\d{1,3}\.\d{3})(?![\d.,])")
 
 
 def dot_thousands_in(text: str | None, value: float) -> str | None:

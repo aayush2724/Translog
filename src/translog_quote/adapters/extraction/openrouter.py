@@ -216,7 +216,18 @@ class OpenRouterExtractionAdapter:
             )
 
         _move_cargo_type_out_of_commodity(payload)
-        _normalise_units(payload)
+        # Normalising untrusted model numbers must never crash the caller's
+        # poll loop: an unexpected parse error becomes a ContractViolation, the
+        # same contract `model_validate` failures use below, so `handle` can
+        # isolate this one message instead of the error wedging the mailbox.
+        try:
+            _normalise_units(payload)
+        except ContractViolation:
+            raise
+        except Exception as exc:  # noqa: BLE001 - malformed model output stays inside the extraction contract
+            raise ContractViolation(
+                f"Model output could not be normalised: {exc}"
+            ) from exc
         _flag_ambiguous_day_month(payload)
         _flag_weekday_mismatch(payload)
         _mark_impossible_values_invalid(payload)
