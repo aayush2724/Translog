@@ -1157,7 +1157,9 @@ check("resolve: the button waits for a name, then posts the name and the note", 
   eq(resolve.disabled, true, "disabled until a name is typed");
 
   section.find(isInput).fire("input", { target: { value: "Aayush" } });
-  section.find(isTextarea).value = "Priced by phone.";
+  // The resolution note, not the manual-email body textarea that now precedes it.
+  section.find((n) => n.tagName === "textarea"
+    && n.attrs && n.attrs["aria-label"] === "Resolution note (optional)").value = "Priced by phone.";
   eq(resolve.disabled, false, "a name enables it");
   resolve.fire("click");
 
@@ -1228,7 +1230,7 @@ function dgHold(dangerous) {
       commodity: "lithium ion batteries (UN3481, packed with equipment)",
       cargo_type: "dangerous goods, UN3481, Class 9",
       is_chemical: false,
-      catalog_configured: true,
+      has_options: true,
       catalog: ["0000 - General Cargo", "9000 - DG"],
       general_cargo_label: "0000 - General Cargo",
       dangerous_goods: dangerous,
@@ -1262,6 +1264,192 @@ check("dg: an ordinary hold has no warning and no confirmation box", () => {
   const section = t.sectionRates(dgHold([]));
   eq(/dangerous goods:/.test(section.textContent), false, "no warning");
   eq(section.find(isCheckbox), null, "no box");
+});
+
+/* No genuine catalog alternative: the operator approves the proposed General
+   Cargo or declines for review. A confirmation card, never a one-option
+   dropdown. */
+function gcHold(extra) {
+  return {
+    goods_type_hold: Object.assign({
+      commodity: "assorted machinery parts",
+      cargo_type: "machinery",
+      is_chemical: false,
+      has_options: false,
+      catalog: [],
+      general_cargo_label: "0000 - General Cargo",
+      dangerous_goods: [],
+      reason: 'the cargo type ("machinery") is not plainly general cargo',
+    }, extra || {}),
+  };
+}
+const isSelect = (n) => n.tagName === "select";
+
+check("goods type: a lone-General-Cargo hold shows a confirmation card, not a dropdown", () => {
+  const t = load();
+  const section = t.sectionRates(gcHold());
+  const text = section.textContent;
+  eq(/Goods Type Confirmation Required/.test(text), true, "the heading");
+  eq(/Proposed Goods Type/.test(text), true, "names the proposed label");
+  eq(/0000 - General Cargo/.test(text), true, "the proposed label itself");
+  eq(section.find(isSelect), null, "no dropdown");
+  eq(/because the cargo type \("machinery"\) is not plainly general cargo/.test(text), true, "the specific reason");
+  const approve = section.find((n) => isButton(n) && /Approve General Cargo/.test(n.textContent));
+  const decline = section.find((n) => isButton(n) && /Decline for review/.test(n.textContent));
+  eq(approve !== null && decline !== null, true, "both explicit actions");
+});
+
+check("goods type: the confirmation card falls back to the generic message with no reason", () => {
+  const t = load();
+  const section = t.sectionRates(gcHold({ reason: null }));
+  eq(/because its cargo description requires manual review/.test(section.textContent), true, "generic message");
+});
+
+check("goods type: Approve is gated on the name, then posts the proposed General Cargo", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ requests: [] }) });
+  });
+  const section = t.sectionRates(gcHold());
+  const approve = section.find((n) => isButton(n) && /Approve General Cargo/.test(n.textContent));
+  eq(approve.disabled, true, "disabled with no name");
+  section.find(isInput).fire("input", { target: { value: "Aayush" } });
+  eq(approve.disabled, false, "enabled once named");
+  approve.fire("click");
+  eq(calls[0].url, "/api/live/goods-type/decide", "approve endpoint");
+  eq(calls[0].body.goods_type, "0000 - General Cargo", "approves the proposed label");
+  eq(calls[0].body.by, "Aayush", "records the operator");
+  eq(calls[0].body.confirm_general_cargo, true, "ordinary hold: the click is the confirmation");
+});
+
+check("goods type: Decline records the named operator and hits the decline endpoint", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ requests: [] }) });
+  });
+  const section = t.sectionRates(gcHold());
+  const decline = section.find((n) => isButton(n) && /Decline for review/.test(n.textContent));
+  eq(decline.disabled, true, "disabled with no name");
+  section.find(isInput).fire("input", { target: { value: "Aayush" } });
+  eq(decline.disabled, false, "enabled once named");
+  decline.fire("click");
+  eq(calls.length, 1, "exactly one request — no search, no email");
+  eq(calls[0].url, "/api/live/goods-type/decline", "decline endpoint");
+  eq(calls[0].body.by, "Aayush", "records the operator");
+});
+
+check("goods type: a declared-DG confirmation card gates Approve behind the acknowledgment", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ requests: [] }) });
+  });
+  const section = t.sectionRates(gcHold({ dangerous_goods: ["dangerous goods", "UN3481"] }));
+  eq(/declared dangerous goods: dangerous goods, UN3481/.test(section.textContent), true, "names the declaration");
+  const box = section.find(isCheckbox);
+  eq(box !== null, true, "an acknowledgment box");
+  const approve = section.find((n) => isButton(n) && /Approve General Cargo/.test(n.textContent));
+  section.find(isInput).fire("input", { target: { value: "Aayush" } });
+  eq(approve.disabled, true, "named but not acknowledged: still disabled");
+  box.checked = true;
+  box.fire("change");
+  eq(approve.disabled, false, "acknowledged: enabled");
+  approve.fire("click");
+  eq(calls[0].url, "/api/live/goods-type/decide", "endpoint");
+  eq(calls[0].body.confirm_general_cargo, true, "sends the explicit confirmation");
+});
+
+check("goods type: a chemical confirmation card warns and requires the acknowledgment", () => {
+  const t = load();
+  const section = t.sectionRates(gcHold({ is_chemical: true }));
+  eq(/chemical product/.test(section.textContent), true, "warns about the stated chemical");
+  eq(section.find(isCheckbox) !== null, true, "an acknowledgment box is required");
+});
+
+/* Manual review keeps the customer conversation open: a composer to email the
+   customer, alongside the resolve control. */
+function manualReviewDetail(extra) {
+  return Object.assign({
+    status: { state: "manual_review" },
+    manual_review_notes: ["WebCargo returned no usable rate."],
+    manual_email: { to: "client@example.com", default_subject: "Re: Rate required", sent: 0 },
+  }, extra || {});
+}
+const byAria = (label) => (n) => n.attrs && n.attrs["aria-label"] === label;
+
+check("manual email: a handed-over case offers a composer with the customer address and both actions", () => {
+  const t = load();
+  const section = t.sectionManualReview(manualReviewDetail());
+  const text = section.textContent;
+  eq(/Reply to the client/.test(text), true, "a composer heading");
+  eq(/client@example\.com/.test(text), true, "shows the recipient");
+  eq(section.find((n) => isButton(n) && /Send email to client/.test(n.textContent)) !== null, true, "a send action");
+  eq(section.find((n) => isButton(n) && /Mark as resolved/.test(n.textContent)) !== null, true, "the resolve action stays");
+});
+
+check("manual email: the subject defaults to the reply subject and a prior send is confirmed", () => {
+  const t = load();
+  const section = t.sectionManualReview(
+    manualReviewDetail({ manual_email: { to: "c@x.com", default_subject: "Re: Rate required", sent: 2 } }));
+  eq(section.find(byAria("Email subject")).value, "Re: Rate required", "subject prefilled");
+  eq(/2 manual emails sent to the client/.test(section.textContent), true, "confirms prior sends");
+});
+
+checkAsync("manual email: Send posts the live subject and body with the operator, then clears the draft", async () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshotWith([], {})) });
+  });
+  t.ui.snap = snapshotWith([], {});
+  t.ui.selected = "R-1";
+  t.ui.approver = "Aayush";
+  const section = t.sectionManualReview(manualReviewDetail());
+  const subject = section.find(byAria("Email subject"));
+  const bodyArea = section.find(byAria("Email message"));
+  subject.value = "Re: Rate required";
+  bodyArea.value = "An update on your shipment.";
+  subject.fire("input");
+  bodyArea.fire("input");
+  const send = section.find((n) => isButton(n) && /Send email to client/.test(n.textContent));
+  eq(send.disabled, false, "enabled once named");
+  await send.listeners.click[0]();
+  eq(calls[0].url, "/api/live/manual-review/send-email", "endpoint");
+  eq(calls[0].body.subject, "Re: Rate required", "live subject");
+  eq(calls[0].body.body, "An update on your shipment.", "live body");
+  eq(calls[0].body.by, "Aayush", "operator");
+  eq(t.ui.manualEmail["R-1"], undefined, "draft cleared after a successful send");
+});
+
+checkAsync("manual email: a failed send keeps the draft so nothing is retyped", async () => {
+  const t = load(() => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: "SMTP down" }) }));
+  t.ui.snap = snapshotWith([], {});
+  t.ui.selected = "R-1";
+  t.ui.approver = "Aayush";
+  const section = t.sectionManualReview(manualReviewDetail());
+  const subject = section.find(byAria("Email subject"));
+  const bodyArea = section.find(byAria("Email message"));
+  subject.value = "Re: Rate required";
+  bodyArea.value = "Draft the operator wrote.";
+  subject.fire("input");
+  bodyArea.fire("input");
+  const send = section.find((n) => isButton(n) && /Send email to client/.test(n.textContent));
+  await send.listeners.click[0]();
+  eq(t.ui.error !== null, true, "the failure surfaces");
+  eq(t.ui.manualEmail["R-1"].body, "Draft the operator wrote.", "the draft is preserved");
+});
+
+check("manual email: the composer is absent once the case is resolved", () => {
+  const t = load();
+  const section = t.sectionManualReview({
+    status: { state: "resolved" },
+    manual_review_notes: ["handed over"],
+    resolution: { by: "Aayush", at: null, note: null, kind: "manual_review" },
+    manual_email: null,
+  });
+  eq(/Reply to the client/.test(section.textContent), false, "no composer on a resolved case");
 });
 
 /* A revoked mailbox grant is named at the top of the desk, not hidden behind a

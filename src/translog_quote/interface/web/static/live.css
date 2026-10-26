@@ -664,6 +664,21 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   font-size: 0.78rem;
   cursor: pointer;
 }
+/* Manual-review email composer and the resolve controls: two quiet sections
+   under a hairline, so replying to the customer and finishing the case read as
+   distinct steps on the one card. */
+.manual-email, .manual-resolve {
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--wc-line);
+}
+.manual-email h3, .manual-resolve h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.manual-email .note-label { display: grid; gap: 0.25rem; margin-bottom: 0.6rem; }
+
 /* Optional notes and the client email preview, just above the decision. */
 .notes-section { margin-top: 1rem; display: grid; gap: 0.6rem; }
 .note-field { display: grid; gap: 0.25rem; }
