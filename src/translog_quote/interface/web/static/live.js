@@ -34,6 +34,10 @@ const ui = {
   /* A clarification draft as the operator rewrote it, per request:
      { key: the composed draft it was written over, text }. */
   editedDraft: {},
+  /* A manual email the operator is composing on a manual-review case, per
+     request: { subject, body }. Kept on `ui` so the auto-refresh and a failed
+     send both rebuild the card without discarding the draft. */
+  manualEmail: {},
   expandedFamilies: {},
   busy: false,
   busyLabel: null,
@@ -602,10 +606,6 @@ function requestCard(request) {
         ? el("p", { class: "waiting-note" },
             `${request.waiting_replies} client reply waiting — approve the clarification to merge it`)
         : null,
-      request.goods_type_auto
-        ? el("p", { class: "waiting-note" },
-            `Searched as ${request.goods_type_auto.goods_type} automatically (only option) — check the cargo before quoting`)
-        : null,
       request.late_messages
         ? el("p", { class: "waiting-note" },
             `Client wrote again after this request was settled (${request.late_messages}) — read it before quoting`)
@@ -719,21 +719,6 @@ function sectionLateMessages(detail) {
         "handle it before the quotation goes out.")),
     ...late.map((email) => emailCard("Later client message", email)),
   ];
-}
-
-/* The Goods Type was applied without an operator because the catalog offers
-   only one label, although the General Cargo rule would have held the request.
-   The rule's reasons are shown so the person approving the quotation can see
-   what the search was run as, and why that may not fit this cargo. */
-function sectionGoodsTypeAuto(detail) {
-  const auto = detail.goods_type_auto;
-  if (!auto) return null;
-  return el("div", { class: "banner banner-amber" },
-    `Goods type set automatically: ${auto.goods_type}`,
-    el("span", { class: "sub" },
-      "It is the only goods type configured, so no operator pick was needed. " +
-      "The rule would otherwise have held this request because " +
-      auto.reasons.join("; ") + ". Check the rates fit this cargo before approving the quotation."));
 }
 
 function sectionMerged(detail) {
@@ -908,14 +893,68 @@ function goodsTypeHoldCard(detail) {
     el("dt", null, "Commodity"), el("dd", null, hold.commodity || "—"),
     el("dt", null, "Cargo type"), el("dd", null, hold.cargo_type || "—"),
     el("dt", null, "Chemical"), el("dd", null, chemical));
-  if (!hold.catalog_configured) {
+  if (!hold.has_options) {
+    /* No genuine second option: the operator explicitly approves the proposed
+       General Cargo classification, or declines the shipment for review. Never a
+       one-option dropdown — this is a decision, not a selection. */
+    const gc = hold.general_cargo_label || "0000 - General Cargo";
+    const declared = hold.dangerous_goods || [];
+    /* Declared dangerous goods, or a client-stated chemical, keeps the separate
+       acknowledgment: the approval click alone must not pass that gate (the server
+       enforces it in decide_goods_type). Ordinary holds need no extra tick. */
+    const needsConfirm = declared.length > 0 || hold.is_chemical === true;
+    const confirm = needsConfirm
+      ? el("input", { type: "checkbox", class: "gt-confirm", "aria-label": "Acknowledge General Cargo" })
+      : null;
+    const approve = button("Approve General Cargo", "approve",
+      () => post("goods-type/decide", {
+        goods_type: gc,
+        by: ui.approver,
+        confirm_general_cargo: needsConfirm ? Boolean(confirm && confirm.checked) : true,
+      }, "Recording approval…"),
+      true);
+    const decline = button("Decline for review", "decline",
+      () => post("goods-type/decline", { by: ui.approver }, "Declining for review…"),
+      !canDecide());
+    /* Approve needs a name AND, for declared DG/chemical cargo, the acknowledgment
+       ticked. A shim dependent lets the approver field recompute Approve through the
+       same predicate on every keystroke, without a typed name alone re-enabling it. */
+    const refreshApprove = () => {
+      approve.disabled = !canDecide() || (needsConfirm && !(confirm && confirm.checked));
+    };
+    const approveGate = { set disabled(_v) { refreshApprove(); } };
+    if (confirm) confirm.addEventListener("change", refreshApprove);
+    const reason = hold.reason
+      ? `Translog couldn't verify the appropriate Goods Type for this shipment because ${hold.reason}.`
+      : "Translog couldn't verify the appropriate Goods Type for this shipment because its " +
+        "cargo description requires manual review.";
     return card(
-      [el("h2", null, "Goods type — operator decision"), pill("HELD", "amber")],
-      el("p", null, "This shipment needs a WebCargo Goods Type chosen by an operator."),
+      [el("h2", null, "Goods Type Confirmation Required"), pill("HELD", "amber")],
+      el("p", null, reason),
+      el("p", null, "Proposed Goods Type: ", el("code", null, gc)),
+      el("p", null,
+        "Please review the shipment details and approve this classification to proceed, " +
+        "or decline it for further review."),
       facts,
-      el("p", { class: "muted small" },
-        "Goods-type catalog not configured — set TRANSLOG_GOODS_TYPE__CATALOG to a " +
-        "list of real WebCargo labels so an operator can pick one."));
+      declared.length
+        ? el("div", { class: "banner banner-red" },
+            `The client declared dangerous goods: ${declared.join(", ")}`,
+            el("span", { class: "sub" },
+              `${gc} is refused for this cargo unless you acknowledge below that it is correct.`))
+        : hold.is_chemical === true
+        ? el("div", { class: "banner banner-amber" },
+            "The client stated this cargo is a chemical product",
+            el("span", { class: "sub" },
+              `${gc} may be the wrong product and price unless you acknowledge below that it is correct.`))
+        : null,
+      el("div", { class: "decision-actions" }, approverField(approveGate, decline), approve, decline),
+      confirm
+        ? el("label", { class: "action-note" }, confirm,
+            ` I have reviewed the shipment details and confirm ${gc} is the correct classification.`)
+        : null,
+      el("p", { class: "action-note" },
+        "Approving searches rates under this classification. Declining holds the shipment " +
+        "for review and sends nothing. A name is required."));
   }
   const select = el("select", { class: "gt-select", "aria-label": "WebCargo Goods Type" },
     ...hold.catalog.map((label) => el("option", { value: label }, label)));
@@ -923,7 +962,10 @@ function goodsTypeHoldCard(detail) {
      product and the wrong price for it, so the server refuses that pick unless
      this box is ticked — the warning says why, in the client's own words. */
   const declared = hold.dangerous_goods || [];
-  const confirm = declared.length
+  // Picking General Cargo needs an explicit confirmation when the facts flag the
+  // cargo as special: a dangerous-goods declaration, or a client-stated chemical.
+  const needsConfirm = declared.length > 0 || hold.is_chemical === true;
+  const confirm = needsConfirm
     ? el("input", { type: "checkbox", class: "gt-confirm", "aria-label": "Confirm General Cargo" })
     : null;
   const use = button("Use this goods type", "approve",
@@ -946,6 +988,12 @@ function goodsTypeHoldCard(detail) {
           el("span", { class: "sub" },
             `Pick a dangerous-goods Goods Type. ${hold.general_cargo_label || "General Cargo"} ` +
             "is refused for this cargo unless you confirm below that it is correct."))
+      : hold.is_chemical === true
+      ? el("div", { class: "banner banner-amber" },
+          "The client stated this cargo is a chemical product",
+          el("span", { class: "sub" },
+            `${hold.general_cargo_label || "General Cargo"} may be the wrong product and price. ` +
+            "Pick a suitable Goods Type, or confirm below that General Cargo is correct."))
       : null,
     el("div", { class: "decision-actions" }, approverField(use), select, use),
     confirm
@@ -1091,33 +1139,87 @@ function sectionManualReview(detail) {
       reasons);
   }
   if (!notes.length && !handedOver) return null;
-  /* The one way out of manual review: a named person marks it resolved. It
-     moves the request to History and sends nothing to anyone. */
-  const note = el("textarea", {
-    class: "resolution-input",
-    rows: "2",
-    placeholder: "Resolution note (optional)",
-    "aria-label": "Resolution note (optional)",
-  });
-  const resolve = handedOver
-    ? button("Mark as resolved", "approve",
-        () => post("manual-review/resolve", { by: ui.approver, note: note.value || "" },
-          "Marking as resolved…"),
-        !canDecide())
-    : null;
-  return card(
-    [el("h2", null, "Manual review required"), pill("HANDED TO A PERSON", "amber")],
+  const body = [
     el("p", null,
       "Automatic processing has stopped for this request; nothing further is " +
-      "sent until someone takes it over."),
+      "sent automatically until someone takes it over."),
     reasons
       || el("p", { class: "muted small" },
           "The reason was recorded when it was handed over and is not available in this view."),
-    resolve ? el("div", { class: "decision-actions" }, approverField(resolve), note, resolve) : null,
-    resolve
-      ? el("p", { class: "action-note" },
-          "Moves the request to History. Nothing is sent to the client. A name is required.")
-      : null
+  ];
+  if (handedOver) {
+    /* Manual review is a pause, not an abandonment: the operator can email the
+       customer directly, in their own thread from the account's mailbox. Sending
+       keeps the case open — it does not resolve it, approve a quotation, or
+       restart rate search. A named person marks it resolved separately. */
+    const info = detail.manual_email || {};
+    const draft = ui.manualEmail[ui.selected] || { subject: info.default_subject || "", body: "" };
+    const subject = el("input", {
+      class: "approver-input", type: "text",
+      "aria-label": "Email subject", placeholder: "Subject",
+      onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+    });
+    const bodyArea = el("textarea", {
+      class: "note-input", rows: "6",
+      "aria-label": "Email message", placeholder: "Write your reply to the client…",
+      onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+    });
+    subject.value = draft.subject;
+    bodyArea.value = draft.body;
+    /* Persist the draft on every keystroke so the refresh tick and a failed
+       send both rebuild the composer with what the operator has typed. */
+    const remember = () => {
+      ui.editing = true;
+      ui.manualEmail[ui.selected] = { subject: subject.value, body: bodyArea.value };
+    };
+    subject.addEventListener("input", remember);
+    bodyArea.addEventListener("input", remember);
+    /* Read subject/body at click time (not a render-time snapshot), and clear
+       the draft only once the send has actually succeeded. */
+    const sendEmail = button("Send email to client", "approve", async () => {
+      await post("manual-review/send-email",
+        { by: ui.approver, subject: subject.value, body: bodyArea.value },
+        "Sending email…");
+      if (!ui.error) { delete ui.manualEmail[ui.selected]; render(); }
+    }, !canDecide());
+    const note = el("textarea", {
+      class: "resolution-input", rows: "2",
+      placeholder: "Resolution note (optional)", "aria-label": "Resolution note (optional)",
+      onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+    });
+    const resolve = button("Mark as resolved", "secondary",
+      () => post("manual-review/resolve", { by: ui.approver, note: note.value || "" },
+        "Marking as resolved…"),
+      !canDecide());
+    /* One shared name field gates both the send and the resolve. */
+    body.push(
+      el("div", { class: "decision-actions" }, approverField(sendEmail, resolve)),
+      el("div", { class: "manual-email" },
+        el("h3", null, "Reply to the client"),
+        el("p", { class: "muted small" },
+          "Sends a real email in the client's thread from the Translog mailbox. The case " +
+          "stays open — sending does not resolve it, approve a quotation, or restart rate search."),
+        el("dl", { class: "kv" },
+          el("dt", null, "To"), el("dd", null, info.to || "— no client address on file —")),
+        el("label", { class: "note-label" }, "Subject", subject),
+        el("label", { class: "note-label" }, "Message", bodyArea),
+        info.sent
+          ? el("div", { class: "banner banner-green" },
+              `✓ ${info.sent} manual email${info.sent === 1 ? "" : "s"} sent to the client so far`)
+          : null,
+        el("div", { class: "decision-actions" }, sendEmail),
+        el("p", { class: "action-note" },
+          "A name is required. A failed send keeps your draft; a repeat of the last send is blocked.")),
+      el("div", { class: "manual-resolve" },
+        el("h3", null, "Finish the case"),
+        el("div", { class: "decision-actions" }, note, resolve),
+        el("p", { class: "action-note" },
+          "Moves the request to History. Nothing is sent to the client. A name is required.")),
+    );
+  }
+  return card(
+    [el("h2", null, "Manual review required"), pill("HANDED TO A PERSON", "amber")],
+    ...body
   );
 }
 
@@ -1732,7 +1834,6 @@ function renderDetail() {
     sectionMerged(detail),
     ...(sectionLateMessages(detail) || []),
     sectionManualReview(detail),
-    sectionGoodsTypeAuto(detail),
     sectionRates(detail),
     sectionApproval(detail),
     sectionQuotation(detail),

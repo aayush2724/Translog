@@ -5,10 +5,10 @@ operator hold. Never a silent default. Pure domain logic, no I/O.
 from __future__ import annotations
 
 from translog_quote.domain.goods_type import (
-    catalog_configured,
     dangerous_goods_declared,
     decide_goods_type,
     effective_catalog,
+    operator_choice,
     record_fingerprint,
 )
 
@@ -127,16 +127,20 @@ def test_effective_catalog_includes_general_cargo_first_and_skips_blanks() -> No
     assert effective_catalog((), "   ") == ()
 
 
-def test_catalog_configured_is_true_whenever_a_valid_label_exists() -> None:
-    # The general-cargo label alone is enough — the effective catalog contains
-    # it, so the picker is configured even before the business adds a catalog.
-    assert catalog_configured((), _LABEL) is True
-    assert catalog_configured(("1234 - Machinery",), _LABEL) is True
-    # 'not configured' only when there is nothing valid to offer at all:
-    assert catalog_configured((), "") is False
-    assert catalog_configured((), "   ") is False
-    # a catalog entry alone still configures it, even with a blank label:
-    assert catalog_configured(("1234 - Machinery",), "") is True
+def test_operator_choice_offers_labels_only_when_a_real_alternative_exists() -> None:
+    # A lone general-cargo label is NOT a choice (confirming it for held cargo is
+    # the silent substitution we removed), so nothing is offered — the desk shows
+    # a 'needs review' status instead of a one-item picker.
+    assert operator_choice((), _LABEL) == ()
+    assert operator_choice((_LABEL,), _LABEL) == ()  # a dup of the label is still one option
+    assert operator_choice((), "") == ()  # nothing at all
+    # A genuine choice: the general-cargo label plus at least one real alternative.
+    assert operator_choice(("ALT-1",), _LABEL) == (_LABEL, "ALT-1")
+    assert operator_choice(("1234 - Machinery", "ALT-1"), _LABEL) == (
+        _LABEL,
+        "1234 - Machinery",
+        "ALT-1",
+    )
 
 
 # --- fingerprint ------------------------------------------------------------------
@@ -148,18 +152,6 @@ def test_fingerprint_changes_when_cargo_facts_change() -> None:
     assert base != record_fingerprint("Auto spare parts", "hazardous", False)
     assert base != record_fingerprint("Cotton garments", "general cargo", False)
     assert base != record_fingerprint("Auto spare parts", "general cargo", True)
-
-
-# --- a single-option catalog (applied automatically) ------------------------------
-
-
-def test_only_option_is_the_label_when_nothing_else_is_configured() -> None:
-    from translog_quote.domain.goods_type import only_option
-
-    assert only_option((), "0000 - General Cargo") == "0000 - General Cargo"
-    assert only_option(("0000 - General Cargo",), "0000 - General Cargo") == "0000 - General Cargo"
-    assert only_option(("1234 - Machinery",), "0000 - General Cargo") is None
-    assert only_option((), "") is None
 
 
 def test_hold_reasons_say_why_the_rule_would_hold() -> None:
@@ -238,3 +230,16 @@ def test_the_operator_pick_fingerprint_is_unchanged_by_the_token_fix() -> None:
     """Persisted operator picks are keyed by the fingerprint; it still reads
     the punctuation, so existing picks keep matching their records."""
     assert record_fingerprint("Lithium.", "GC", False) != record_fingerprint("Lithium", "GC", False)
+
+
+def test_general_cargo_is_the_only_auto_selectable_goods_type_by_default() -> None:
+    """Phase 2 contract (verified live 2026-10-26): out of the box the only
+    automatically selectable Goods Type is '0000 - General Cargo', and the
+    operator-pick catalog is empty — no airline handling/product codes and no
+    specialised commodity labels are configured."""
+    from translog_quote.config.settings import GoodsTypeSettings
+
+    defaults = GoodsTypeSettings()
+    assert defaults.general_cargo_label == "0000 - General Cargo"
+    assert defaults.catalog == ()
+    assert defaults.special_handling == ()
