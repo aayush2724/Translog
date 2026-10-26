@@ -228,6 +228,44 @@ def _live_resolve_manual_review(
     )
 
 
+def _live_decline_goods_type(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Decline the proposed Goods Type on a held request: VALIDATED -> MANUAL_REVIEW.
+
+    Names the request and the operator (`by`), with an optional `note`. The
+    session refuses an unnamed operator and any request not awaiting a Goods Type
+    decision; it enqueues no search and sends no email, handing the shipment to
+    the existing manual-review workflow."""
+    request_id = _str_or_none(body.get("request_id"))
+    if request_id is None:
+        raise LiveSequenceError("A goods-type decision must name the request it applies to.")
+    session.decline_goods_type(
+        request_id, by=str(body.get("by", "")), note=str(body.get("note", "") or "")
+    )
+
+
+def _live_send_manual_email(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Send an operator-written email to the customer on a manual-review case.
+
+    Names the request and the operator (`by`), with the `subject` and `body` to
+    send. The session refuses an unnamed operator and any request not in manual
+    review, validates the recipient and message, and refuses an exact repeat of
+    the last send. It never resolves the case, approves a quotation, or resumes
+    rate search."""
+    request_id = _str_or_none(body.get("request_id"))
+    if request_id is None:
+        raise LiveSequenceError("A manual email must name the request it applies to.")
+    session.send_manual_email(
+        request_id,
+        by=str(body.get("by", "")),
+        subject=str(body.get("subject", "")),
+        body=str(body.get("body", "")),
+    )
+
+
 def _live_close_clarification(
     session: LiveSession | MultiAccountSession, body: dict[str, object]
 ) -> None:
@@ -252,7 +290,9 @@ _LIVE_ACTIONS: dict[
     "clarification/close": _live_close_clarification,
     "quotation/decide": _live_decide,
     "goods-type/decide": _live_decide_goods_type,
+    "goods-type/decline": _live_decline_goods_type,
     "manual-review/resolve": _live_resolve_manual_review,
+    "manual-review/send-email": _live_send_manual_email,
 }
 
 

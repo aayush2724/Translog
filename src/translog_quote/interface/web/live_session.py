@@ -250,6 +250,12 @@ class LiveRequest:
     resolved_at: datetime.datetime | None = None
     resolution_note: str | None = None
 
+    last_manual_email: tuple[str, str, str] | None = None
+    """The (recipient, subject, body) of the most recent operator-sent manual
+    email on this request, in-memory only. Guards against a double-click or retry
+    re-sending the identical message; a different follow-up is unaffected. Not
+    persisted — it is only within-session double-send protection."""
+
     settled_at: datetime.datetime | None = None
     """When this request settled (see ``QuotationRequest.settled_at``): stamped
     by the session at the moment it settles, restored from the store otherwise.
@@ -282,15 +288,6 @@ class LiveRequest:
     applies: the request is held (state stays VALIDATED) for an operator to pick
     an exact WebCargo Goods Type. A presentation hold, not a domain state —
     re-derived from the record on every poll, like a location clarification."""
-
-    goods_type_auto_reasons: tuple[str, ...] = ()
-    """Set when the Goods Type was applied automatically because the catalog
-    offers only one label, although the General Cargo rule would have held the
-    request: the rule's reasons, in plain words, shown to the desk so the person
-    approving the quotation can see the cargo was searched as that one label.
-    Empty otherwise."""
-    goods_type_auto_label: str | None = None
-    """The label applied in that case."""
 
     operator_goods_type: str | None = None
     """An operator's chosen WebCargo Goods Type label, persisted so a restart
@@ -1256,6 +1253,75 @@ class LiveSession:
         )
         return request
 
+    def send_manual_email(self, request_id: str, *, by: str, subject: str, body: str) -> None:
+        """Send an operator-written email to the customer on a manual-review case.
+
+        This is the human equivalent of the automated replies: it reuses the same
+        account-scoped Gmail sink and the same thread correlation (``in_reply_to``
+        the client's last message), so a multi-account run sends from the right
+        mailbox and the reply lands in the customer's thread. The recipient is the
+        request's known client address — never an operator-supplied one — so a
+        manual email cannot be misdirected.
+
+        It is deliberately inert on the workflow: the case stays in MANUAL_REVIEW,
+        no quotation is approved, no rate search resumes, and nothing is resolved.
+        A named operator is required; the recipient and message are validated; an
+        exact repeat of the last manual email on this request is refused so a
+        double-click or retry does not send twice. The send and its metadata are
+        audited (operator, recipient, subject, length) — never the credentials.
+        """
+        from translog_quote.domain.email import OutboundMessage
+        from translog_quote.pipeline.audit import AuditEvent, AuditEventType
+
+        who = by.strip()
+        if not who:
+            raise LiveSequenceError("A manual email must be sent by a named person.")
+        request = self.requests.get(request_id)
+        if request is None:
+            raise LiveSequenceError(f"There is no request {request_id}.")
+        if request.state is not RequestState.MANUAL_REVIEW:
+            raise LiveSequenceError(
+                f"{request_id} is not in manual review; a manual email is only sent from there."
+            )
+        recipient = (request.client_address or "").strip()
+        if "@" not in recipient:
+            raise LiveSequenceError("This request has no valid customer address to email.")
+        subject_text = subject.strip()
+        body_text = body.strip()
+        if not subject_text:
+            raise LiveSequenceError("A manual email needs a subject.")
+        if not body_text:
+            raise LiveSequenceError("A manual email needs a message.")
+        fingerprint = (recipient, subject_text, body_text)
+        if request.last_manual_email == fingerprint:
+            raise LiveSequenceError(
+                "That same email was just sent to the customer; it was not sent again."
+            )
+        # The account-scoped sink and the client's thread: the same path the
+        # automated replies use, so the right mailbox sends and the thread holds.
+        self._sink.send(
+            OutboundMessage(
+                to_address=recipient,
+                subject=subject_text,
+                body_text=body_text,
+                in_reply_to=request.last_message_id,
+            )
+        )
+        request.last_manual_email = fingerprint
+        self.audit.record(
+            AuditEvent(
+                request_id=request_id,
+                event=AuditEventType.MANUAL_EMAIL_SENT,
+                at=self._clock.now(),
+                detail={
+                    "by": who,
+                    "to": recipient,
+                    "subject": subject_text,
+                    "chars": len(body_text),
+                },
+            )
+        )
+
     def decide_goods_type(
         self, request_id: str, *, goods_type: str, by: str, confirm_general_cargo: bool = False
     ) -> None:
@@ -1276,7 +1342,7 @@ class LiveSession:
         """
         from translog_quote.domain.goods_type import (
             dangerous_goods_declared,
-            effective_catalog,
+            operator_choice,
             record_fingerprint,
         )
 
@@ -1287,18 +1353,44 @@ class LiveSession:
         if request is None:
             raise LiveSequenceError(f"There is no request {request_id}.")
         goods = self._settings.goods_type
-        if goods_type not in effective_catalog(goods.catalog, goods.general_cargo_label):
+        # The configured General Cargo label is always an allowable decision: it
+        # is the proposed default an operator approves on a held request, even
+        # when no catalog offers a second option (the review card's "Approve
+        # General Cargo"). Any OTHER label must be one the catalog genuinely
+        # offers — an unconfigured label is refused. A blank general-cargo label
+        # is no label at all, so it never qualifies.
+        approves_general_cargo = bool(goods.general_cargo_label.strip()) and (
+            goods_type == goods.general_cargo_label
+        )
+        if not approves_general_cargo and goods_type not in operator_choice(
+            goods.catalog, goods.general_cargo_label
+        ):
             raise LiveSequenceError(
                 f"{goods_type!r} is not a Goods Type an operator may pick for this desk."
             )
         record = request.record
         declared = dangerous_goods_declared(record.commodity, record.cargo_type)
-        if goods_type == goods.general_cargo_label and declared and not confirm_general_cargo:
-            raise LiveSequenceError(
-                "The client declared this cargo as dangerous goods "
-                f"({', '.join(declared)}). Pick a dangerous-goods Goods Type, or confirm "
-                "explicitly that General Cargo is correct."
-            )
+        # General Cargo for cargo the available facts flag as special is refused
+        # unless the operator confirms it explicitly: a client-declared
+        # dangerous-goods wording, or a client-stated chemical. Neither proves the
+        # cargo IS special (the operator may still judge General Cargo correct),
+        # so this is a confirmation gate, not a silent approval — and it reads only
+        # facts the client supplied, never a guess about the commodity. Picking a
+        # NON-general-cargo label is unaffected; suitability of an arbitrary label
+        # to a commodity is not validated here (see decide_goods_type docstring).
+        if goods_type == goods.general_cargo_label and not confirm_general_cargo:
+            if declared:
+                raise LiveSequenceError(
+                    "The client declared this cargo as dangerous goods "
+                    f"({', '.join(declared)}). Pick a dangerous-goods Goods Type, or confirm "
+                    "explicitly that General Cargo is correct."
+                )
+            if record.is_chemical is True:
+                raise LiveSequenceError(
+                    "The client stated this cargo is a chemical product. General Cargo may be "
+                    "the wrong product and price; pick a suitable Goods Type, or confirm "
+                    "explicitly that General Cargo is correct."
+                )
         fingerprint = record_fingerprint(
             record.commodity or "", record.cargo_type, record.is_chemical
         )
@@ -1327,19 +1419,79 @@ class LiveSession:
         )
         bootstrap.commit_request(self._working, self._durable, request_id)
 
-    def goods_type_hold_options(self) -> tuple[list[str], bool]:
-        """The catalog labels an operator may pick on a hold, and whether the
-        business has configured any beyond the always-present general-cargo
-        label. When not configured the UI shows 'goods-type catalog not
-        configured' rather than a one-option picker."""
-        from translog_quote.domain.goods_type import catalog_configured, effective_catalog
+    def decline_goods_type(self, request_id: str, *, by: str, note: str = "") -> None:
+        """Decline the proposed Goods Type on a held request and hand it to a
+        person: VALIDATED -> MANUAL_REVIEW, nothing searched and nothing emailed.
+
+        The operator judged the proposed classification (General Cargo) unfit for
+        this shipment and wants it reviewed. Takes a named operator exactly like
+        ``decide_goods_type``; an unnamed one is refused, and so is a request that
+        is not actually awaiting a Goods Type decision. The request keeps its
+        cargo facts and is closed later through the existing manual-review
+        workflow (``resolve_manual_review``). Any persisted pick is dropped so a
+        restart does not re-apply it. Declining never queues a search and never
+        emails the client."""
+        who = by.strip()
+        if not who:
+            raise LiveSequenceError("A goods-type decision must be made by a named person.")
+        request = self.requests.get(request_id)
+        if request is None:
+            raise LiveSequenceError(f"There is no request {request_id}.")
+        if not request.awaiting_goods_type:
+            raise LiveSequenceError(f"{request_id} is not awaiting a Goods Type decision.")
+        label = self._settings.goods_type.general_cargo_label
+        extra = note.strip()
+        reason = f"Operator {who} declined the proposed Goods Type ({label}) for review."
+        if extra:
+            reason = f"{reason} {extra}"
+        request.awaiting_goods_type = False
+        if request.operator_goods_type is not None:
+            request.operator_goods_type = None
+            request.operator_goods_type_fingerprint = None
+            request.operator_goods_type_by = None
+            self._clear_goods_type_pick(request_id)
+        # VALIDATED -> MANUAL_REVIEW, committed durably, nothing emailed — the
+        # same hand-over the pipeline uses when a search must be judged by hand.
+        self._hand_over_to_person(request, reason, {"by": who, "reason": "goods_type_declined"})
+
+    def goods_type_hold_reason(self, request: LiveRequest) -> str | None:
+        """A concise, reliable explanation of why this request is held for a
+        Goods Type decision, for the review card — or ``None`` when none can be
+        determined (the card then shows its generic message).
+
+        Priority, per the agreed contract: a specific reason the holding rule
+        gives (``hold_reasons`` — chemical stated, cargo type not plainly general,
+        a special-handling word), else a catalog-limitation note when no approved
+        suitable option is configured, else nothing. Derived only from facts the
+        client supplied and the desk's own configuration — never a guess about
+        the commodity."""
+        from translog_quote.domain.goods_type import hold_reasons
 
         goods = self._settings.goods_type
-        configured = catalog_configured(goods.catalog, goods.general_cargo_label)
-        options = (
-            list(effective_catalog(goods.catalog, goods.general_cargo_label)) if configured else []
+        record = request.record
+        reasons = hold_reasons(
+            commodity=record.commodity or "",
+            cargo_type=record.cargo_type,
+            is_chemical=record.is_chemical,
+            special_handling=goods.special_handling,
         )
-        return options, configured
+        if reasons:
+            return "; ".join(reasons)
+        if not self.goods_type_hold_options():
+            return "no verified, suitable Goods Type is currently configured for this shipment"
+        return None
+
+    def goods_type_hold_options(self) -> list[str]:
+        """The Goods Type labels an operator may pick on a hold, or an empty list
+        when there is no genuine choice (only the general-cargo label, or
+        nothing at all). An empty list tells the desk to show the Goods Type
+        confirmation card (approve the proposed General Cargo, or decline for
+        review) rather than a one-item picker, so held cargo is never nudged into
+        General Cargo by a lone option."""
+        from translog_quote.domain.goods_type import operator_choice
+
+        goods = self._settings.goods_type
+        return list(operator_choice(goods.catalog, goods.general_cargo_label))
 
     @property
     def mailbox_address(self) -> str | None:
@@ -2369,8 +2521,6 @@ class LiveSession:
         """
         from translog_quote.domain.goods_type import (
             decide_goods_type,
-            hold_reasons,
-            only_option,
             record_fingerprint,
         )
 
@@ -2394,22 +2544,12 @@ class LiveSession:
             general_cargo_label=goods.general_cargo_label,
             special_handling=goods.special_handling,
         )
-        request.goods_type_auto_reasons = ()
-        request.goods_type_auto_label = None
-        if decision.held:
-            # A hold whose picker would offer exactly one label is not a choice:
-            # the operator could only confirm it. Apply it, and keep the rule's
-            # reasons so the desk sees why it would have been held.
-            single = only_option(goods.catalog, goods.general_cargo_label)
-            if single is not None:
-                request.goods_type_auto_reasons = hold_reasons(
-                    commodity=commodity,
-                    cargo_type=record.cargo_type,
-                    is_chemical=record.is_chemical,
-                    special_handling=goods.special_handling,
-                )
-                request.goods_type_auto_label = single
-                return single, "only_option"
+        # A held decision always holds for an operator — it is never auto-resolved
+        # to the general-cargo label just because that is the only catalog entry.
+        # Automatic General Cargo is reserved for the explicit rule above (eligible,
+        # non-hazardous, is_chemical is False, no special-handling word); anything
+        # the rule holds (special handling, dangerous, chemical, ambiguous) must be
+        # confirmed by a person, never silently searched as General Cargo.
         return decision.goods_type, decision.source
 
     def _emit_goods_type(
