@@ -51,6 +51,7 @@ class AuditEventType(StrEnum):
     QUOTATION_SENT = "quotation_sent"
     CLIENT_RESPONDED = "client_responded"
     MANUAL_REVIEW_ESCALATED = "manual_review_escalated"
+    MANUAL_EMAIL_SENT = "manual_email_sent"
     STATE_CHANGED = "state_changed"
     RATE_SEARCH_RERUN_AFTER_RESTART = "rate_search_rerun_after_restart"
     FAILED = "failed"

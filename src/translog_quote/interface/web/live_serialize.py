@@ -798,7 +798,7 @@ def _goods_type_hold(session: LiveSession, request: LiveRequest) -> Json | None:
     catalog to pick from — or a note that the catalog is not configured."""
     if not request.awaiting_goods_type:
         return None
-    options, configured = session.goods_type_hold_options()
+    options = session.goods_type_hold_options()
     return {
         "commodity": request.record.commodity,
         "cargo_type": request.record.cargo_type,
@@ -810,19 +810,17 @@ def _goods_type_hold(session: LiveSession, request: LiveRequest) -> Json | None:
             dangerous_goods_declared(request.record.commodity, request.record.cargo_type)
         ),
         "general_cargo_label": session.general_cargo_label,
+        # A concise, reliable reason the shipment is held — a specific one from the
+        # holding rule when available, a catalog-limitation note when nothing
+        # suitable is configured, else null (the card shows its generic message).
+        # Never a guess about the commodity.
+        "reason": session.goods_type_hold_reason(request),
+        # The labels the operator may pick — non-empty ONLY when there is a
+        # genuine choice (several approved options). Empty means "no approved
+        # suitable Goods Type configured": the desk shows a review status, never
+        # a one-item picker that would only confirm General Cargo.
         "catalog": options,
-        "catalog_configured": configured,
-    }
-
-
-def _goods_type_auto(request: LiveRequest) -> Json | None:
-    """The single catalog label applied without an operator, and why the rule
-    would otherwise have held the request."""
-    if request.goods_type_auto_label is None:
-        return None
-    return {
-        "goods_type": request.goods_type_auto_label,
-        "reasons": list(request.goods_type_auto_reasons),
+        "has_options": bool(options),
     }
 
 
@@ -909,9 +907,6 @@ def request_summary(session: LiveSession, request: LiveRequest) -> Json:
         "worker_notice": _worker_notice(session, request),
         # Held for an operator to pick a WebCargo Goods Type. None unless it applies.
         "goods_type_hold": _goods_type_hold(session, request),
-        # Applied automatically because it was the only label on offer, although
-        # the General Cargo rule would have held it. None unless it applies.
-        "goods_type_auto": _goods_type_auto(request),
         "manual_review_notes": list(request.manual_review_notes),
         # Weight/size combinations a person should check against the client's
         # email before quoting. Warnings only: they never block the request.
@@ -926,6 +921,34 @@ def request_summary(session: LiveSession, request: LiveRequest) -> Json:
 def cargo_warnings(request: LiveRequest) -> list[str]:
     """The plausibility warnings on this request's shipment, as the operator reads them."""
     return [issue.message for issue in request.validation.warnings]
+
+
+def _manual_email(session: LiveSession, request: LiveRequest) -> Json | None:
+    """The manual-email composer's context, present only while a case is in
+    manual review: the customer address to reply to, a default reply subject, and
+    how many manual emails have already gone (so the card can confirm sends). The
+    recipient is the request's own client address — the operator views it, never
+    edits it — so a manual reply cannot be misdirected."""
+    if request.state is not RequestState.MANUAL_REVIEW:
+        return None
+    subject = (request.subject or "").strip()
+    if not subject:
+        default_subject = "Re: your enquiry"
+    elif subject[:3].casefold() == "re:":
+        default_subject = subject
+    else:
+        default_subject = f"Re: {subject}"
+    sent = sum(
+        1
+        for event in session.audit.events
+        if event.request_id == request.request_id
+        and event.event is AuditEventType.MANUAL_EMAIL_SENT
+    )
+    return {
+        "to": request.client_address or None,
+        "default_subject": default_subject,
+        "sent": sent,
+    }
 
 
 def request_detail(session: LiveSession, request: LiveRequest) -> Json:
@@ -951,7 +974,7 @@ def request_detail(session: LiveSession, request: LiveRequest) -> Json:
         "rate_search_pending": request.rate_search_pending,
         "worker_notice": _worker_notice(session, request),
         "goods_type_hold": _goods_type_hold(session, request),
-        "goods_type_auto": _goods_type_auto(request),
+        "manual_email": _manual_email(session, request),
         "manual_review_notes": list(request.manual_review_notes),
         "resolution": None
         if request.state is not RequestState.RESOLVED
