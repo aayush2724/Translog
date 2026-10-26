@@ -205,10 +205,18 @@ def test_approve_and_goods_type_route_to_the_owning_account(
                 seen.__setitem__("goods", _a)
             ),
         )
+        monkeypatch.setattr(
+            sess,
+            "send_manual_email",
+            lambda request_id, *, by, subject, body, _a=account_id: (
+                seen.__setitem__("manual_email", _a)
+            ),
+        )
 
     ms.approve_clarification(by="op", request_id="alpha:R-2")
     ms.decide_goods_type("beta:R-3", goods_type="0000 - General Cargo", by="op")
-    assert seen == {"approve": "alpha", "goods": "beta"}
+    ms.send_manual_email("alpha:R-9", by="op", subject="Re: x", body="hello")
+    assert seen == {"approve": "alpha", "goods": "beta", "manual_email": "alpha"}
 
 
 def test_approve_without_request_id_is_refused(tmp_path: Path) -> None:

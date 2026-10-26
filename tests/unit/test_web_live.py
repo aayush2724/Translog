@@ -529,7 +529,9 @@ def test_the_live_surfaces_are_closed_whitelists() -> None:
         "clarification/close",
         "quotation/decide",
         "goods-type/decide",
+        "goods-type/decline",
         "manual-review/resolve",
+        "manual-review/send-email",
     }
 
 

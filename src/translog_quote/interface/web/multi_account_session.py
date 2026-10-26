@@ -123,7 +123,7 @@ class MultiAccountSession:
     def in_demonstration(self, request_id: str) -> bool:
         return self._owner(request_id).in_demonstration(request_id)
 
-    def goods_type_hold_options(self) -> tuple[list[str], bool]:
+    def goods_type_hold_options(self) -> list[str]:
         # Same configuration for every account, so any session answers.
         return next(iter(self.sessions.values())).goods_type_hold_options()
 
@@ -224,6 +224,22 @@ class MultiAccountSession:
     ) -> None:
         self._owner(request_id).decide_goods_type(
             request_id, goods_type=goods_type, by=by, confirm_general_cargo=confirm_general_cargo
+        )
+
+    def decline_goods_type(self, request_id: str, *, by: str, note: str = "") -> None:
+        self._owner(request_id).decline_goods_type(request_id, by=by, note=note)
+
+    def goods_type_hold_reason(self, request: LiveRequest) -> str | None:
+        # Config (special handling, catalog) is identical across accounts and the
+        # reason reads only that plus the request's own record, so any session
+        # answers.
+        return next(iter(self.sessions.values())).goods_type_hold_reason(request)
+
+    def send_manual_email(self, request_id: str, *, by: str, subject: str, body: str) -> None:
+        # Routed to the owning session, so the request's own account mailbox and
+        # thread are used — never another account's.
+        self._owner(request_id).send_manual_email(
+            request_id, by=by, subject=subject, body=body
         )
 
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
