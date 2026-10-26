@@ -210,17 +210,6 @@ def dangerous_goods_declared(commodity: str | None, cargo_type: str | None) -> t
     return tuple(dict.fromkeys(found))
 
 
-def only_option(catalog: tuple[str, ...], general_cargo_label: str) -> str | None:
-    """The single Goods Type an operator could pick, when there is exactly one.
-
-    A hold whose picker offers one label is not a decision — the operator can
-    only confirm it — so the caller applies it automatically (and shows the
-    desk why the rule would have held). ``None`` when there are several, or none.
-    """
-    options = effective_catalog(catalog, general_cargo_label)
-    return options[0] if len(options) == 1 else None
-
-
 def effective_catalog(catalog: tuple[str, ...], general_cargo_label: str) -> tuple[str, ...]:
     """The operator's pickable labels: the general-cargo label first (when it is
     a real, non-blank label), then the configured catalog, de-duplicated, order
@@ -234,15 +223,19 @@ def effective_catalog(catalog: tuple[str, ...], general_cargo_label: str) -> tup
     return tuple(ordered)
 
 
-def catalog_configured(catalog: tuple[str, ...], general_cargo_label: str) -> bool:
-    """Whether there is at least one valid Goods Type an operator can pick.
+def operator_choice(catalog: tuple[str, ...], general_cargo_label: str) -> tuple[str, ...]:
+    """The Goods Type labels to offer an operator on a hold — but ONLY when there
+    is a genuine choice to make, i.e. at least two options: the general-cargo
+    label plus at least one real configured alternative.
 
-    The general-cargo label always counts (it is a real WebCargo entry), so with
-    any non-blank label the picker is configured — even before the business adds
-    a catalog. 'Goods-type catalog not configured' therefore appears only in the
-    degenerate case: a blank/invalid general-cargo label AND no catalog entries,
-    i.e. nothing valid to offer at all."""
-    return len(effective_catalog(catalog, general_cargo_label)) > 0
+    A lone general-cargo label is not a choice: confirming it for cargo the rule
+    held (special-handling, dangerous, chemical, ambiguous) is exactly the silent
+    substitution Phase 2 removed. So when nothing but the general-cargo label
+    would be offered, this returns an empty tuple and the desk shows a 'needs
+    review — no approved suitable Goods Type configured' status instead of a
+    one-item picker."""
+    options = effective_catalog(catalog, general_cargo_label)
+    return options if len(options) >= 2 else ()
 
 
 def record_fingerprint(
