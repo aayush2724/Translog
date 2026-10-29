@@ -7,6 +7,8 @@ the surrounding infrastructure or a contract is broken.
 """
 
 from translog_quote.errors.taxonomy import (
+    AutomationPaused,
+    AutomationStateUnavailable,
     ContractViolation,
     ExtractionUnavailable,
     GmailAuthorizationRevoked,
@@ -21,6 +23,8 @@ from translog_quote.errors.taxonomy import (
 )
 
 __all__ = [
+    "AutomationPaused",
+    "AutomationStateUnavailable",
     "ContractViolation",
     "ExtractionUnavailable",
     "GmailAuthorizationRevoked",

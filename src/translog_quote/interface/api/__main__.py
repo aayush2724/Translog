@@ -29,8 +29,8 @@ def main(argv: list[str] | None = None) -> int:
     from translog_quote.config import load_settings
     from translog_quote.interface.api.app import run
 
-    run(load_settings(args.env_file), host=args.host, port=args.port)
-    return 0
+    # 2 when no API token is configured: the service refuses to come up open.
+    return run(load_settings(args.env_file), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

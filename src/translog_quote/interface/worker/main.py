@@ -25,11 +25,14 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from rq import Queue, SimpleWorker
+from rq.worker import WorkerStatus
 
 from translog_quote import bootstrap
 from translog_quote.config import WebCargoMode
 from translog_quote.interface.jobs import (
+    AutomationControl,
     LockHeartbeat,
+    RedisAutomationControl,
     WorkerLock,
     acquire_worker_lock,
     build_redis,
@@ -39,6 +42,7 @@ from translog_quote.interface.jobs import (
     read_pending_requeue,
     record_pending_requeue,
 )
+from translog_quote.interface.jobs.retry import with_retry
 from translog_quote.interface.worker import jobs
 from translog_quote.observability import get_logger
 
@@ -111,6 +115,11 @@ _AUTH_PROBE_BACKOFF_SECONDS = 3.0
 _UNREACHABLE_MAX_WAIT_SECONDS = 120.0
 _UNREACHABLE_BACKOFF_START_SECONDS = 5.0
 _UNREACHABLE_BACKOFF_MAX_SECONDS = 30.0
+
+#: While the desk-wide automation pause is set, the worker re-reads the flag
+#: this often between jobs instead of dequeueing. Short enough that a resume is
+#: picked up within seconds; the read is one GET on the queue connection.
+_PAUSE_POLL_SECONDS = 5.0
 
 
 def _stop_worker_on_lock_loss(lost: BaseException) -> None:
@@ -187,13 +196,54 @@ class _LockRefreshingWorker(SimpleWorker):
     dequeue window (``worker_ttl=_WORKER_TTL_SECONDS``), this is the
     belt-and-suspenders. ``worker_lock`` is refreshed right before each job; the
     heartbeat keeps the same lease alive in the idle gaps between jobs.
+
+    ``automation`` is the desk-wide pause flag, honoured at two points that
+    together make the boundary exact:
+
+    - ``check_for_suspension`` — RQ's own between-jobs hook (the one ``rq
+      suspend`` uses). While the flag says paused, or cannot be read, the
+      worker holds there and dequeues nothing, so queued jobs stay queued,
+      untouched, in order.
+    - ``execute_job`` — the moment a popped job is about to start. RQ's
+      dequeue blocks for up to ``worker_ttl - 15`` seconds waiting for work and
+      loops on its own timeout, so the hook above runs once per job: a pause
+      set while the worker was blocked waiting would otherwise go unseen until
+      a job arrived — and that job would run. Here the flag is read again and a
+      client search that finds it paused is returned to the FRONT of the queue
+      unexecuted; the worker then holds. The boundary is therefore this read:
+      a job whose execution has begun completes (a search sends nothing and
+      changes no request; its result waits in RQ for the web, which applies it
+      only under its own gate); a job that has not begun does not start.
+
+    The one exception at both points is a keep-alive (it loads a page and
+    searches nothing), which keeps the WebCargo sign-in alive through a long
+    pause so the resume needs no operator login.
+
+    An IDLE worker — blocked in RQ's dequeue with an empty queue — learns of a
+    pause only when the next job arrives: that job is returned unexecuted and
+    the hold begins then. Re-reading the flag every few seconds while idle
+    would need RQ's dequeue loop re-implemented in short slices, multiplying
+    the broker's command count (billed per command on Upstash) for no change
+    in what runs; the boundary above is exact without it, so the idle case is
+    documented rather than polled.
     """
 
     max_connection_wait_time = 5.0
 
-    def __init__(self, *args: Any, worker_lock: WorkerLock | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        worker_lock: WorkerLock | None = None,
+        automation: AutomationControl | None = None,
+        pause_poll_seconds: float = _PAUSE_POLL_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._worker_lock = worker_lock
+        self._automation = automation
+        self._pause_poll = pause_poll_seconds
+        self._sleep = sleep
         #: Whether a stop was asked for (Railway's SIGTERM, our own SIGINT on a
         #: lost lock or session). RQ's own flag is not set on every path — an
         #: idle worker stops by raising StopRequested instead — so it is
@@ -207,7 +257,95 @@ class _LockRefreshingWorker(SimpleWorker):
     def execute_job(self, job: Any, queue: Any) -> None:
         if self._worker_lock is not None:
             self._worker_lock.refresh()
+        # The exact pause boundary (see the class docstring): a client search
+        # popped while paused — or while the flag cannot be read — goes back
+        # to the head of the queue unexecuted. Past this line a job completes.
+        if self._automation is not None and not _is_keepalive(job.id):
+            status = self._automation.status()
+            if not status.allows_automation:
+                self._return_to_queue(job, queue, status)
+                return
         super().execute_job(job, queue)
+
+    def _return_to_queue(self, job: Any, queue: Any, status: Any) -> None:
+        """Put a popped-but-unstarted job back at the head of its queue, and
+        out of RQ's intermediate list, in one MULTI/EXEC — so it is neither
+        lost nor duplicated. RQ has not marked it started (that happens inside
+        ``execute_job``), so its status is still QUEUED and the first dequeue
+        after the resume runs it first.
+
+        A transient broker drop is retried (the queue's one retry layer); a
+        persistent one propagates and stops the worker loudly rather than run a
+        job under a pause or drop it quietly. What happens to the job then: it
+        stays in RQ's intermediate list, and the next worker's maintenance
+        (``IntermediateQueue.cleanup``, rq 2.12) marks it FAILED as "stuck" a
+        minute later — the desk shows that search as failed for a person, the
+        same visible, non-retried outcome any other worker-side failure has."""
+        _log.warning(
+            "worker: %s; returning %s to the front of the queue unexecuted",
+            status.describe(),
+            job.id,
+        )
+
+        def _push_back() -> None:
+            with queue.connection.pipeline() as pipe:
+                queue.push_job_id(job.id, pipeline=pipe, at_front=True)
+                pipe.lrem(queue.intermediate_queue_key, 1, job.id)
+                pipe.execute()
+
+        with_retry(_push_back, sleep=self._sleep)
+
+    def check_for_suspension(self, burst: bool) -> None:  # noqa: FBT001 - RQ's signature
+        """RQ's between-jobs checkpoint: its own ``rq suspend`` first, unchanged,
+        then the desk-wide automation pause."""
+        super().check_for_suspension(burst)
+        self._hold_while_automation_paused()
+
+    def _hold_while_automation_paused(self) -> None:
+        """Hold here — dequeueing nothing — for as long as the flag says paused
+        or cannot be read. Returns the moment it says running, when a stop is
+        requested (SIGTERM/SIGINT still end the worker cleanly from here), or
+        when a keep-alive is next in the queue. Kept total: a broker error in
+        the status read reads as "unknown" and keeps holding; one in the
+        heartbeat or state write is logged and the hold continues."""
+        if self._automation is None:
+            return
+        held = False
+        # Both stop flags: RQ sets `_stop_requested` only from a BUSY state,
+        # and `stop_was_requested` (ours) on every signal path.
+        while not (self._stop_requested or self.stop_was_requested):
+            status = self._automation.status()
+            if status.allows_automation or self._keepalive_is_next():
+                break
+            if not held:
+                _log.warning("worker: %s; holding, no job will start", status.describe())
+                self._mark(WorkerStatus.SUSPENDED)
+                held = True
+            self._beat()
+            self._sleep(self._pause_poll)
+        if held:
+            _log.info("worker: hold released; consuming the queue")
+            self._mark(WorkerStatus.IDLE)
+
+    def _keepalive_is_next(self) -> bool:
+        """Whether the head of the rate-search queue is a keep-alive job."""
+        try:
+            head = self.queues[0].get_job_ids(0, 1)
+        except Exception:  # noqa: BLE001 - a broker blip: treat as no keep-alive
+            return False
+        return bool(head) and _is_keepalive(head[0])
+
+    def _mark(self, state: Any) -> None:
+        try:
+            self.set_state(state)
+        except Exception as exc:  # noqa: BLE001 - the hold must outlive a broker blip
+            _log.warning("worker: could not record state %s: %s", state, exc)
+
+    def _beat(self) -> None:
+        try:
+            self.heartbeat()
+        except Exception as exc:  # noqa: BLE001 - same: skip the tick, keep holding
+            _log.warning("worker: heartbeat skipped while held: %s", exc)
 
 
 def _authenticate_with_retry(
@@ -342,16 +480,31 @@ class SessionKeepAlive:
                 _log.warning("worker: could not queue a keep-alive: %s", exc)
 
 
-def _queue_idle(queue: Queue) -> bool:
-    """Nothing waiting and nothing running on the rate-search queue."""
+def _is_keepalive(job_id: Any) -> bool:
+    """Whether a job id names one of the worker's own keep-alives."""
+    return str(job_id).startswith(jobs.KEEPALIVE_JOB_PREFIX)
+
+
+def _queue_idle(queue: Queue, *, paused: bool = False) -> bool:
+    """Nothing waiting and nothing running on the rate-search queue.
+
+    Under the automation pause the queue may be full of client searches that
+    will not run, so "waiting" is ignored and a keep-alive may still go — but
+    only one at a time: not while one already heads the queue."""
     from rq.registry import StartedJobRegistry
 
-    if queue.count:
+    if paused:
+        head = queue.get_job_ids(0, 1)
+        if head and _is_keepalive(head[0]):
+            return False
+    elif queue.count:
         return False
     return StartedJobRegistry(queue.name, connection=queue.connection).count == 0
 
 
-def _enqueue_keepalive(queue: Queue, settings: Settings) -> None:
+def _enqueue_keepalive(queue: Queue, settings: Settings, *, at_front: bool = False) -> None:
+    """Queue one keep-alive; at the FRONT under a pause, so it is not stuck
+    behind client searches the held worker will not run."""
     import uuid
 
     queue.enqueue(
@@ -360,7 +513,25 @@ def _enqueue_keepalive(queue: Queue, settings: Settings) -> None:
         job_timeout=settings.queue.job_timeout_seconds,
         result_ttl=0,
         failure_ttl=_KEEPALIVE_FAILURE_TTL_SECONDS,
+        at_front=at_front,
     )
+
+
+class _PauseAwareKeepAlive:
+    """The keep-alive scheduler's view of the pause: the flag is read ONCE per
+    tick, in ``idle``, and that same answer decides where ``enqueue`` puts the
+    keep-alive — never two reads that a resume or a pause could fall between."""
+
+    def __init__(self, control: AutomationControl) -> None:
+        self._control = control
+        self.held = False
+
+    def idle(self, queue: Queue) -> bool:
+        self.held = not self._control.status().allows_automation
+        return _queue_idle(queue, paused=self.held)
+
+    def enqueue(self, queue: Queue, settings: Settings) -> None:
+        _enqueue_keepalive(queue, settings, at_front=self.held)
 
 
 def _requeue_failed_at_front(settings: Settings, job_id: str) -> None:
@@ -502,6 +673,9 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
 
         connection = build_redis(settings)
         rq_queue = Queue(settings.queue.rate_search_queue, connection=connection)
+        # The desk-wide automation pause, read on the queue connection — the
+        # same flag the web writes and the enqueue path checks.
+        automation = RedisAutomationControl(connection)
         worker = _LockRefreshingWorker(
             [rq_queue],
             connection=connection,
@@ -519,13 +693,15 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
             # marked abandoned. Unrelated to worker_ttl (the idle dequeue TTL).
             job_monitoring_interval=settings.queue.job_timeout_seconds,
             worker_lock=lock,
+            automation=automation,
         )
         interval = settings.webcargo.keepalive_interval_seconds
         if interval > 0:
+            aware = _PauseAwareKeepAlive(automation)
             keepalive = SessionKeepAlive(
                 interval_seconds=interval,
-                is_idle=lambda: _queue_idle(rq_queue),
-                enqueue=lambda: _enqueue_keepalive(rq_queue, settings),
+                is_idle=lambda: aware.idle(rq_queue),
+                enqueue=lambda: aware.enqueue(rq_queue, settings),
                 last_activity=jobs.last_activity,
             )
             keepalive.start()
