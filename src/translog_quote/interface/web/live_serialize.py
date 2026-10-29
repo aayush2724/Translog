@@ -38,6 +38,7 @@ from translog_quote.pipeline.audit import AuditEventType
 if TYPE_CHECKING:
     from translog_quote.domain.quotation import ReviewPacket
     from translog_quote.domain.rates import Rate, RateOptions, RatePreference, Selection
+    from translog_quote.interface.jobs.automation import AutomationStatus
     from translog_quote.interface.web.live_session import LiveRequest, LiveSession
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
     from translog_quote.pipeline import RateSearchOutcome
@@ -747,6 +748,46 @@ def _headline(request: LiveRequest) -> str:
 _UNTOUCHED = frozenset({RequestState.RECEIVED, RequestState.EXTRACTED, RequestState.NEEDS_INFO})
 
 
+def _paused_notice(session: LiveSession, request: LiveRequest) -> str | None:
+    """While automation is paused, say so on a request whose next step is the
+    desk's own — a search still to queue, or a queued search whose result is
+    not applied until the resume. A request waiting on a person (a draft, a
+    goods type, a decision, a manual review) carries no note: those actions
+    are unaffected. ``None`` while automation runs."""
+    if session.automation_status.allows_automation:
+        return None
+    waits_on_the_desk = (
+        request.state is RequestState.VALIDATED
+        and request.rates is None
+        and request.rate_failure is None
+        and not request.awaiting_goods_type
+    )
+    if not waits_on_the_desk:
+        return None
+    if request.rate_search_pending:
+        return (
+            "Automation is paused — this rate search stays queued and its result is "
+            "applied only when an operator resumes automation."
+        )
+    return (
+        "Automation is paused — the rate search for this request is queued only when "
+        "an operator resumes automation."
+    )
+
+
+def automation_json(status: AutomationStatus) -> Json:
+    """The desk-wide pause as the page shows it: the state, and who paused it,
+    when and why. ``problem`` names why the state is unknown (a class name)."""
+    pause = status.pause
+    return {
+        "state": status.state,
+        "by": pause.by if pause else None,
+        "at": pause.at.isoformat() if pause else None,
+        "reason": pause.reason if pause else None,
+        "problem": status.problem,
+    }
+
+
 def _worker_notice(session: LiveSession, request: LiveRequest) -> str | None:
     """A note for a *pending* browser search when the worker is not running.
 
@@ -905,6 +946,9 @@ def request_summary(session: LiveSession, request: LiveRequest) -> Json:
         # When that search is queued but no worker is draining it, say so instead
         # of leaving the request "pending" forever. None unless it applies.
         "worker_notice": _worker_notice(session, request),
+        # Automation is paused and this request's next step was the desk's own.
+        # None while automation runs, or when a person's action is what is next.
+        "paused_notice": _paused_notice(session, request),
         # Held for an operator to pick a WebCargo Goods Type. None unless it applies.
         "goods_type_hold": _goods_type_hold(session, request),
         "manual_review_notes": list(request.manual_review_notes),
@@ -973,6 +1017,7 @@ def request_detail(session: LiveSession, request: LiveRequest) -> Json:
         "rate_failure": request.rate_failure,
         "rate_search_pending": request.rate_search_pending,
         "worker_notice": _worker_notice(session, request),
+        "paused_notice": _paused_notice(session, request),
         "goods_type_hold": _goods_type_hold(session, request),
         "manual_email": _manual_email(session, request),
         "manual_review_notes": list(request.manual_review_notes),
@@ -1188,6 +1233,9 @@ def snapshot(
             },
             "approver_address": session.approver_address,
         },
+        # The desk-wide pause, from the value cached on the last poll (or the
+        # last pause/resume) — the render path never reads shared state.
+        "automation": automation_json(session.automation_status),
         "requests": [request_summary(session, request) for request in active],
         # Terminal requests, restored from the store. Sent to the browser but
         # hidden behind a filter by default, so the desk leads with live work
@@ -1321,6 +1369,7 @@ def _multi_snapshot(
             },
             "approver_address": session.approver_address,
         },
+        "automation": automation_json(session.automation_status),
         "requests": active_rows,
         "history": history_rows,
         "selected": chosen_detail,

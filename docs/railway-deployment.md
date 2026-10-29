@@ -128,6 +128,13 @@ credentials are entered by the operator:
 The worker never needs Gmail, OpenRouter or goods-type variables; the job
 carries the goods-type label.
 
+**Not deployed: the rate-search API service** (`python -m translog_quote.interface.api`).
+Neither service runs it; the dashboard enqueues directly. Should it ever be run,
+it refuses to start without `TRANSLOG_API_TOKEN`, and every `/api` request must
+send `Authorization: Bearer <that token>`; with no token configured the routes
+answer 503. Do not set the variable on the Railway services — nothing there
+needs it.
+
 ### Secret files (web)
 
 Render mounts Secret Files at `/etc/secrets`. Railway has no equivalent, so the
@@ -299,6 +306,24 @@ Redeploy — unlike systemd's unlimited `Restart=always`. The dashboard's
 worker indicator shows it; a Railway Slack/email alert on "crashed" is worth
 enabling. `lock lapsed, re-acquired` warnings are expected after broker
 blips, as on Fedora.
+
+**Pause all automation (operator, from the dashboard).** Type your name (and a
+reason) in the "Automation running" row at the top of the desk and press *Pause
+automation*. From that moment every web instance stops reading mail, extracting,
+drafting, queueing searches, applying results and sending the automatic client
+notices; the worker finishes the job it is on, returns any job it then pops
+to the head of the queue unexecuted, and holds (its log says `holding, no job
+will start`; `rq info` shows it suspended — an idle worker with an empty queue
+shows this only once the next job arrives); nothing queued is lost. The header reads **Paused** and a red banner names who paused it, when and
+why. Open cases can still be worked by hand — approving or closing a draft,
+picking a goods type, deciding a quotation, emailing or resolving a manual
+review all work. *Resume automation* (name required) starts everything again:
+mail that arrived meanwhile is read once, finished searches are applied once.
+The flag is `translog:automation:paused` in the shared Redis (no TTL; absent =
+running) and every pause/resume is appended to `translog:automation:audit`;
+`python -m translog_quote.ops.healthcheck` reports it as "5 automation". If the
+dashboard shows **Automation status unknown**, Redis could not be read: nothing
+automated runs until it can; if the flag itself is unreadable, *Resume* clears it.
 
 ## Verification checklist
 

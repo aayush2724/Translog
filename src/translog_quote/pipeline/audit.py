@@ -55,6 +55,12 @@ class AuditEventType(StrEnum):
     STATE_CHANGED = "state_changed"
     RATE_SEARCH_RERUN_AFTER_RESTART = "rate_search_rerun_after_restart"
     FAILED = "failed"
+    # Desk-wide, not per request: an operator paused or resumed ALL automated
+    # processing. Recorded against the system request id (see
+    # ``interface.jobs.automation.SYSTEM_REQUEST_ID``) in the shared pause
+    # audit, with who, when and why.
+    AUTOMATION_PAUSED = "automation_paused"
+    AUTOMATION_RESUMED = "automation_resumed"
 
 
 class AuditEvent(BaseModel):
