@@ -406,7 +406,10 @@ def test_the_wait_refuses_when_no_matching_option_ever_appears(
     """The debounce tolerance must not become a guess: if only the placeholder
     (empty, here) is ever present, it raises rather than inventing a match."""
     monkeypatch.setattr(pages, "_OPTION_POLL_SECONDS", 0.0)
-    driver = _DebouncedOptions(appears_after=10_000, options=["MNL - Manila"])
+    # "Never": with a zero poll interval a fast interpreter reads the list well
+    # over 10,000 times in 50 ms, which let the option "appear" and the test
+    # pass or fail by machine speed. A bound no machine reaches in 50 ms.
+    driver = _DebouncedOptions(appears_after=10**9, options=["MNL - Manila"])
 
     with pytest.raises(LookupError):
         pages._choose_available_option(driver, pages.DROPDOWN_OPTION, "MNL", timeout_seconds=0.05)

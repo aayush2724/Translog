@@ -25,6 +25,11 @@ from typing import Any
 
 from translog_quote import bootstrap
 from translog_quote.interface.jobs import build_redis
+from translog_quote.interface.jobs.automation import (
+    AUTOMATION_PAUSE_KEY,
+    RedisAutomationControl,
+    read_pause_record,
+)
 from translog_quote.interface.jobs.queue import WORKER_REQUEUE_KEY, WORKER_STATUS_KEY
 
 PASS, WARN, FAIL, SKIP, NEEDS_APPROVAL = "PASS", "WARN", "FAIL", "SKIP", "NEEDS_APPROVAL"
@@ -168,7 +173,44 @@ def check_keys(conn: Any, lock_key: str) -> list[Finding]:
         findings.append(
             Finding("5 consistency", FAIL, "needs_login is set while the lock is held")
         )
+    findings.append(_automation_finding(conn.get(AUTOMATION_PAUSE_KEY), conn))
     return findings
+
+
+def _automation_finding(raw: object, conn: Any) -> Finding:
+    """The desk-wide automation pause: running (PASS), paused by a named
+    operator (WARN — deliberate, but nothing automated is happening), or a flag
+    that exists but cannot be read (FAIL — automation is held and nobody is
+    named; a resume from the dashboard clears it). Each names the last
+    pause/resume in the shared audit, so "running" also says who resumed."""
+    last = _last_automation_event(conn)
+    if raw is None:
+        return Finding("5 automation", PASS, f"running (no pause flag){last}")
+    record = read_pause_record(raw)
+    if record is None:
+        return Finding(
+            "5 automation",
+            FAIL,
+            "pause flag present but UNREADABLE — automation is held; resume from the "
+            f"dashboard to clear it{last}",
+        )
+    why = f": {record.reason}" if record.reason else ""
+    return Finding(
+        "5 automation",
+        WARN,
+        f"PAUSED by {record.by} since {record.at.isoformat(timespec='minutes')}{why}{last}",
+    )
+
+
+def _last_automation_event(conn: Any) -> str:
+    """``; last: automation_resumed by Ravi at …`` from the shared audit, or
+    ``""`` when there is none (or it cannot be read — never a failure here)."""
+    events = RedisAutomationControl(conn).history(limit=1)
+    if not events:
+        return ""
+    event = events[-1]
+    when = event.at.isoformat(timespec="minutes")
+    return f"; last: {event.event.value} by {event.detail.get('by')} at {when}"
 
 
 def _cmd(args: list[str]) -> str | None:
