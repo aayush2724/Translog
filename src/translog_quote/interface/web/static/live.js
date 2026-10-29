@@ -53,6 +53,9 @@ const ui = {
      the state changes, and a rebuilt fold starts closed — without this a poll
      would snap it shut under whoever was reading it. */
   historyOpen: false,
+  /* The reason typed into the Pause automation control. Kept here because the
+     dashboard is rebuilt on every state change. */
+  pauseReason: "",
 };
 
 /* The live approver field's re-sync, if a decision field is on screen. The
@@ -408,7 +411,25 @@ function renderLiveIndicator() {
     return;
   }
   if (!ui.snap) return;
-  const poll = ui.snap.poll;
+  /* A paused desk is the one state that outranks the mailbox: nothing is being
+     picked up by design, and the label must not read "Live". */
+  const automation = ui.snap.automation;
+  if (automation && automation.state !== "running") {
+    const paused = automation.state === "paused";
+    const when = fmtStamp(automation.at);
+    indicator.className = paused ? "live live-paused" : "live live-stalled";
+    document.getElementById("live-label").textContent =
+      paused ? "Paused" : "Automation status unknown";
+    indicator.setAttribute(
+      "title",
+      paused
+        ? `Automation paused by ${automation.by || "an operator"}${when ? ` at ${when}` : ""}` +
+          `${automation.reason ? `: ${automation.reason}` : ""}. Nothing automated runs until it is resumed.`
+        : "The shared automation state could not be read; nothing automated runs until it can be."
+    );
+    return;
+  }
+  const poll = ui.snap.poll || {};
   const failing = Boolean(poll.error);
   /* A revoked mailbox grant is not "reconnecting": it stays down until someone
      re-authorises it, so the label says so and names the mailbox. */
@@ -482,10 +503,14 @@ function renderDashboard() {
   /* A mailbox that stopped being read is the one fault an empty or quiet desk
      hides, so it is said at the top of the page, not only in a tooltip. */
   const mailboxDown = mailboxDownBanner(snap.poll);
+  /* The system-wide pause: its status and the one control that changes it. First
+     on the page in every case, because a paused desk looks exactly like a quiet
+     one otherwise. */
+  const automation = automationPanel(snap.automation);
 
   if (!snap.requests.length) {
     holder.replaceChildren(
-      ...(mailboxDown ? [mailboxDown] : []), emptyState(), ...(historySection ? [historySection] : []));
+      ...[automation, mailboxDown].filter(Boolean), emptyState(), ...(historySection ? [historySection] : []));
     return;
   }
 
@@ -503,13 +528,67 @@ function renderDashboard() {
     el("h2", { class: "group-head" }, `Active (${enquiries.length})`),
     el("div", { class: "request-list" }, ...enquiries.map(requestCard)));
 
-  const groups = mailboxDown ? [mailboxDown, activeSection] : [activeSection];
+  const groups = [automation, mailboxDown, activeSection].filter(Boolean);
 
   if (historySection) {
     groups.push(historySection);
   }
 
   holder.replaceChildren(...groups);
+}
+
+/* The system-wide automation pause, as the operator sees and works it.
+
+   Running: a quiet row with a name field, an optional reason and "Pause
+   automation" — disabled until a name is typed, like every other control that
+   does something. Paused: a red banner naming who paused it, when and why, what
+   that stops, and "Resume automation" behind the same name field. Unknown (the
+   shared state could not be read): an amber banner saying automation is held,
+   with Resume offered because clearing an unreadable flag is the way back.
+   Null on an older server that sends no automation block, so the page is
+   unchanged there. The server enforces all of it; these are only the buttons. */
+function automationPanel(automation) {
+  if (!automation) return null;
+  if (automation.state === "running") {
+    const reason = el("input", {
+      class: "reason-input",
+      type: "text",
+      value: ui.pauseReason,
+      placeholder: "Reason (optional, for the record)",
+      "aria-label": "Pause reason",
+      onFocus: () => { ui.editing = true; },
+      onBlur: () => { ui.editing = false; },
+      onInput: (event) => { ui.pauseReason = event.target.value; },
+    });
+    const pause = button("Pause automation", "secondary", () =>
+      post("automation/pause", { by: ui.approver, reason: ui.pauseReason }, "Pausing automation…"),
+      !canDecide());
+    const name = approverField(pause);
+    return el("div", { class: "automation-controls", role: "group", "aria-label": "Automation" },
+      el("span", { class: "automation-label" }, "Automation running"),
+      name, reason, pause);
+  }
+  const paused = automation.state === "paused";
+  /* The reason typed for THIS pause has been recorded by the server; it must
+     not pre-fill — and silently re-record under — the next pause. */
+  ui.pauseReason = "";
+  const when = fmtStamp(automation.at);
+  const headline = paused
+    ? `⏸ Automation paused by ${automation.by || "an operator"}${when ? ` at ${when}` : ""}` +
+      `${automation.reason ? ` — ${automation.reason}` : ""}`
+    : `⚠ Automation status unknown${automation.problem ? ` (${automation.problem})` : ""} — automation is held`;
+  const resume = button("Resume automation", "primary", () =>
+    post("automation/resume", { by: ui.approver }, "Resuming automation…"), !canDecide());
+  const name = approverField(resume);
+  return el("div", { class: `banner ${paused ? "banner-red" : "banner-amber"} automation-panel`, role: "status" },
+    el("p", { class: "automation-head" }, headline),
+    el("p", { class: "sub" }, paused
+      ? "No new mail is read, nothing is extracted, no rate search is queued or applied and no " +
+        "automatic client email is sent until automation is resumed. Open cases below can still " +
+        "be handled by hand — drafts, goods types, quotations and manual reviews all work."
+      : "The shared pause flag could not be read, so nothing automated runs until it can be. " +
+        "Check the Redis connection; if the flag itself is unreadable, resuming clears it."),
+    el("div", { class: "automation-row" }, name, resume));
 }
 
 /* One banner for every mailbox whose Google access was revoked. Null when none
@@ -547,6 +626,9 @@ function nextStep(request) {
   if (request.awaiting_clarification) return ["action", "Review and approve the clarification draft"];
   if (request.awaiting_decision) return ["action", "Approve or decline the quotation"];
   if (state === "manual_review") return ["action", "Handle manually — automatic processing has stopped; mark it resolved when done"];
+  if (request.paused_notice) {
+    return ["wait", "Automation paused — this request moves again when an operator resumes automation"];
+  }
   if (request.rate_search_pending) {
     return request.worker_notice
       ? ["wait", "Rate search queued — waiting for the rate-search worker"]
@@ -615,6 +697,9 @@ function requestCard(request) {
         : null,
       request.worker_notice
         ? el("p", { class: "waiting-note" }, request.worker_notice)
+        : null,
+      request.paused_notice
+        ? el("p", { class: "waiting-note waiting-paused" }, request.paused_notice)
         : null,
       request.manual_review_notes && request.manual_review_notes.length
         ? el("p", { class: "waiting-note" }, manualReviewSummary(request.manual_review_notes))
@@ -1010,6 +1095,15 @@ function sectionRates(detail) {
        states, because until a Goods Type is chosen nothing is queued. */
     if (detail.goods_type_hold) {
       return goodsTypeHoldCard(detail);
+    }
+    /* Paused by an operator: whether the search is still to queue or already
+       queued, nothing moves until automation is resumed — say so rather than
+       "searching", or nothing at all. */
+    if (detail.paused_notice) {
+      return card(
+        [el("h2", null, "Rate search & selection"), pill("PAUSED", "amber")],
+        el("p", null, detail.paused_notice),
+        el("p", { class: "muted small" }, "This panel updates once automation is resumed."));
     }
     /* A queued WebCargo search is in flight (browser mode). Shown so the panel
        reads as working rather than stalled while the worker runs the search. */

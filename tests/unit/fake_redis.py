@@ -48,9 +48,22 @@ class FakeRedis:
     def get(self, name: str) -> bytes | None:
         return self._strings.get(name)
 
-    def set(self, name: str, value: object) -> bool:
+    def set(self, name: str, value: object, nx: bool = False, ex: int | None = None) -> bool | None:  # noqa: FBT001, FBT002
+        """``nx=True`` is the real client's contract: ``None`` (falsy) when the
+        key already exists, ``True`` when set. ``ex`` is accepted and ignored."""
+        if nx and name in self._strings:
+            return None
         self._strings[name] = _b(value)
         return True
+
+    def delete(self, *names: str) -> int:
+        removed = 0
+        for name in names:
+            for bucket in (self._strings, self._hashes, self._lists):
+                if name in bucket:
+                    del bucket[name]  # type: ignore[arg-type]
+                    removed += 1
+        return removed
 
     # --- lists (audit) ---
     def rpush(self, name: str, *values: object) -> int:

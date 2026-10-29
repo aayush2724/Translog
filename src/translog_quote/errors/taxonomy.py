@@ -54,6 +54,28 @@ class WebCargoUnreachable(TransientFailure):
     """
 
 
+class AutomationPaused(TransientFailure):
+    """An operator has paused automation, so no automated job may start.
+
+    Raised by the enqueue path (and only there) when the shared pause flag says
+    paused — or could not be read at all, which is treated the same way: an
+    unknown pause state is never permission to continue. Transient in the
+    taxonomy's sense: it clears by itself once an operator resumes, and the
+    caller simply tries again on a later poll. Lives here so the queue, the web
+    session and the API service can recognise it without importing one another.
+    """
+
+
+class AutomationStateUnavailable(TransientFailure):
+    """The shared pause flag could not be written (or, on resume, cleared).
+
+    Raised only by an operator's pause/resume, never by a read: a read that
+    fails reports "unknown" and holds automation. A write that fails must be
+    told to the operator plainly — the pause they asked for was NOT recorded —
+    rather than disappearing into a generic failure.
+    """
+
+
 class UnresolvedLocation(PermanentFailure):
     """A place the client named could not be resolved to a provider identifier.
 

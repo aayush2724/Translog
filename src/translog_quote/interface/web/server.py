@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
 from translog_quote.domain.quotation import NotADecision
-from translog_quote.errors import TranslogError
+from translog_quote.errors import AutomationStateUnavailable, TranslogError
 from translog_quote.interface.web import live_serialize, serialize
 from translog_quote.interface.web.live_poller import LivePoller
 from translog_quote.interface.web.live_session import (
@@ -282,6 +282,30 @@ def _live_close_clarification(
     )
 
 
+def _live_pause_automation(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Pause ALL automated processing, desk-wide, on a named person's authority.
+
+    Names the operator (`by`) and an optional `reason`. Enforced by the session
+    and the shared flag, not by this handler: every web instance stops reading
+    mail at its next poll, the worker holds before its next job, and nothing
+    can be queued meanwhile. The session refuses an unnamed operator and a
+    second pause over a standing one.
+    """
+    session.pause_automation(
+        by=str(body.get("by", "")), reason=str(body.get("reason", "") or "")
+    )
+
+
+def _live_resume_automation(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Resume automated processing, desk-wide, on a named person's authority.
+    The session refuses an unnamed operator and a resume when nothing is paused."""
+    session.resume_automation(by=str(body.get("by", "")))
+
+
 _LIVE_ACTIONS: dict[
     str, Callable[[LiveSession | MultiAccountSession, dict[str, object]], None]
 ] = {
@@ -293,6 +317,9 @@ _LIVE_ACTIONS: dict[
     "goods-type/decline": _live_decline_goods_type,
     "manual-review/resolve": _live_resolve_manual_review,
     "manual-review/send-email": _live_send_manual_email,
+    # The desk-wide override: stop and restart ALL automated processing.
+    "automation/pause": _live_pause_automation,
+    "automation/resume": _live_resume_automation,
 }
 
 
@@ -877,6 +904,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # sent something that is not a decision. Its text is written for a
             # person and carries no provider detail.
             self._send_json({"error": str(exc)}, status=409)
+        except AutomationStateUnavailable as exc:
+            # The shared pause flag could not be written: the operator must be
+            # told in words that the pause (or resume) did NOT take. Its text
+            # is written for a person and names no host.
+            self._send_json({"error": str(exc)}, status=503)
         except TranslogError as exc:
             # The class of failure, never its contents: adapter messages can
             # carry provider detail that does not belong in a browser.

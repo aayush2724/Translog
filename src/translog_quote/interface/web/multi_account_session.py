@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from translog_quote.config import resolve_gmail_accounts
 from translog_quote.errors import PermanentFailure
 from translog_quote.interface.jobs import WORKER_UNKNOWN
+from translog_quote.interface.jobs.automation import build_automation_control
 from translog_quote.interface.web.live_session import LiveSequenceError, LiveSession
 from translog_quote.observability import get_logger
 
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     import datetime
 
     from translog_quote.config import Settings
+    from translog_quote.interface.jobs.automation import AutomationStatus
     from translog_quote.interface.web.live_session import LiveRequest
     from translog_quote.pipeline.audit import AuditEvent
 
@@ -76,9 +78,11 @@ class MultiAccountSession:
 
     @classmethod
     def build(cls, settings: Settings) -> MultiAccountSession:
-        """One :class:`LiveSession` per ENABLED configured account."""
+        """One :class:`LiveSession` per ENABLED configured account, all sharing
+        the ONE desk-wide automation pause flag."""
+        automation = build_automation_control(settings)
         sessions = {
-            account.account_id: LiveSession(settings, account=account)
+            account.account_id: LiveSession(settings, account=account, automation=automation)
             for account in resolve_gmail_accounts(settings)
             if account.enabled
         }
@@ -134,6 +138,29 @@ class MultiAccountSession:
     def start_demonstration(self) -> None:
         for session in self.sessions.values():
             session.start_demonstration()
+
+    # ---------------------------------------------------- automation pause --
+
+    @property
+    def automation_status(self) -> AutomationStatus:
+        """One shared flag: every account session read the same one on its
+        last poll, so the first session's cached view answers for the desk."""
+        return next(iter(self.sessions.values())).automation_status
+
+    def pause_automation(self, *, by: str, reason: str = "") -> AutomationStatus:
+        """Desk-wide: the flag is written once (through the first session, which
+        validates the operator and refuses a double pause), then mirrored into
+        every account session's cached view so the next snapshot agrees."""
+        status = next(iter(self.sessions.values())).pause_automation(by=by, reason=reason)
+        for session in self.sessions.values():
+            session.automation_status = status
+        return status
+
+    def resume_automation(self, *, by: str) -> AutomationStatus:
+        status = next(iter(self.sessions.values())).resume_automation(by=by)
+        for session in self.sessions.values():
+            session.automation_status = status
+        return status
 
     def resume_operations(self) -> None:
         for session in self.sessions.values():

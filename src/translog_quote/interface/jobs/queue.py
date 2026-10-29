@@ -16,9 +16,10 @@ import contextlib
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
-from translog_quote.errors import PermanentFailure
+from translog_quote.errors import AutomationPaused, PermanentFailure
+from translog_quote.interface.jobs.automation import RedisAutomationControl, as_text
 from translog_quote.interface.jobs.model import (
     JobState,
     JobStatus,
@@ -26,6 +27,10 @@ from translog_quote.interface.jobs.model import (
     RateSearchJobResult,
     job_state_from_rq_status,
 )
+
+# The ONE bounded retry layer (see `interface/jobs/retry.py`); kept under its
+# historical name here because the worker and the tests reach it this way.
+from translog_quote.interface.jobs.retry import with_retry as _with_retry
 from translog_quote.observability import get_logger
 
 if TYPE_CHECKING:
@@ -35,18 +40,8 @@ if TYPE_CHECKING:
 
 _log = get_logger("interface.jobs.queue")
 
-_T = TypeVar("_T")
-
 #: The function RQ executes, as a dotted path (see module docstring).
 RATE_SEARCH_JOB = "translog_quote.interface.worker.jobs.run_rate_search"
-
-#: A single, bounded retry layer for transient drops (see `_with_retry`). Small
-#: on purpose: one "Connection closed by server" is absorbed; a real outage
-#: still surfaces quickly rather than hanging the page or the worker. Redis-py's
-#: own `retry` is deliberately NOT configured, so there is exactly one retry
-#: layer to reason about and to test.
-_RETRY_ATTEMPTS = 3
-_RETRY_BACKOFF_SECONDS = 0.2
 
 
 def build_redis(settings: Settings) -> Any:
@@ -62,35 +57,6 @@ def build_redis(settings: Settings) -> Any:
     from translog_quote import bootstrap
 
     return bootstrap.build_redis_client(settings)
-
-
-def _with_retry(
-    operation: Callable[[], _T],
-    *,
-    attempts: int = _RETRY_ATTEMPTS,
-    sleep: Callable[[float], None] = time.sleep,
-) -> _T:
-    """Run a Redis operation, retrying a transient connection drop a few times.
-
-    Only `ConnectionError`/`TimeoutError` are retried — the transient Upstash
-    drop — with a short backoff; any other error propagates at once. Retrying an
-    enqueue is safe because the RQ job id is the request's deterministic
-    idempotency key: a retry after a lost response joins the existing job rather
-    than creating a duplicate.
-    """
-    from redis.exceptions import ConnectionError as RedisConnectionError
-    from redis.exceptions import TimeoutError as RedisTimeoutError
-
-    last: BaseException | None = None
-    for attempt in range(attempts):
-        try:
-            return operation()
-        except (RedisConnectionError, RedisTimeoutError) as exc:
-            last = exc
-            if attempt + 1 < attempts:
-                sleep(_RETRY_BACKOFF_SECONDS * (attempt + 1))
-    assert last is not None  # noqa: S101 - loop runs at least once
-    raise last
 
 
 def _connection(settings: Settings) -> Any:
@@ -115,6 +81,12 @@ def enqueue_rate_search(request: RateSearchJobRequest, settings: Settings) -> tu
     rather than queueing duplicate browser work. A previously *failed*
     identical request is re-enqueued: the caller asked again, and the failed
     run is already preserved under its own TTL.
+
+    Refused with ``AutomationPaused`` while the desk-wide pause flag is set —
+    or cannot be read, which holds the same way. This is the one gate every
+    enqueue passes (the web session's poll stops earlier; the API service has
+    only this), checked before the idempotent join too, so a paused desk never
+    hands out a job id.
     """
     from rq import Queue
 
@@ -122,6 +94,9 @@ def enqueue_rate_search(request: RateSearchJobRequest, settings: Settings) -> tu
 
     def _enqueue() -> tuple[str, bool]:
         connection = build_redis(settings)
+        status = RedisAutomationControl(connection).status()
+        if not status.allows_automation:
+            raise AutomationPaused(f"no rate search can be queued: {status.describe()}")
         existing = _fetch_rq_job(job_id, connection)
         if existing is not None:
             if job_state_from_rq_status(existing.get_status()) is not JobState.FAILED:
@@ -199,10 +174,6 @@ WORKER_NEEDS_LOGIN = "needs_login"
 WORKER_UNKNOWN = "unknown"
 
 
-def _as_text(value: Any) -> str:
-    return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
-
-
 def worker_liveness(settings: Settings) -> str:
     """Read-only worker status: online / needs_login / offline / unknown.
 
@@ -217,7 +188,7 @@ def worker_liveness(settings: Settings) -> str:
         if connection.exists(settings.queue.worker_lock_key):
             return WORKER_ONLINE
         status = connection.get(WORKER_STATUS_KEY)
-        if status is not None and _as_text(status) == WORKER_STATUS_NEEDS_LOGIN:
+        if status is not None and as_text(status) == WORKER_STATUS_NEEDS_LOGIN:
             return WORKER_NEEDS_LOGIN
         return WORKER_OFFLINE
     except Exception:  # noqa: BLE001 - liveness must never raise into the page
@@ -273,7 +244,7 @@ def read_pending_requeue(settings: Settings) -> str | None:
         value = build_redis(settings).get(WORKER_REQUEUE_KEY)
     except Exception:  # noqa: BLE001 - must not block startup
         return None
-    return _as_text(value) if value is not None else None
+    return as_text(value) if value is not None else None
 
 
 def clear_pending_requeue(settings: Settings) -> None:

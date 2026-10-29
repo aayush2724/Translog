@@ -116,6 +116,7 @@ function load(fetchStub) {
     " renderDashboard, renderTimeline, render, post, sectionRates, refresh," +
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
+    " automationPanel, renderLiveIndicator," +
     " syncApprover: () => syncApprover && syncApprover()," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
@@ -2056,6 +2057,187 @@ check("prices inside the why and rate-quoted lines read like the cards; hours ar
       quoted_rate: "Finnair (Finnair) — 22960 Rs, 32h 20m", headline: "APPROVED", client_note: null, internal_note: null },
   }).textContent;
   eq(/Other: Finnair \(Finnair\) — Rs 22,960, 32h 20m/.test(record), true, "rate quoted formatted, transit untouched");
+});
+
+/* --- the desk-wide automation pause -------------------------------------- */
+
+const isNameField = (n) => isInput(n) && n.attrs.placeholder === "Your name, for the record";
+/* post() awaits the stubbed fetch and its json(): a few microtask turns settle it. */
+const settled = async () => { for (let i = 0; i < 8; i += 1) await Promise.resolve(); };
+const buttonNamed = (holder, re) => holder.findAll(isButton).find((b) => re.test(b.textContent));
+
+function heldRequest() {
+  return request({
+    request_id: "R-HELD",
+    status: { label: "VALIDATED", tone: "blue" },
+    rate_search_pending: true,
+    paused_notice:
+      "Automation is paused — this rate search stays queued and its result is applied only " +
+      "when an operator resumes automation.",
+  });
+}
+
+function withAutomation(snap, automation) {
+  snap.automation = automation;
+  return snap;
+}
+
+function pausedSnapshot(extra) {
+  return withAutomation(
+    snapshotWith([heldRequest()], { active: true, following: 1 }),
+    Object.assign(
+      { state: "paused", by: "Dana", at: "2026-10-29T09:00:00+00:00", reason: "WebCargo page changed", problem: null },
+      extra || {}
+    )
+  );
+}
+
+function runningSnapshot() {
+  return withAutomation(
+    snapshotWith([request()], { active: true, following: 1 }),
+    { state: "running", by: null, at: null, reason: null, problem: null }
+  );
+}
+
+check("a paused desk names who paused it and why, says what is stopped, and offers Resume behind a name", () => {
+  const t = load();
+  t.ui.snap = pausedSnapshot();
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  const text = holder.textContent;
+
+  eq(/Automation paused by Dana/.test(text), true, "names the operator");
+  eq(/WebCargo page changed/.test(text), true, "shows the reason");
+  eq(/No new mail is read/.test(text), true, "says what the pause stops");
+  eq(/can still be handled by hand/.test(text), true, "says the operator's own actions still work");
+  const resume = buttonNamed(holder, /Resume automation/);
+  eq(Boolean(resume), true, "a Resume button exists");
+  eq(resume.disabled, true, "disabled until a name is typed");
+  eq(buttonNamed(holder, /Pause automation/), undefined, "no Pause control while paused");
+
+  const name = holder.find(isNameField);
+  name.value = "Ravi";
+  name.fire("input", { target: name });
+  eq(resume.disabled, false, "typing a name enables Resume");
+  eq(/this rate search stays queued/.test(text), true, "the held request says why it waits");
+});
+
+check("the header indicator reads Paused, in the pause's colour, naming the operator", () => {
+  const t = load();
+  t.ui.snap = pausedSnapshot();
+  t.renderLiveIndicator();
+  eq(t.holderFor("live-label").textContent, "Paused", "label");
+  eq(t.holderFor("live-indicator").className, "live live-paused", "class");
+  eq(/paused by Dana/.test(t.holderFor("live-indicator").attrs.title), true, "tooltip");
+});
+
+check("a running desk offers Pause automation, disabled until a name is typed", () => {
+  const t = load();
+  t.ui.snap = runningSnapshot();
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  eq(/Automation running/.test(holder.textContent), true, "the state is said, quietly");
+  const pause = buttonNamed(holder, /Pause automation/);
+  eq(Boolean(pause), true, "a Pause button exists");
+  eq(pause.disabled, true, "disabled until a name is typed");
+  eq(buttonNamed(holder, /Resume automation/), undefined, "no Resume while running");
+  const name = holder.find(isNameField);
+  name.value = "Dana";
+  name.fire("input", { target: name });
+  eq(pause.disabled, false, "a name enables it");
+  t.renderLiveIndicator();
+  eq(t.holderFor("live-label").textContent, "Live", "the indicator is unchanged while running");
+});
+
+checkAsync("pausing posts the operator's name and reason, and the response becomes the page", async () => {
+  const calls = [];
+  const t = load((url, init) => {
+    calls.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(pausedSnapshot()) });
+  });
+  t.ui.snap = runningSnapshot();
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  const name = holder.find(isNameField);
+  name.value = "Dana";
+  name.fire("input", { target: name });
+  const reason = holder.findAll(isInput).find((n) => n.attrs["aria-label"] === "Pause reason");
+  reason.fire("input", { target: { value: "WebCargo page changed" } });
+
+  buttonNamed(holder, /Pause automation/).fire("click");
+  await settled();
+
+  eq(calls[0].url, "/api/live/automation/pause", "the pause route");
+  eq(calls[0].body.by, "Dana", "the operator's name travels");
+  eq(calls[0].body.reason, "WebCargo page changed", "the reason travels");
+  eq(t.ui.snap.automation.state, "paused", "the server's answer replaced the snapshot");
+  eq(/Automation paused by Dana/.test(t.holderFor("dashboard-list").textContent), true, "and was rendered");
+  eq(t.ui.pauseReason, "", "the recorded reason does not pre-fill the next pause");
+});
+
+checkAsync("resuming posts the operator's name to automation/resume", async () => {
+  const calls = [];
+  const t = load((url, init) => {
+    calls.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(runningSnapshot()) });
+  });
+  t.ui.snap = pausedSnapshot();
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  const name = holder.find(isNameField);
+  name.value = "Ravi";
+  name.fire("input", { target: name });
+
+  buttonNamed(holder, /Resume automation/).fire("click");
+  await settled();
+
+  eq(calls[0].url, "/api/live/automation/resume", "the resume route");
+  eq(calls[0].body.by, "Ravi", "the operator's name travels");
+  eq(t.ui.snap.automation.state, "running", "running again");
+});
+
+check("an unknown pause state is shown as held, with Resume offered to clear an unreadable flag", () => {
+  const t = load();
+  t.ui.snap = pausedSnapshot({ state: "unknown", by: null, at: null, reason: null, problem: "ConnectionError" });
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  eq(/Automation status unknown \(ConnectionError\)/.test(holder.textContent), true, "names the problem");
+  eq(/nothing automated runs until it can be/.test(holder.textContent), true, "says it is held");
+  eq(Boolean(buttonNamed(holder, /Resume automation/)), true, "Resume is the way back");
+  t.renderLiveIndicator();
+  eq(t.holderFor("live-label").textContent, "Automation status unknown", "the indicator says so too");
+  eq(t.holderFor("live-indicator").className, "live live-stalled", "amber, not green");
+});
+
+check("a request the pause is holding reads as waiting on the resume; a person's action still leads", () => {
+  const t = load();
+  const held = t.nextStep(heldRequest());
+  eq(held[0], "wait", "nothing for the operator to do on it");
+  eq(/Automation paused/.test(held[1]), true, "and it says why");
+  const decision = t.nextStep(request({ awaiting_decision: true, paused_notice: null }));
+  eq(decision[0], "action", "a quotation to decide is still the operator's move");
+});
+
+check("the detail's rate panel says PAUSED for a held search rather than Searching", () => {
+  const t = load();
+  const panel = t.sectionRates({
+    rates: null, goods_type_hold: null, rate_search_pending: true, rate_failure: null,
+    paused_notice: "Automation is paused — this rate search stays queued and its result is applied only when an operator resumes automation.",
+  });
+  eq(/PAUSED/.test(panel.textContent), true, "the pill");
+  eq(/stays queued/.test(panel.textContent), true, "the notice");
+  eq(/Searching WebCargo/.test(panel.textContent), false, "never claims to be searching");
+});
+
+check("an older server without the automation block renders the dashboard exactly as before", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request()], { active: true, following: 1 });
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  eq(buttonNamed(holder, /Pause automation/), undefined, "no control to a server that has none");
+  eq(buttonNamed(holder, /Resume automation/), undefined, "and no Resume");
+  t.renderLiveIndicator();
+  eq(t.holderFor("live-label").textContent, "Live", "the indicator is the mailbox's");
 });
 
 (async () => {

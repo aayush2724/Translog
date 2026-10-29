@@ -12,15 +12,27 @@ lightweight while the worker carries Chromium.
 FastAPI is imported lazily inside `create_app`, so a core install without the
 `api` extra still imports this module (and the import-sweep test stays green
 on a clean checkout).
+
+Access is gated, fail-closed, because a POST here queues REAL browser work on
+the shared WebCargo session. Every ``/api`` route requires
+``Authorization: Bearer <TRANSLOG_API_TOKEN>``; with no token configured the
+routes answer 503 rather than open up, and ``run`` refuses to start at all.
+The health probes stay open — a monitor carries no token and they expose no
+client data. This service is deployed nowhere today (the web dashboard
+enqueues directly); the gate exists so that running it by hand can never
+expose an unauthenticated enqueue.
 """
 
 from __future__ import annotations
 
+import hmac
+import os
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
 
 from translog_quote.config import load_settings
+from translog_quote.errors import AutomationPaused
 from translog_quote.interface.jobs import (
     JobStatus,
     RateSearchJobRequest,
@@ -32,6 +44,30 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from translog_quote.config import Settings
+
+#: The shared secret every ``/api`` request must present as a bearer token.
+#: Read from the environment like the dashboard's own token, so the gate is
+#: decided outside `Settings` and cannot be defaulted open by a config file.
+API_TOKEN_VAR = "TRANSLOG_API_TOKEN"  # noqa: S105 - the variable's name, not a secret
+
+#: Below this the token is a guess away; `run` warns, as the dashboard does.
+_MIN_TOKEN_CHARS = 16
+
+
+def _api_token() -> str | None:
+    """The configured token, or ``None`` when unset or blank."""
+    value = os.environ.get(API_TOKEN_VAR, "").strip()
+    return value or None
+
+
+def _bearer(authorization: str | None) -> str:
+    """The token a request presented, or ``""``."""
+    if not authorization:
+        return ""
+    scheme, _, credentials = authorization.strip().partition(" ")
+    if scheme.lower() != "bearer":
+        return ""
+    return credentials.strip()
 
 
 class JobAccepted(BaseModel):
@@ -48,10 +84,11 @@ class JobAccepted(BaseModel):
     status_url: str
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    """Build the API application. Settings injectable for tests."""
+def create_app(settings: Settings | None = None, *, api_token: str | None = None) -> FastAPI:
+    """Build the API application. Settings and the token are injectable for tests;
+    the token otherwise comes from ``TRANSLOG_API_TOKEN``."""
     try:
-        from fastapi import FastAPI, HTTPException
+        from fastapi import Depends, FastAPI, Header, HTTPException
     except ImportError as exc:
         from translog_quote.errors import PermanentFailure
 
@@ -63,16 +100,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from redis.exceptions import RedisError
 
     active = settings if settings is not None else load_settings()
+    # A blank token is no token: it must fail closed, never match an empty bearer.
+    token = (api_token if api_token is not None else _api_token()) or None
+
+    def require_token(authorization: str | None = Header(default=None)) -> None:
+        """The gate on every ``/api`` route. Fail-closed: no configured token
+        means no request is served, not every request."""
+        if token is None:
+            raise HTTPException(
+                status_code=503,
+                detail=f"the API has no access token configured ({API_TOKEN_VAR}); "
+                "refusing every request",
+            )
+        presented = _bearer(authorization)
+        if not presented or not hmac.compare_digest(
+            presented.encode("utf-8"), token.encode("utf-8")
+        ):
+            raise HTTPException(status_code=401, detail="a valid bearer token is required")
 
     app = FastAPI(
         title="Translog rate-search API",
         description="Asynchronous WebCargo rate search: submit, then poll.",
     )
+    guarded = [Depends(require_token)]
 
-    @app.post("/api/rate-search", status_code=202, response_model=JobAccepted)
+    @app.post(
+        "/api/rate-search", status_code=202, response_model=JobAccepted, dependencies=guarded
+    )
     def submit_rate_search(request: RateSearchJobRequest) -> JobAccepted:
         try:
             job_id, created = enqueue_rate_search(request, active)
+        except AutomationPaused as exc:
+            # An operator paused the desk (or its flag is unreadable): nothing
+            # was queued, and the caller is told so. 503 — the service is
+            # deliberately not taking new work, not failing at it.
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except RedisError as exc:
             # The queue being down is the API's dependency failing, not the
             # client's request failing — and the message names no host.
@@ -84,7 +146,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job_id=job_id, created=created, status_url=f"/api/rate-search/{job_id}"
         )
 
-    @app.get("/api/rate-search/{job_id}", response_model=JobStatus)
+    @app.get("/api/rate-search/{job_id}", response_model=JobStatus, dependencies=guarded)
     def read_rate_search(job_id: str) -> JobStatus:
         try:
             status = fetch_job_status(job_id, active)
@@ -160,8 +222,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
-def run(settings: Settings, *, host: str, port: int) -> None:
-    """Serve the app under uvicorn. The `__main__` entry point's engine."""
+def run(settings: Settings, *, host: str, port: int) -> int:
+    """Serve the app under uvicorn. The `__main__` entry point's engine.
+
+    Refuses to start without ``TRANSLOG_API_TOKEN`` — on any bind, loopback
+    included, because the routes would answer 503 to everyone anyway and a
+    service that can queue real browser work must never come up open."""
+    token = _api_token()
+    if token is None:
+        print(
+            f"Refusing to serve the rate-search API without {API_TOKEN_VAR}: every "
+            "/api request needs a bearer token, and none is configured."
+        )
+        return 2
+    if len(token) < _MIN_TOKEN_CHARS:
+        from translog_quote.observability import get_logger
+
+        get_logger("interface.api").warning(
+            "%s is %d characters; use a random value of at least %d.",
+            API_TOKEN_VAR,
+            len(token),
+            _MIN_TOKEN_CHARS,
+        )
     import uvicorn
 
-    uvicorn.run(create_app(settings), host=host, port=port)
+    uvicorn.run(create_app(settings, api_token=token), host=host, port=port)
+    return 0

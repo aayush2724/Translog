@@ -66,6 +66,7 @@ from translog_quote.domain.shipment import DeliveryType, FieldName
 from translog_quote.domain.validation import validate_shipment
 from translog_quote.domain.workflow import TERMINAL_STATES, RequestState
 from translog_quote.errors import (
+    AutomationPaused,
     ContractViolation,
     ExtractionUnavailable,
     IllegalTransition,
@@ -82,6 +83,13 @@ from translog_quote.interface.jobs import (
     enqueue_rate_search,
     fetch_job_status,
     worker_liveness,
+)
+from translog_quote.interface.jobs.automation import (
+    AutomationControl,
+    AutomationStatus,
+    PauseRecord,
+    build_automation_control,
+    pause_reason,
 )
 from translog_quote.interface.web.audit_log import JsonFileAuditLog, build_audit_log
 from translog_quote.interface.web.demonstration import build_demonstration
@@ -444,6 +452,7 @@ class LiveSession:
         clock: ClockPort | None = None,
         audit: CollectingAudit | None = None,
         resolver: LocationResolverPort | None = None,
+        automation: AutomationControl | None = None,
     ) -> None:
         self._settings = settings
         # The mailbox this session speaks for, or None in the single-account
@@ -567,6 +576,15 @@ class LiveSession:
         self._worker_alert = WorkerAlert(
             settings=settings, sink=self._sink, approver_address=self.approver_address
         )
+        # The desk-wide pause, in shared state (Redis in production, the state
+        # directory otherwise). Injected like every other collaborator; an
+        # aggregator hands every account session the same one. Read once here,
+        # so a restarted server shows the right state before its first poll —
+        # an unreadable flag reads as "unknown", which holds automation.
+        self._automation: AutomationControl = (
+            automation if automation is not None else build_automation_control(settings)
+        )
+        self.automation_status: AutomationStatus = self._automation.status()
         self._restore()
 
     # ------------------------------------------------------------- actions --
@@ -579,6 +597,18 @@ class LiveSession:
         CLARIFICATION_SENT, so a reply cannot be processed until the question
         it answers has actually gone out — and only a person can send it.
         """
+        # The desk-wide pause, read from shared state before anything else so
+        # every web instance and the worker agree. Paused — or unreadable,
+        # which holds the same way — means this poll reads no mail, routes
+        # nothing, sweeps nothing and queues nothing; a job already queued is
+        # left to the worker and its result is applied after the resume. The
+        # worker's liveness is still refreshed (a read), so the dashboard keeps
+        # telling the truth about it while the desk is paused — and so does a
+        # standing mailbox problem: the verdict below is NOT reset on this path,
+        # because nothing was checked, so nothing was found fixed.
+        if not self._automation_allows():
+            self._refresh_worker_status()
+            return
         # This poll's own verdict. A raise below leaves it for the caller to set;
         # an extraction the provider refused sets it at the end, so an outage the
         # poll survived is still reported rather than shown as a healthy desk.
@@ -613,6 +643,13 @@ class LiveSession:
             request.waiting_replies = []
 
         for email in fresh:
+            # A cooperative checkpoint between messages: a pause set by another
+            # web instance while this poll runs stops it here, before the next
+            # message is extracted. Whatever is not routed stays unrecorded, so
+            # the watermark holds at it and the first poll after the resume
+            # picks it up — nothing is lost and nothing is done twice.
+            if not self._automation_allows():
+                break
             # Recomputed each time round: the enquiry processed a moment ago is
             # exactly what blocks the reply behind it, so a map captured before
             # the loop would still be empty when it mattered.
@@ -682,17 +719,14 @@ class LiveSession:
         # non-answer and then went silent — no further mail would ever reach the
         # clarification loop for them. Runs every poll, before rate search, so an
         # expired request is escalated rather than left waiting.
-        self._escalate_expired_followups()
-        self._search_rates_for_validated()
-        # Refresh the browser-worker liveness here, on the poll path, so the
-        # frequent render path (GET /api/live/state) reads a cached value and
-        # never makes a Redis round-trip. Browser mode only; bounded and total
-        # (returns "unknown" on any Redis error, never raises).
-        if self._settings.webcargo.mode is WebCargoMode.BROWSER:
-            self.worker_status = worker_liveness(self._settings)
-            # Tell the approver by email when the worker parks or stays away;
-            # once per outage, and never raised into this poll.
-            self._worker_alert.observe(self.worker_status, self._clock.now())
+        # The same checkpoint before the two automated passes: the sweep hands
+        # expired follow-ups to a person and the rate pass queues searches,
+        # applies results and may send the automatic no-rates notice — none of
+        # which may happen under a pause.
+        if self._automation_allows():
+            self._escalate_expired_followups()
+            self._search_rates_for_validated()
+        self._refresh_worker_status()
         self.last_poll_at = self._clock.now()
         # Only now, after a poll that read the mailbox and routed without
         # raising, is it safe to advance the persisted mail cutoff. A failed
@@ -700,6 +734,20 @@ class LiveSession:
         # broken poll did not actually read.
         if self.operations_mode:
             self._advance_watermark(in_scope)
+
+    def _refresh_worker_status(self) -> None:
+        """Refresh the browser-worker liveness here, on the poll path, so the
+        frequent render path (GET /api/live/state) reads a cached value and
+        never makes a Redis round-trip. Browser mode only; bounded and total
+        (returns "unknown" on any Redis error, never raises). Runs under the
+        automation pause too: it only reads, and the approver alert it feeds
+        is monitoring of the worker, not the workflow."""
+        if self._settings.webcargo.mode is not WebCargoMode.BROWSER:
+            return
+        self.worker_status = worker_liveness(self._settings)
+        # Tell the approver by email when the worker parks or stays away;
+        # once per outage, and never raised into this poll.
+        self._worker_alert.observe(self.worker_status, self._clock.now())
 
     def _covers(self, received_at: datetime.datetime) -> bool:
         """Whether a message that arrived then is in scope this poll.
@@ -792,6 +840,70 @@ class LiveSession:
                 "It is used only until the first successful poll records a watermark."
             )
         self._demonstration.record_watermark(since)
+
+    # ---------------------------------------------------- automation pause --
+
+    @property
+    def automation(self) -> AutomationControl:
+        """The shared pause flag this session reads; an aggregator shares it."""
+        return self._automation
+
+    def _automation_allows(self) -> bool:
+        """Re-read the shared flag and cache it for the render path. True only
+        when it was read and says running; paused and unknown both hold."""
+        self.automation_status = self._automation.status()
+        return self.automation_status.allows_automation
+
+    def pause_automation(self, *, by: str, reason: str = "") -> AutomationStatus:
+        """Stop all automated processing, desk-wide, on a named person's authority.
+
+        Takes effect for every web instance at its next poll (and between
+        messages of a poll in progress) and for the worker before its next job
+        — a job already running finishes. Refused when already paused: a second
+        operator must see who paused it, not silently overwrite the record.
+        Touches no request; a person's own actions on open cases stay available.
+        The flag write must succeed — a pause that was not recorded raises
+        ``AutomationStateUnavailable`` to the caller rather than pretending.
+        """
+        who = by.strip()
+        if not who:
+            raise LiveSequenceError("Automation can only be paused by a named person.")
+        try:
+            why = pause_reason(reason)
+        except ValueError as exc:
+            raise LiveSequenceError(str(exc)) from exc
+        current = self._automation.status()
+        if current.state == "paused" and current.pause is not None:
+            raise _already_paused(current.pause)
+        now = self._clock.now()
+        intended = PauseRecord(by=who, at=now, reason=why)
+        self.automation_status = self._automation.pause(by=who, reason=why, at=now)
+        standing = self.automation_status.pause
+        if standing != intended:
+            # Lost the race to another operator between the check above and the
+            # atomic write: theirs stands, ours was not recorded — say whose.
+            raise _already_paused(standing)
+        return self.automation_status
+
+    def resume_automation(self, *, by: str) -> AutomationStatus:
+        """Let automated processing run again, on a named person's authority.
+
+        Refused when nothing is paused. Allowed on an *unknown* flag — one that
+        exists but cannot be read — because clearing it is the only way back,
+        and the audit records that an unreadable flag was cleared. The next
+        poll resumes from the held watermark: mail that arrived during the
+        pause is read once; a search that completed during it is applied once
+        (its result waits under the queue's result TTL — past that it is
+        re-queued under the same idempotent job id, never duplicated).
+        """
+        who = by.strip()
+        if not who:
+            raise LiveSequenceError("Automation can only be resumed by a named person.")
+        current = self._automation.status()
+        if current.state == "running":
+            raise LiveSequenceError("Automation is not paused.")
+        self.automation_status = self._automation.resume(by=who, at=self._clock.now())
+        return self.automation_status
 
     @property
     def demonstration(self) -> Demonstration:
@@ -1928,6 +2040,13 @@ class LiveSession:
                 return
             try:
                 job_id, _created = enqueue_rate_search(job, self._settings)
+            except AutomationPaused as exc:
+                # Paused (by another instance) between this poll's gate and the
+                # enqueue, or the flag turned unreadable: nothing was queued and
+                # the request is unchanged. Not a failure of the request — the
+                # first poll after the resume queues it.
+                _log.info("Rate search for %s not queued: %s", request.request_id, exc)
+                return
             except RedisError as exc:
                 # The queue being down is transient: leave no job id, so the
                 # next poll retries the enqueue rather than polling nothing.
@@ -2869,6 +2988,15 @@ class LiveSession:
             and stored.state is not RequestState.MANUAL_REVIEW,
             restored=True,
         )
+
+
+def _already_paused(standing: PauseRecord | None) -> LiveSequenceError:
+    if standing is None:
+        return LiveSequenceError("Automation is already paused by another operator.")
+    return LiveSequenceError(
+        f"Automation is already paused by {standing.by} "
+        f"(since {standing.at.isoformat(timespec='minutes')})."
+    )
 
 
 def _checked_note(note: str | None) -> str:
