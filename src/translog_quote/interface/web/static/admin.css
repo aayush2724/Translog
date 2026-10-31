@@ -1,0 +1,85 @@
+/* Admin console — the same ink/teal system as the desk (the variables and the
+   top bar come from app.css; the sign-in page reuses login.css). Two cards, one
+   per secret, and the record of changes below. Not a redesign. */
+
+.admin-nav { display: flex; align-items: center; gap: 1.2rem; font-size: 0.85rem; }
+.admin-nav a { color: #dfe7e2; text-decoration: none; }
+.admin-nav a:hover { text-decoration: underline; }
+.admin-nav .linklike { color: #dfe7e2; font-size: 0.85rem; }
+
+.admin { max-width: 980px; }
+.admin .banner { margin: 0 0 1.1rem; }
+
+.admin-intro { margin: 0 0 1.4rem; }
+.admin-intro h1 { font-size: 1.45rem; margin: 0 0 0.35rem; color: var(--ink); }
+.admin-intro p { margin: 0; max-width: 46rem; color: var(--muted); font-size: 0.92rem; line-height: 1.5; }
+
+.admin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+  gap: 1.15rem;
+  align-items: start;
+}
+
+.admin-card {
+  background: var(--paper);
+  border: 1px solid var(--stone);
+  border-top: 3px solid var(--teal);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 1.35rem 1.45rem 1.3rem;
+}
+.admin-card h2 { margin: 0 0 0.3rem; font-size: 1.08rem; color: var(--ink); }
+.admin-card .card-lead { margin: 0 0 0.9rem; color: var(--muted); font-size: 0.86rem; line-height: 1.5; }
+
+.secret-status {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0 0 1.1rem;
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+.secret-pill {
+  display: inline-block;
+  padding: 0.16rem 0.62rem;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+.secret-env { background: var(--teal-soft); color: var(--teal-ink); border-color: #bcd9d4; }
+.secret-rotated { background: var(--success-soft); color: var(--success-ink); border-color: var(--success-border); }
+.secret-missing { background: var(--amber-soft); color: var(--amber-ink); border-color: var(--amber-border); }
+
+.admin-form { display: grid; gap: 0.8rem; }
+.admin-form label { display: grid; gap: 0.32rem; font-size: 0.8rem; font-weight: 600; color: var(--ink-soft); }
+.admin-form input {
+  width: 100%;
+  padding: 0.6rem 0.7rem;
+  font: inherit;
+  color: var(--text);
+  background: #fff;
+  border: 1px solid var(--stone-strong);
+  border-radius: 6px;
+}
+.admin-form input:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; border-color: var(--teal); }
+.admin-form .hint { font-size: 0.74rem; font-weight: 400; line-height: 1.4; color: var(--muted); }
+.admin-form .btn { margin-top: 0.25rem; justify-self: start; }
+
+.audit-card { margin-top: 1.15rem; border-top-color: var(--stone-strong); }
+.audit-list { list-style: none; margin: 0; padding: 0; font-size: 0.84rem; }
+.audit-list li { display: flex; flex-wrap: wrap; gap: 0.35rem 0.8rem; padding: 0.55rem 0; border-top: 1px solid var(--stone); }
+.audit-list li:first-child { border-top: 0; padding-top: 0; }
+.audit-list .when { min-width: 9.5rem; color: var(--faint); font-variant-numeric: tabular-nums; }
+.audit-list .what { color: var(--text); font-weight: 600; }
+.audit-list .who { color: var(--muted); }
+.audit-list .muted { color: var(--muted); }
+
+/* The sign-in page's one link sits in its footer line. */
+.login-foot a { color: var(--muted); }
+.login-foot a:hover { color: var(--teal-ink); }
+
+/* The hidden attribute must always win over .banner's display, as on the desk. */
+[hidden] { display: none !important; }

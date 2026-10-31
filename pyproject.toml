@@ -125,6 +125,8 @@ runtime-evaluated-base-classes = ["pydantic.BaseModel", "typing.Protocol"]
 # And `UndeterminableTransit`: the raise site reads "this provider data does not
 # determine a transit", which is precisely the outcome a caller acts on.
 "src/translog_quote/domain/rates/transit.py" = ["N818"]
+# And `AdminRefused`: an admin request refused as asked, answered in a sentence.
+"src/translog_quote/interface/web/admin_store.py" = ["N818"]
 # Ports are the project's published contracts and are read far more often than
 # they are imported. Hiding their types behind TYPE_CHECKING to save an import
 # makes a six-line interface harder to read for no runtime benefit.

@@ -107,6 +107,7 @@ credentials are entered by the operator:
 | `TRANSLOG_DEMO__OPERATIONS_SINCE` | as on Render (ignored once a watermark exists) |
 | `TRANSLOG_DEMO__DURABLE_BACKEND` | `redis` — as on Render (set in its dashboard, not in `render.yaml`) |
 | `TRANSLOG_SECRET_FILES_TGZ_B64` | NEW — the packed Secret Files, see below — **operator enters, and only at cut-over** (without it the entrypoint stops before polling) |
+| `TRANSLOG_ADMIN_TOKEN` | NEW (optional) — the admin console's secret (20+ random characters). Unset = no console (`/admin` answers 503). With it set, `/admin` can change the dashboard password and this secret from a page; changed values are stored hashed in Redis and override the environment values until the stored hash is deleted |
 | `TRANSLOG_LOG_LEVEL` | optional |
 | `PORT` | `8765` — set it explicitly and use the same number as the domain's target port; Railway's proxy and healthcheck both go to `PORT` and its injection is not guaranteed |
 
@@ -324,6 +325,21 @@ running) and every pause/resume is appended to `translog:automation:audit`;
 `python -m translog_quote.ops.healthcheck` reports it as "5 automation". If the
 dashboard shows **Automation status unknown**, Redis could not be read: nothing
 automated runs until it can; if the flag itself is unreadable, *Resume* clears it.
+
+**Admin console (`/admin`).** Sign in with `TRANSLOG_ADMIN_TOKEN` (not the
+dashboard key). It does two things: change the quotation desk password every
+operator uses, and change the admin secret itself. Either change needs the
+current admin secret, a new value of 20+ characters (typed twice) and the name
+of the person making it. A change signs everyone out of what it protects — a
+desk password change signs every operator out; an admin secret change signs
+every other admin session out and renews the caller's own. Changed values are
+stored as salted hashes in the Redis hash `translog:admin:secrets` and take
+precedence over the environment variables; every change is listed on the page
+and appended to `translog:admin:audit` (who, which, when — never the value).
+Recovery if a changed secret is lost: delete that field in
+`translog:admin:secrets` and the environment value applies again. Mailboxes
+are not managed here; they stay in the account files and the packed Secret
+Files above.
 
 ## Verification checklist
 
