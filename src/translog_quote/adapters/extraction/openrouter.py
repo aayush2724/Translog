@@ -92,8 +92,16 @@ class OpenRouterExtractionAdapter:
     def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
         payload = self._build_payload(with_reply_context(asked_about, text))
         body = self._transport.post_chat_completion(payload)
-        content = self._content_of(body)
-        return self._parse(content)
+        try:
+            content = self._content_of(body)
+            return self._parse(content)
+        except ContractViolation as exc:
+            # Logged here, once and in full. The pipeline hands the message to a
+            # person with only the violation's kind, so without this line a live
+            # failure left no trace of what the model got wrong (2026-10-31: a
+            # clarification reply escalated with no recorded reason).
+            _log.warning("extraction contract violation: %s", " ".join(str(exc).split())[:600])
+            raise
 
     def read_client_intent(self, text: str) -> ClientIntent:
         """Not implemented — deliberately, and not a stub that guesses.

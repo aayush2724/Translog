@@ -319,7 +319,7 @@ class ClarificationWorkflow:
                 {"error": type(exc).__name__, "permanent": permanent},
             )
             raise ExtractionUnavailable(str(exc), permanent=permanent) from exc
-        except ContractViolation:
+        except ContractViolation as exc:
             # The model's output could not be read into the extraction contract —
             # malformed JSON, or an impossible value the contract rejects (a
             # non-positive weight or piece count, a zero dimension). That is one
@@ -334,7 +334,13 @@ class ClarificationWorkflow:
             # failure (a network blip, a provider outage) is a different error
             # class and is deliberately NOT caught here, so it still propagates
             # and retries rather than being quarantined against a person.
-            return self._extraction_failed(request_id, email, state, record, existing)
+            #
+            # The violation's content-free kind travels into the audit and the
+            # operator's note (the adapter logs the full text): live 2026-10-31 a
+            # clarification reply escalated and nothing recorded what went wrong.
+            return self._extraction_failed(
+                request_id, email, state, record, existing, error=_violation_kind(exc)
+            )
 
         # The model must return a full calendar date, and for a yearless
         # "26th September" it sometimes picks a year from its own sense of "now"
@@ -1150,6 +1156,8 @@ class ClarificationWorkflow:
         state: RequestState,
         record: ShipmentRecord,
         existing: QuotationRequest | None,
+        *,
+        error: str = "",
     ) -> TurnOutcome:
         """Hand one message that could not be extracted to a person, visibly, and
         tell the client once that we could not read it.
@@ -1194,10 +1202,13 @@ class ClarificationWorkflow:
             state, RequestState.MANUAL_REVIEW
         ):
             state = self._advance(request_id, state, RequestState.MANUAL_REVIEW)
+        notes = [EXTRACTION_FAILED_NOTE]
+        if error:
+            notes.append(f"Extraction error: {error}.")
         self._emit(
             request_id,
             AuditEventType.MANUAL_REVIEW_ESCALATED,
-            {"notes": [EXTRACTION_FAILED_NOTE], "reason": "extraction_contract_violation"},
+            {"notes": notes, "reason": "extraction_contract_violation", "error": error},
         )
         self._store.save_request(
             QuotationRequest(
@@ -1222,7 +1233,7 @@ class ClarificationWorkflow:
             analysis=analysis,
             clarification=None,
             round_number=self._rounds.get(request_id, 0),
-            escalation_notes=(EXTRACTION_FAILED_NOTE,),
+            escalation_notes=tuple(notes),
         )
 
     def _send_followup(
@@ -1459,6 +1470,15 @@ def _abandoned_note_places(places: Sequence[UnresolvedPlace], rounds: int) -> st
 def _reply_subject(inbound: str, fallback: str) -> str:
     subject = inbound.strip() or fallback
     return subject if subject.lower().startswith("re:") else f"Re: {subject}"
+
+
+def _violation_kind(exc: ContractViolation) -> str:
+    """The content-free kind of an extraction contract violation, for the audit
+    and the operator's note: the adapter's own fixed phrase before the first
+    colon ("Model output did not satisfy the extraction contract"), never the
+    detail after it, which can quote the model's output and so the client's
+    words."""
+    return str(exc).split(":", 1)[0].strip()[:120]
 
 
 def _asked_item(unresolved: UnresolvedField) -> str:

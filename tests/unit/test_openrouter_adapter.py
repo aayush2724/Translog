@@ -8,6 +8,7 @@ request shape, response parsing, and what it does when the model misbehaves.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -426,3 +427,29 @@ def test_the_budget_is_large_enough_for_a_full_extraction() -> None:
     adapter.extract_shipment("body")
 
     assert transport.sent[0]["max_tokens"] >= 1024
+
+
+def test_a_contract_violation_is_logged_in_full_before_it_propagates() -> None:
+    """Live 2026-10-31 a clarification reply was handed to a person with no
+    record of what the model returned: the pipeline audits only the violation's
+    kind, so the adapter logs the whole message, once, where the model's output
+    is still in hand."""
+    adapter, _ = adapter_for(envelope("not json at all"))
+    records: list[logging.LogRecord] = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    logger = logging.getLogger("translog_quote.adapters.extraction.openrouter")
+    handler = _Collect()
+    logger.addHandler(handler)
+    try:
+        with pytest.raises(ContractViolation):
+            adapter.extract_shipment("body")
+    finally:
+        logger.removeHandler(handler)
+
+    logged = [r.getMessage() for r in records if r.levelno == logging.WARNING]
+    assert len(logged) == 1
+    assert logged[0].startswith("extraction contract violation: Model did not return valid JSON")
