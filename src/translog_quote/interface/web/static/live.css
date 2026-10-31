@@ -785,3 +785,6 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   border-color: #fecaca;
   color: #991b1b;
 }
+
+/* The door to the admin console, beside the live indicator. */
+.live .admin-link { margin-left: 0.9rem; color: #5f6b7d; font-weight: 500; }

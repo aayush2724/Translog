@@ -26,6 +26,7 @@ from urllib.parse import unquote
 from translog_quote.domain.quotation import NotADecision
 from translog_quote.errors import AutomationStateUnavailable, TranslogError
 from translog_quote.interface.web import live_serialize, serialize
+from translog_quote.interface.web.admin import AdminConsole, AdminRefused, Credential
 from translog_quote.interface.web.live_poller import LivePoller
 from translog_quote.interface.web.live_session import (
     LiveSequenceError,
@@ -96,6 +97,27 @@ _PUBLIC_FILES: dict[str, tuple[str, str]] = {
 #: gated static views serve, named here so the two rejection styles stay in one
 #: place and never diverge.
 _PAGE_PATHS: frozenset[str] = frozenset({"/", "/index.html", "/live.html"})
+
+#: The admin console. Its sign-in surface is public like the dashboard's (a
+#: static form and its script; `/app.css` and `/login.css` are already public);
+#: the console itself and its script are gated behind the ADMIN session, which
+#: an operator session never satisfies. `/admin.css` is plain committed styling.
+_ADMIN_PUBLIC_FILES: dict[str, tuple[str, str]] = {
+    "/admin/login": ("admin-login.html", "text/html; charset=utf-8"),
+    "/admin-login.html": ("admin-login.html", "text/html; charset=utf-8"),
+    "/admin-login.js": ("admin-login.js", "text/javascript; charset=utf-8"),
+    "/admin.css": ("admin.css", "text/css; charset=utf-8"),
+}
+_ADMIN_FILES: dict[str, tuple[str, str]] = {
+    "/admin": ("admin.html", "text/html; charset=utf-8"),
+    "/admin.html": ("admin.html", "text/html; charset=utf-8"),
+    "/admin.js": ("admin.js", "text/javascript; charset=utf-8"),
+}
+_ADMIN_PAGE_PATHS: frozenset[str] = frozenset({"/admin", "/admin.html"})
+
+#: Every admin action: rotating one of the two secrets. It names the person
+#: making it and is audited; the validation lives in `AdminConsole`, never here.
+_ADMIN_ACTIONS: frozenset[str] = frozenset({"secrets/rotate"})
 
 #: Every action a browser may take. Each advances the session through the same
 #: methods the tests drive; the approval boundary lives in the session and the
@@ -365,6 +387,12 @@ class DemoServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.session = DemoSession(settings)
         self.live = live_session
+        # The admin console: the two rotatable secrets. It needs settings for
+        # its store; the scripted POC without settings has no console (its
+        # routes answer 404 there).
+        self.admin: AdminConsole | None = (
+            AdminConsole(settings) if settings is not None else None
+        )
         # The live view has no "check mail": the mailbox is read here, on a
         # timer, under the same lock the request handlers take. Started only
         # when an interval is given, so a test that wants to drive `poll()`
@@ -438,6 +466,11 @@ DASHBOARD_TOKEN_VAR = "TRANSLOG_DASHBOARD_TOKEN"  # noqa: S105 - env var name, n
 #: rather than holding an indefinite credential.
 _SESSION_COOKIE = "translog_session"  # noqa: S105 - cookie name, not a secret
 _SESSION_TTL_SECONDS = 12 * 3600
+
+#: The admin console's own session: a separate cookie, signed with the ADMIN
+#: secret's key, and shorter-lived — it can rotate both secrets.
+_ADMIN_COOKIE = "translog_admin"  # noqa: S105 - cookie name, not a secret
+_ADMIN_SESSION_TTL_SECONDS = 2 * 3600
 
 
 def _dashboard_token() -> str | None:
@@ -525,15 +558,19 @@ def _sign(payload: str, token: str) -> str:
     return hmac.new(token.encode("utf-8"), payload.encode("utf-8"), "sha256").hexdigest()
 
 
-def _mint_session(token: str, *, now: float | None = None) -> str:
+def _mint_session(
+    token: str, *, now: float | None = None, ttl_seconds: int = _SESSION_TTL_SECONDS
+) -> str:
     """A signed, stateless session value: `"<expiry-epoch>.<hmac>"`.
 
     No server-side store: the cookie carries its own expiry and a signature the
     server can verify but a client cannot forge without the token. Tampering
     with the expiry breaks the signature; the secret never leaves the process.
+    `token` is the signing key: the environment value, or — once rotated in the
+    admin console — the stored hash, so a rotation invalidates every session.
     """
     issued = int(now if now is not None else time.time())
-    payload = str(issued + _SESSION_TTL_SECONDS)
+    payload = str(issued + ttl_seconds)
     return f"{payload}.{_sign(payload, token)}"
 
 
@@ -574,20 +611,19 @@ def _cookie_value(header: str | None, name: str) -> str | None:
     return morsel.value if morsel is not None else None
 
 
-def _set_session_header(value: str) -> str:
+def _set_session_header(
+    value: str, *, name: str = _SESSION_COOKIE, ttl_seconds: int = _SESSION_TTL_SECONDS
+) -> str:
     """A `Set-Cookie` line establishing the session: HttpOnly, Secure,
     SameSite=Strict, Path=/, and the same finite Max-Age the value is signed
     with. `Secure` is kept even for local use — modern browsers treat
     http://localhost as a secure context, and local dev runs tokenless anyway."""
-    return (
-        f"{_SESSION_COOKIE}={value}; HttpOnly; Secure; SameSite=Strict; "
-        f"Path=/; Max-Age={_SESSION_TTL_SECONDS}"
-    )
+    return f"{name}={value}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={ttl_seconds}"
 
 
-def _clear_session_header() -> str:
+def _clear_session_header(*, name: str = _SESSION_COOKIE) -> str:
     """A `Set-Cookie` line that expires the session immediately (logout)."""
-    return f"{_SESSION_COOKIE}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+    return f"{name}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
 
 
 def _binds_publicly(host: str) -> bool:
@@ -621,10 +657,38 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         unexpired session cookie; there is no Basic-auth header path, so the
         browser's native username/password popup can no longer be provoked.
         """
+        credential = self._dashboard_credential()
+        if credential is None:
+            return True
+        return _session_is_valid(
+            _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE), credential.key
+        )
+
+    def _dashboard_credential(self) -> Credential | None:
+        """The dashboard password as currently in force: rotated in the admin
+        console, or the environment value, or none (auth off)."""
+        if self._demo.admin is not None:
+            return self._demo.admin.dashboard_credential()
         token = _dashboard_token()
         if token is None:
-            return True
-        return _session_is_valid(_cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE), token)
+            return None
+        return Credential(
+            verify=lambda submitted: _password_matches(submitted, token), key=token, source="env"
+        )
+
+    def _admin_authenticated(self) -> bool:
+        """Whether this request carries a valid ADMIN session. Never true
+        without a configured admin secret, and never satisfied by an operator
+        session — the two cookies are signed with different keys."""
+        console = self._demo.admin
+        if console is None:
+            return False
+        credential = console.admin_credential()
+        if credential is None:
+            return False
+        return _session_is_valid(
+            _cookie_value(self.headers.get("Cookie"), _ADMIN_COOKIE), credential.key
+        )
 
     def _readiness(self) -> tuple[dict[str, object], int]:
         """Readiness: the dependencies this process needs are reachable.
@@ -697,10 +761,16 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         # The sign-in surface is served WITHOUT auth — it is how a session is
         # obtained. A closed table, exactly like the gated ones, so this opens
         # no path beyond the login page, its assets and the brand icon.
-        public = _PUBLIC_FILES.get(path)
+        public = _PUBLIC_FILES.get(path) or _ADMIN_PUBLIC_FILES.get(path)
         if public is not None:
             filename, content_type = public
             self._send_bytes((_STATIC_DIR / filename).read_bytes(), content_type)
+            return
+
+        # The admin console: its own gate, its own cookie. An operator session
+        # does not open it; a console with no admin secret is not served at all.
+        if path in _ADMIN_FILES or path == "/api/admin/state":
+            self._do_admin_get(path)
             return
 
         if not self._authenticated():
@@ -765,6 +835,15 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/logout":
             self._do_logout()
+            return
+        if path == "/admin/login":
+            self._do_admin_login()
+            return
+        if path == "/admin/logout":
+            self._do_admin_logout()
+            return
+        if path.startswith("/api/admin/"):
+            self._do_admin_post(path.removeprefix("/api/admin/"))
             return
 
         if not self._authenticated():
@@ -837,8 +916,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "request body must be a JSON object"}, status=400)
             return
 
-        token = _dashboard_token()
-        if token is None:
+        credential = self._dashboard_credential()
+        if credential is None:
             self._send_json({"ok": True})
             return
 
@@ -848,12 +927,14 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "too many attempts", "retry_after_seconds": wait}, status=429)
             return
         password = body.get("password")
-        if not isinstance(password, str) or not _password_matches(password, token):
+        if not isinstance(password, str) or not credential.verify(password):
             _LOGIN_LIMITER.failed(client)
             self._send_json({"error": "invalid credentials"}, status=401)
             return
         _LOGIN_LIMITER.succeeded(client)
-        self._send_json({"ok": True}, set_cookie=_set_session_header(_mint_session(token)))
+        self._send_json(
+            {"ok": True}, set_cookie=_set_session_header(_mint_session(credential.key))
+        )
 
     def _client_key(self) -> str:
         """The address a sign-in attempt is counted against. Behind Railway's
@@ -871,6 +952,117 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "forbidden"}, status=403)
             return
         self._send_json({"ok": True}, set_cookie=_clear_session_header())
+
+    # --------------------------------------------------------------- admin --
+
+    def _do_admin_login(self) -> None:
+        """Establish an ADMIN session from the admin secret. Same-origin only,
+        rate-limited like the dashboard sign-in (its own counter), and refused
+        outright — 503, not open — when no admin secret is configured."""
+        if self._rejects_cross_site():
+            self._send_json({"error": "forbidden"}, status=403)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        console = self._demo.admin
+        credential = console.admin_credential() if console is not None else None
+        if credential is None:
+            self._send_json(
+                {"error": "The admin console is not configured. Set TRANSLOG_ADMIN_TOKEN."},
+                status=503,
+            )
+            return
+        client = "admin:" + self._client_key()
+        wait = _LOGIN_LIMITER.retry_after(client)
+        if wait:
+            self._send_json({"error": "too many attempts", "retry_after_seconds": wait}, status=429)
+            return
+        password = body.get("password")
+        if not isinstance(password, str) or not credential.verify(password):
+            _LOGIN_LIMITER.failed(client)
+            self._send_json({"error": "invalid credentials"}, status=401)
+            return
+        _LOGIN_LIMITER.succeeded(client)
+        self._send_json({"ok": True}, set_cookie=self._admin_cookie(credential))
+
+    @staticmethod
+    def _admin_cookie(credential: Credential) -> str:
+        return _set_session_header(
+            _mint_session(credential.key, ttl_seconds=_ADMIN_SESSION_TTL_SECONDS),
+            name=_ADMIN_COOKIE,
+            ttl_seconds=_ADMIN_SESSION_TTL_SECONDS,
+        )
+
+    def _do_admin_logout(self) -> None:
+        if self._rejects_cross_site():
+            self._send_json({"error": "forbidden"}, status=403)
+            return
+        self._send_json({"ok": True}, set_cookie=_clear_session_header(name=_ADMIN_COOKIE))
+
+    def _do_admin_get(self, path: str) -> None:
+        console = self._demo.admin
+        if console is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        if console.admin_credential() is None:
+            self._send_json(
+                {"error": "The admin console is not configured. Set TRANSLOG_ADMIN_TOKEN."},
+                status=503,
+            )
+            return
+        if not self._admin_authenticated():
+            if path in _ADMIN_PAGE_PATHS:
+                self._redirect("/admin/login")
+            else:
+                self._send_json({"error": "unauthorized"}, status=401)
+            return
+        static = _ADMIN_FILES.get(path)
+        if static is not None:
+            filename, content_type = static
+            self._send_bytes((_STATIC_DIR / filename).read_bytes(), content_type)
+            return
+        with self._demo.lock:
+            self._send_json(console.state())
+
+    def _do_admin_post(self, name: str) -> None:
+        """One admin action: a named person rotating a secret. The console
+        validates and audits; a refusal comes back as a 409 sentence. Rotating
+        the admin secret re-mints this very session under the new key."""
+        console = self._demo.admin
+        if console is None or name not in _ADMIN_ACTIONS:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        if not self._admin_authenticated():
+            self._send_json({"error": "unauthorized"}, status=401)
+            return
+        if self._rejects_cross_site():
+            self._send_json({"error": "forbidden"}, status=403)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        try:
+            with self._demo.lock:
+                fresh = console.rotate(
+                    kind=body.get("kind"),
+                    current=body.get("current"),
+                    new=body.get("new"),
+                    by=body.get("by"),
+                )
+                cookie = self._admin_cookie(fresh) if body.get("kind") == "admin" else None
+                self._send_json({"ok": True, "state": console.state()}, set_cookie=cookie)
+        except AdminRefused as exc:
+            self._send_json({"error": str(exc)}, status=409)
+        except TranslogError as exc:
+            self._send_json({"error": type(exc).__name__}, status=500)
+        except Exception as exc:  # noqa: BLE001 - the boundary of the process
+            _log.exception("Unhandled failure in admin action %s", name)
+            self._send_json({"error": type(exc).__name__}, status=500)
 
     # ---------------------------------------------------------------- live --
 
@@ -1071,6 +1263,11 @@ def run(
             "to 127.0.0.1 for the local demo."
         )
         return 2
+
+    if os.environ.get("TRANSLOG_ADMIN_TOKEN", "").strip():
+        _log.info("Admin console enabled at /admin (TRANSLOG_ADMIN_TOKEN is set).")
+    else:
+        _log.info("Admin console disabled: TRANSLOG_ADMIN_TOKEN is not set.")
 
     live_session = None
     interval: float | None = None

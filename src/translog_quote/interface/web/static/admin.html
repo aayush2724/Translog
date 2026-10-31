@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Translog Express — Admin console</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">TE</span>
+      <span class="brand-text">
+        <span class="brand-name">Translog Express</span>
+        <span class="brand-sub">Admin console</span>
+      </span>
+    </div>
+    <nav class="admin-nav">
+      <a href="/">Quotation desk</a>
+      <button id="admin-logout" class="linklike" type="button">Sign out</button>
+    </nav>
+  </header>
+
+  <main class="container admin">
+    <p id="admin-error" class="banner banner-amber" role="alert" aria-live="assertive" hidden></p>
+    <p id="admin-notice" class="banner banner-green" role="status" aria-live="polite" hidden></p>
+
+    <section class="admin-intro">
+      <h1>Access control</h1>
+      <p>Change the password operators use for the quotation desk, or the secret that opens this
+         console. Either change needs the current admin secret and your name for the record.</p>
+    </section>
+
+    <div class="admin-grid">
+      <section class="admin-card" aria-labelledby="dashboard-secret-title">
+        <h2 id="dashboard-secret-title">Quotation desk password</h2>
+        <p class="card-lead">Shared by every operator. Changing it signs everyone out of the desk at
+           once; they sign back in with the new password.</p>
+        <p id="dashboard-secret-status" class="secret-status"></p>
+        <form id="dashboard-secret-form" class="admin-form" novalidate>
+          <label>Current admin secret
+            <input name="current" type="password" autocomplete="current-password" required>
+          </label>
+          <label>New desk password
+            <input name="new" type="password" autocomplete="new-password" minlength="20" required>
+            <span class="hint">At least 20 characters. It must differ from the secrets in use.</span>
+          </label>
+          <label>Confirm new desk password
+            <input name="confirm" type="password" autocomplete="new-password" minlength="20" required>
+          </label>
+          <label>Your name, for the record
+            <input name="by" type="text" autocomplete="name" required>
+          </label>
+          <button class="btn btn-primary" type="submit">Change desk password</button>
+        </form>
+      </section>
+
+      <section class="admin-card" aria-labelledby="admin-secret-title">
+        <h2 id="admin-secret-title">Admin console secret</h2>
+        <p class="card-lead">Opens this console only. Changing it renews your own session under the
+           new secret; anyone else signed in here is signed out.</p>
+        <p id="admin-secret-status" class="secret-status"></p>
+        <form id="admin-secret-form" class="admin-form" novalidate>
+          <label>Current admin secret
+            <input name="current" type="password" autocomplete="current-password" required>
+          </label>
+          <label>New admin secret
+            <input name="new" type="password" autocomplete="new-password" minlength="20" required>
+            <span class="hint">At least 20 characters. It must differ from the secrets in use.</span>
+          </label>
+          <label>Confirm new admin secret
+            <input name="confirm" type="password" autocomplete="new-password" minlength="20" required>
+          </label>
+          <label>Your name, for the record
+            <input name="by" type="text" autocomplete="name" required>
+          </label>
+          <button class="btn btn-primary" type="submit">Change admin secret</button>
+        </form>
+      </section>
+    </div>
+
+    <section class="admin-card audit-card" aria-labelledby="audit-title">
+      <h2 id="audit-title">Recent changes</h2>
+      <p class="card-lead">Every change made here, newest first, with who made it. Values are never recorded.</p>
+      <ol id="audit-list" class="audit-list"></ol>
+    </section>
+  </main>
+</body>
+</html>
