@@ -326,6 +326,19 @@ def _normalise_units(payload: dict[str, Any]) -> None:
                 if thousand or units.kilo_suffix_in(weight.get("evidence"), float(value)):
                     value = value * 1000  # "1.5k kg" is 1,500 kg
                     _log.info("extraction: weight %sk read as %s", seen, _number_text(value))
+                figure = units.preconverted_weight(weight.get("evidence"), float(value), canon)
+                if figure is not None:
+                    # "12 tonnes" reported as 12000 tonne: the model converted
+                    # once already. The written figure is converted instead.
+                    _log.info(
+                        "extraction: weight %s %s is already in kg; the email writes %s %s",
+                        seen,
+                        raw,
+                        _number_text(figure),
+                        raw,
+                    )
+                    value = figure
+                    seen = _number_text(value)
                 if units.is_per_piece(weight.get("evidence")):
                     # Multiplied in the client's unit, then converted once, so a
                     # per-piece rounding is not multiplied up with it.

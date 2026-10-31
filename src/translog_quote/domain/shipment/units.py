@@ -353,6 +353,47 @@ def kilo_suffix_in(text: str | None, value: float) -> bool:
     return any(math.isclose(float(m.group(1)), value) for m in _KILO_SUFFIX.finditer(text))
 
 
+#: How each convertible weight unit is written in an email, for reading the
+#: figure beside it. Hand-written rather than derived from `_WEIGHT_ALIASES`
+#: (those are folded: "metricton"; an email writes "metric ton"). A bare "ton"
+#: is still not here — short, long or metric is asked, never guessed.
+_WEIGHT_WORDS: dict[str, str] = {
+    "g": r"g|gm|gms|grams?|grammes?",
+    "lb": r"lbs?|pounds?",
+    "t": r"t|mt|tonnes?|metric\s*tons?|metric\s*tonnes?",
+}
+_WRITTEN_WEIGHT: dict[str, re.Pattern[str]] = {
+    unit: re.compile(
+        rf"(?<![\d.,])(\d{{1,3}}(?:,\d{{3}})+|\d+(?:\.\d+)?)\s*(?:{words})\b", re.IGNORECASE
+    )
+    for unit, words in _WEIGHT_WORDS.items()
+}
+
+
+def preconverted_weight(text: str | None, value: float, unit: str) -> float | None:
+    """The figure ``text`` writes beside ``unit`` when ``value`` is that figure
+    already converted to kilograms; ``None`` otherwise.
+
+    The model is told to copy a weight exactly as written, but live it reported
+    "12 tonnes" as 12000 with the unit still "tonne" (2026-10-31, and the same
+    slip made the 12,000,000 kg of 2026-10-20). Converting that again multiplies
+    the shipment by a thousand. The written figure is used only when the model's
+    value is exactly its conversion: a value that *is* the written figure is no
+    slip, and any other mismatch is left to the model's reading. Kilograms need
+    no conversion, so there is nothing to detect for them.
+    """
+    pattern = _WRITTEN_WEIGHT.get(unit)
+    if not text or pattern is None:
+        return None
+    for match in pattern.finditer(text):
+        written = parse_number(match.group(1).replace(",", ""))
+        if written is None or written <= 0 or math.isclose(written, value):
+            continue
+        if math.isclose(written * _KG_PER[unit], value, rel_tol=0.01):
+            return written
+    return None
+
+
 #: A chargeable or volumetric weight is the airline's billing figure, derived
 #: from the dimensions — not the actual gross weight WebCargo searches with.
 #: Taking it as the gross weight double-counts volume, so the client is asked

@@ -28,6 +28,7 @@ from translog_quote.domain.shipment.units import (
     dot_thousands_in,
     is_unit_note,
     length_unit,
+    preconverted_weight,
     to_inches,
     to_kg,
     unit_note,
@@ -540,3 +541,96 @@ def test_mixed_feet_inches_and_inches_only_sides_convert() -> None:
         }
     )
     assert result.dimensions_in.value == CargoDimensions(length=30, width=20, height=16)
+
+
+# --- a unit the model converted itself (31 Oct 2026, live) ------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "unit", "figure"),
+    [
+        ("Gross weight 12 tonnes.", 12000, "t", 12),  # the live slip
+        ("approx 18 MT", 18000, "t", 18),
+        ("2 metric tons", 2000, "t", 2),
+        ("320 lbs total", 145.15, "lb", 320),
+        ("1,200 lbs", 544.3, "lb", 1200),
+        ("500 g", 0.5, "g", 500),
+        ("1 tonne each", 1000, "t", 1),
+    ],
+)
+def test_a_figure_the_model_already_converted_is_read_from_the_evidence(
+    text: str, value: float, unit: str, figure: float
+) -> None:
+    assert preconverted_weight(text, value, unit) == figure
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "unit"),
+    [
+        ("12 tonnes", 12, "t"),  # copied as written: no slip
+        ("12 tonnes", 12.5, "t"),  # a different mismatch is not the conversion
+        ("12 tons", 12000, "t"),  # a bare ton is never read as a tonne
+        ("12 to Singapore", 12000, "t"),
+        ("1.5k lbs", 1500, "lb"),  # the thousands "k" is restored elsewhere
+        ("320 lbs", 145.15, "kg"),  # kilograms have no conversion to detect
+        (None, 12000, "t"),
+    ],
+)
+def test_other_weights_are_left_to_the_models_reading(
+    text: str | None, value: float, unit: str
+) -> None:
+    assert preconverted_weight(text, value, unit) is None
+
+
+def test_a_tonne_weight_the_model_converted_is_not_converted_again() -> None:
+    """Live 2026-10-31: "Gross weight 12 tonnes" came back as 12000 "tonne" and
+    reached WebCargo as 12,000,000 kg (the search refused it and the request
+    went to a person). The written 12 tonnes is converted instead."""
+    result = _extract(
+        {
+            "weight_kg": {
+                "status": "stated",
+                "value": 12000,
+                "unit": "tonne",
+                "evidence": "Gross weight 12 tonnes.",
+            }
+        }
+    )
+    assert result.weight_kg.is_stated
+    assert result.weight_kg.value == 12000
+
+
+def test_a_pound_weight_the_model_converted_is_not_converted_again() -> None:
+    result = _extract(
+        {
+            "weight_kg": {
+                "status": "stated",
+                "value": 145.15,
+                "unit": "lb",
+                "evidence": "320 lbs total",
+            }
+        }
+    )
+    assert result.weight_kg.value == 145.2  # 320 lb, rounded up to a tenth
+
+
+def test_a_tonne_weight_copied_as_written_still_converts() -> None:
+    result = _extract(
+        {"weight_kg": {"status": "stated", "value": 12, "unit": "tonnes", "evidence": "12 tonnes"}}
+    )
+    assert result.weight_kg.value == 12000
+
+
+def test_a_preconverted_per_piece_weight_is_multiplied_from_the_written_figure() -> None:
+    result = _extract(
+        {
+            "weight_kg": {
+                "status": "stated",
+                "value": 1000,
+                "unit": "tonne",
+                "evidence": "1 tonne each",
+            },
+            "pcs": {"status": "stated", "value": 2, "evidence": "2 pallets"},
+        }
+    )
+    assert result.weight_kg.value == 2000
