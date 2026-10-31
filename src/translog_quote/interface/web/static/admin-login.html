@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Translog Express — Admin sign in</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/login.css">
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin-login.js" defer></script>
+</head>
+<body class="login-body">
+  <main class="login-shell">
+    <section class="login-card" aria-labelledby="admin-login-title">
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true">TE</span>
+        <span class="brand-text">
+          <span class="brand-name">Translog Express</span>
+          <span class="brand-sub">Admin console</span>
+        </span>
+      </div>
+
+      <h1 id="admin-login-title" class="login-title">Admin sign in</h1>
+      <p class="login-lead">Enter the admin secret to manage the desk's passwords.</p>
+
+      <p id="admin-login-error" class="login-error" role="alert" aria-live="assertive" hidden></p>
+
+      <form id="admin-login-form" novalidate>
+        <label class="login-field">
+          <span class="login-label">Admin secret</span>
+          <input id="admin-login-password" name="password" type="password"
+                 autocomplete="current-password" autocapitalize="none" spellcheck="false"
+                 autofocus required>
+          <span class="login-hint">This is not the dashboard access key operators use.</span>
+        </label>
+        <button id="admin-login-submit" class="login-submit" type="submit">Sign in</button>
+      </form>
+
+      <p class="login-foot"><a href="/">Back to the quotation desk</a></p>
+    </section>
+  </main>
+</body>
+</html>

@@ -44,6 +44,9 @@ class FakeRedis:
     def hgetall(self, name: str) -> dict[bytes, bytes]:
         return dict(self._hashes.get(name, {}))
 
+    def hget(self, name: str, key: object) -> bytes | None:
+        return self._hashes.get(name, {}).get(_b(key))
+
     # --- strings (watermark) ---
     def get(self, name: str) -> bytes | None:
         return self._strings.get(name)

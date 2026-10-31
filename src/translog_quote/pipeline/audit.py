@@ -61,6 +61,9 @@ class AuditEventType(StrEnum):
     # audit, with who, when and why.
     AUTOMATION_PAUSED = "automation_paused"
     AUTOMATION_RESUMED = "automation_resumed"
+    # The admin console: a secret rotation. Desk-wide, recorded in the admin
+    # audit against the same system request id (who and which, never the value).
+    ADMIN_SECRET_ROTATED = "admin_secret_rotated"
 
 
 class AuditEvent(BaseModel):
