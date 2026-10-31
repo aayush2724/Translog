@@ -1096,7 +1096,13 @@ def test_a_malformed_extraction_is_audited_with_a_reason() -> None:
     escalations = [e for e in audit.events if e.event is AuditEventType.MANUAL_REVIEW_ESCALATED]
     assert len(escalations) == 1
     assert escalations[-1].detail["reason"] == "extraction_contract_violation"
-    assert escalations[-1].detail["notes"] == [EXTRACTION_FAILED_NOTE]
+    assert escalations[-1].detail["notes"][0] == EXTRACTION_FAILED_NOTE
+    # The violation's content-free kind travels with it (live 2026-10-31 a reply
+    # escalated and nothing recorded what the model got wrong).
+    assert escalations[-1].detail["error"] == "extracted pcs must be positive, got -5"
+    assert escalations[-1].detail["notes"][1] == (
+        "Extraction error: extracted pcs must be positive, got -5."
+    )
     # An EMAIL_RECEIVED was recorded, but EXTRACTION_CALLED was not — the crash is
     # before extraction completes, exactly as in production.
     events = [e.event for e in audit.events]
