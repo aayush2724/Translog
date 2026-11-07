@@ -64,6 +64,17 @@ class AuditEventType(StrEnum):
     # The admin console: a secret rotation. Desk-wide, recorded in the admin
     # audit against the same system request id (who and which, never the value).
     ADMIN_SECRET_ROTATED = "admin_secret_rotated"
+    # Hosted Gmail onboarding: desk-wide, recorded in the admin audit against the
+    # system request id. The detail names the slot and the outcome kind, never a
+    # token, a link or an address.
+    ONBOARD_INVITED = "onboard_invited"
+    ONBOARD_CONNECTED = "onboard_connected"
+    ONBOARD_DENIED = "onboard_denied"
+    ONBOARD_EXPIRED = "onboard_expired"
+    MAILBOX_RECONNECT_REQUIRED = "mailbox_reconnect_required"
+    MAILBOX_DISCONNECTED = "mailbox_disconnected"
+    MAILBOX_DISABLED = "mailbox_disabled"
+    MAILBOX_ENABLED = "mailbox_enabled"
 
 
 class AuditEvent(BaseModel):

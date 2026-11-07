@@ -254,7 +254,8 @@ class HttpxGmailTransport:
     def __init__(
         self,
         *,
-        token_path: Path,
+        token_path: Path | None = None,
+        token_provider: Callable[[], _TokenFile] | None = None,
         timeout_seconds: int,
         max_retries: int,
         backoff_seconds: float = 1.0,
@@ -262,8 +263,18 @@ class HttpxGmailTransport:
         sleep: Callable[[float], None] = time.sleep,
         jitter: Callable[[], float] = random.random,
     ) -> None:
-        # Fail at construction, not halfway through a fetch.
-        self._token_file = _load_token_file(token_path)
+        if (token_path is None) == (token_provider is None):
+            raise ContractViolation("Give the Gmail transport a token path or a token provider.")
+        if token_path is not None:
+            # Fail at construction, not halfway through a fetch.
+            token_file = _load_token_file(token_path)
+            self._credential: Callable[[], _TokenFile] = lambda: token_file
+        else:
+            # A hosted credential is looked up at each refresh, so a reconnect
+            # is picked up without rebuilding anything; an account that has none
+            # yet must not abort startup, so nothing is read here.
+            assert token_provider is not None
+            self._credential = token_provider
         self._timeout = timeout_seconds
         self._max_retries = max_retries
         self._backoff = max(0.0, backoff_seconds)
@@ -345,10 +356,11 @@ class HttpxGmailTransport:
         return self._access_token
 
     def _refresh_access_token(self) -> str:
+        credential = self._credential()
         payload = {
-            "client_id": self._token_file.client_id,
-            "client_secret": self._token_file.client_secret,
-            "refresh_token": self._token_file.refresh_token,
+            "client_id": credential.client_id,
+            "client_secret": credential.client_secret,
+            "refresh_token": credential.refresh_token,
             "grant_type": "refresh_token",
         }
         try:

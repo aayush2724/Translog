@@ -2,7 +2,9 @@
  *
  * Rendering rules, the same strict ones the scripted POC follows:
  *  - every node is built with createElement/textContent — no innerHTML, ever;
- *  - the only network calls are same-origin /api/live/state and /api/live/<action>;
+ *  - the only network calls are same-origin /api/live/state, /api/live/archive
+ *    (a read-only search over every request the desk has ever held) and
+ *    /api/live/<action>;
  *  - the browser holds presentation state only (which view is open, what the
  *    approver typed). Every business fact comes from the server snapshot.
  *
@@ -49,13 +51,31 @@ const ui = {
      update that did arrive, and is shown as stale rather than as current. */
   disconnected: false,
   lastUpdatedAt: null,
-  /* Whether the operator has History open. The dashboard is rebuilt whenever
-     the state changes, and a rebuilt fold starts closed — without this a poll
-     would snap it shut under whoever was reading it. */
-  historyOpen: false,
   /* The reason typed into the Pause automation control. Kept here because the
      dashboard is rebuilt on every state change. */
   pauseReason: "",
+  /* Whether the open request was reached from Past requests. Sent on every
+     read and action while it is open: a settled request past its History
+     window is only served with this flag, so one poll without it would clear
+     the detail from under the reader. */
+  archived: false,
+  /* The Past requests panel: what was asked and what came back. On `ui`
+     because the dashboard is rebuilt on every state change and the results
+     must survive that, and a trip into a request and back. `groups` is the
+     server's list of outcomes with a count each; `countsKey` is the desk
+     totals the last search was run against, so a request that settles
+     refreshes the list without the operator asking. */
+  /* What the operator is filtering by: one value per group, or none. Shared
+     by the Pending band and the Completed panel, so a click on Import shows
+     the import requests in both, segregated as pending and completed. */
+  filter: { direction: null, mode: null, load: null, outcome: null, handler: null },
+  archive: {
+    /* `text` is being typed; `query` is what was last searched for. A refresh
+       the desk triggers on its own re-runs `query`, never a half-typed word. */
+    text: "", query: "", period: "all",
+    items: [], groups: [], total: null, limit: 25,
+    loading: false, again: false, error: null, countsKey: null,
+  },
 };
 
 /* The live approver field's re-sync, if a decision field is on screen. The
@@ -88,6 +108,8 @@ function el(tag, attrs, ...children) {
       else if (key === "onInput") node.addEventListener("input", value);
       else if (key === "onFocus") node.addEventListener("focus", value);
       else if (key === "onBlur") node.addEventListener("blur", value);
+      else if (key === "onChange") node.addEventListener("change", value);
+      else if (key === "onKeydown") node.addEventListener("keydown", value);
       else node.setAttribute(key, value);
     }
   }
@@ -289,7 +311,10 @@ function stateKey(snap) {
 }
 
 async function readAndRender(force) {
-  const query = ui.selected ? `?request_id=${encodeURIComponent(ui.selected)}` : "";
+  const params = [];
+  if (ui.selected) params.push(`request_id=${encodeURIComponent(ui.selected)}`);
+  if (ui.selected && ui.archived) params.push("archived=1");
+  const query = params.length ? `?${params.join("&")}` : "";
   let text = null;
   try {
     const response = await fetch(`/api/live/state${query}`);
@@ -361,7 +386,7 @@ async function post(action, body, label) {
     const response = await fetch(`/api/live/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...body, request_id: ui.selected }),
+      body: JSON.stringify({ ...body, request_id: ui.selected, ...(ui.archived ? { archived: true } : {}) }),
       signal: abort.signal,
     });
     if (response.status === 401) {
@@ -489,13 +514,6 @@ function renderDashboard() {
   const holder = document.getElementById("dashboard-list");
   renderLiveIndicator();
 
-  /* Terminal requests restored from the store (operations mode). Kept behind a
-     collapsed disclosure so the desk leads with live work while a settled
-     request stays inspectable rather than gone — hidden by default, one click
-     away. Empty (and absent entirely in demonstration mode) when there is none. */
-  const history = snap.history || [];
-  const historySection = history.length ? historyBand(history) : null;
-
   /* The page title is for a page with something on it. The empty state carries
      its own heading and reads better without a second one above it. */
   document.getElementById("page-head").hidden = !snap.requests.length;
@@ -508,10 +526,24 @@ function renderDashboard() {
      one otherwise. */
   const automation = automationPanel(snap.automation);
 
-  if (!snap.requests.length) {
-    holder.replaceChildren(
-      ...[automation, mailboxDown].filter(Boolean), emptyState(), ...(historySection ? [historySection] : []));
-    return;
+  /* The desk's totals and their bifurcation, over every enquiry the desk holds
+     (not only the ones listed below). Null on an older server or an empty desk. */
+  const totals = deskCounts(snap.counts);
+  /* The bar every list below answers to: a search, a period for Completed, and
+     one chip per bifurcation value and per outcome, each with its all-time
+     count. Null, like the totals, on an older server without counts. */
+  const bar = filterBar(snap.counts);
+
+  /* Every request the desk has ever held, grouped by how it ended, filtered by
+     the same bar. Always on the page, an empty desk included: that is exactly
+     when somebody asks about an old one. It searches itself the first time and
+     again whenever the desk's totals move, which is when something ended. */
+  const archive = archivePanel();
+  const countsKey = snap.counts ? JSON.stringify(snap.counts) : null;
+  const unanswered = ui.archive.total === null && !ui.archive.error;
+  if (unanswered || countsKey !== ui.archive.countsKey) {
+    ui.archive.countsKey = countsKey;
+    loadArchive(false, true);
   }
 
   /* Only Translog quotation requests and replies to them reach here — unrelated
@@ -521,20 +553,365 @@ function renderDashboard() {
      kept as a defensive belt: should anything non-enquiry ever slip through, it
      is dropped from the view rather than exposed as a raw Gmail message. */
   const enquiries = snap.requests.filter((r) => r.is_enquiry);
+  const shown = enquiries.filter(matchesFilter);
+  const filtering = isFiltering();
 
-  /* Two bands, both named: Active (work still in play, newest first — the
-     backend sorts) and History (terminal/completed, collapsed below). */
-  const activeSection = el("section", { class: "active-band" },
-    el("h2", { class: "group-head" }, `Active (${enquiries.length})`),
-    el("div", { class: "request-list" }, ...enquiries.map(requestCard)));
+  /* Pending is the panel the page is for: boxed and headed as such, always
+     there, its requests segregated by whose move it is. The backend sorts,
+     newest activity first, within each group. An empty desk shows the empty
+     state inside the band, so the skeleton of the page never changes. */
+  const attention = shown.filter((r) => pendingGroup(r) === "you").length;
+  let body;
+  if (!enquiries.length) body = [emptyState()];
+  else if (!shown.length) {
+    body = [el("p", { class: "muted small" },
+      "No pending request matches the filters. Completed ones that do are listed below.")];
+  } else body = pendingGroups(shown);
+  const pendingSection = el("section", { class: "active-band", "aria-label": "Pending requests" },
+    el("div", { class: "active-head" },
+      el("h2", { class: "group-head" }, "Pending"),
+      el("span", { class: "active-count" },
+        filtering ? `${shown.length} of ${enquiries.length}` : String(enquiries.length)),
+      attention
+        ? el("span", { class: "active-attention" }, `${attention} waiting on you`)
+        : null),
+    ...body);
 
-  const groups = [automation, mailboxDown, activeSection].filter(Boolean);
+  holder.replaceChildren(...[automation, mailboxDown, totals, bar, pendingSection, archive].filter(Boolean));
+}
 
-  if (historySection) {
-    groups.push(historySection);
+/* ------------------------------------------------------------- filter bar */
+
+/* One bar, every list. A chip is one value of one bifurcation or one outcome;
+   at most one chip per group is on, groups combine. Every chip is always
+   there with its all-time count, zero included and muted, so the bar reads the
+   same each time the page is opened. */
+const DIRECTION_CHIPS = [
+  ["import", "Import"], ["export", "Export"], ["domestic", "Domestic"],
+  ["undetermined", "Direction not determined"],
+];
+const MODE_CHIPS = [["sea", "Sea"], ["air", "Air"]];
+const LOAD_CHIPS = [["lcl", "LCL"], ["fcl", "FCL"], ["undetermined", "LCL/FCL not stated"]];
+
+function isFiltering() {
+  const f = ui.filter;
+  return Boolean(f.direction || f.mode || f.load || f.outcome || f.handler || ui.archive.query.trim());
+}
+
+/* The same fields the server searches (live_serialize._haystack), so one word
+   finds the same requests in both bands. */
+function haystack(row) {
+  return [
+    row.request_id, row.subject, row.client_address, row.headline, row.origin,
+    row.destination, row.status && row.status.label, row.account, row.handled_by,
+  ].filter(Boolean).join(" ").toLowerCase();
+}
+
+function matchesFilter(row) {
+  const f = ui.filter;
+  const p = row.profile || {};
+  if (f.direction && (p.direction || "undetermined") !== f.direction) return false;
+  if (f.mode && p.mode !== f.mode) return false;
+  /* Load is a sea question: an air request matches no load, "not stated"
+     included, exactly as the totals count it and the server filters it. */
+  if (f.load && (p.mode !== "sea" || (p.load || "undetermined") !== f.load)) return false;
+  if (f.outcome && ((row.outcome && row.outcome.key) || "in_progress") !== f.outcome) return false;
+  if (f.handler && (row.handled_by || "").toLowerCase() !== f.handler.toLowerCase()) return false;
+  const q = ui.archive.query.trim().toLowerCase();
+  return !q || haystack(row).includes(q);
+}
+
+function applyFilter() {
+  /* The search box is about to be rebuilt, so its blur will never arrive;
+     a flag left set would hold the automatic refresh for the rest of the
+     session (see watchForChanges). */
+  ui.editing = false;
+  render();
+  loadArchive(false);
+}
+
+function chip(group, value, label, count) {
+  const on = ui.filter[group] === value;
+  return el("button", {
+    type: "button",
+    class: `chip${on ? " chip-on" : ""}${count ? "" : " chip-zero"}`,
+    "aria-pressed": on ? "true" : "false",
+    onClick: () => { ui.filter[group] = on ? null : value; applyFilter(); },
+  }, label, el("span", { class: "chip-count" }, String(count || 0)));
+}
+
+function chipRow(title, group, pairs, counts) {
+  return el("div", { class: "chip-row", role: "group", "aria-label": title },
+    el("span", { class: "chip-group-label" }, title),
+    ...pairs.map(([value, label]) => chip(group, value, label, (counts || {})[value] || 0)));
+}
+
+function filterBar(counts) {
+  if (!counts) return null;
+  const a = ui.archive;
+  const search = el("input", {
+    class: "archive-search", type: "search", value: a.text,
+    placeholder: "Reference, client email, subject, place or who handled it",
+    "aria-label": "Search requests",
+    onFocus: () => { ui.editing = true; },
+    onBlur: () => { ui.editing = false; },
+    onInput: (event) => { a.text = event.target.value; },
+    onKeydown: (event) => { if (event.key === "Enter") { a.query = a.text; applyFilter(); } },
+  });
+  const period = el("select", {
+    class: "archive-select", "aria-label": "Period",
+    onChange: (event) => { a.period = event.target.value; loadArchive(false); },
+  }, ...ARCHIVE_PERIODS.map(([value, label]) =>
+    el("option", { value, selected: value === a.period ? "" : null }, label)));
+  const go = button("Search", "primary", () => { a.query = a.text; applyFilter(); });
+  const clear = isFiltering()
+    ? button("Clear filters", "secondary", () => {
+        ui.filter = { direction: null, mode: null, load: null, outcome: null, handler: null };
+        a.text = "";
+        a.query = "";
+        applyFilter();
+      })
+    : null;
+  const labels = counts.outcome_labels || {};
+  const outcomePairs = Object.keys(labels).map((key) => [key, labels[key]]);
+  /* One chip per person who has handled an enquiry, by the name they signed
+     with, so the owner reads the workload and can filter to one person. */
+  const handlers = Object.keys(counts.handler || {}).sort().map((name) => [name, name]);
+  const handlerRow = handlers.length
+    ? chipRow("Handled by", "handler", handlers, counts.handler)
+    : el("div", { class: "chip-row", role: "group", "aria-label": "Handled by" },
+        el("span", { class: "chip-group-label" }, "Handled by"),
+        el("span", { class: "muted small" }, "Nobody has handled a request yet"));
+  return el("section", { class: "filter-bar", "aria-label": "Filters" },
+    el("div", { class: "archive-controls" }, search, period, go, clear),
+    chipRow("Import / Export", "direction", DIRECTION_CHIPS, counts.direction),
+    chipRow("Sea / Air", "mode", MODE_CHIPS, counts.mode),
+    chipRow("LCL / FCL", "load", LOAD_CHIPS, counts.load),
+    chipRow("Outcome", "outcome", outcomePairs, counts.outcome),
+    handlerRow);
+}
+
+/* Every pending request is in exactly one of these, by whose move it is. The
+   operator reads the first group as their to-do list; the other two say what
+   the desk is waiting for. All three are always on the page, zero included. */
+const PENDING_GROUPS = [
+  ["you", "Waiting on you"], ["client", "Waiting on the client"], ["desk", "Desk working"],
+];
+
+function pendingGroup(row) {
+  const step = nextStep(row);
+  if ((step && step[0] === "action") || row.waiting_replies) return "you";
+  const state = row.status && row.status.state;
+  if (state === "clarification_sent") return "client";
+  return "desk";
+}
+
+function pendingGroups(rows) {
+  const by = { you: [], client: [], desk: [] };
+  rows.forEach((row) => by[pendingGroup(row)].push(row));
+  return PENDING_GROUPS.map(([key, label]) =>
+    el("section", { class: `pending-group${by[key].length ? "" : " pending-empty"}`, "aria-label": label },
+      el("h3", { class: "pending-sub-head" }, label, el("span", { class: "outcome-count" }, String(by[key].length))),
+      by[key].length ? el("div", { class: "request-list" }, ...by[key].map((r) => requestCard(r))) : null));
+}
+
+/* ------------------------------------------------------------ past requests */
+
+/* Every request the desk has ever held stays on record: nothing is deleted by
+   age, the History band is only a one-hour window on the desk. This panel is
+   the way back to any of them — three months, a year — by reference, client,
+   subject, place or status. Searching is a read; opening a result shows the
+   request as it was settled, with nothing to act on. */
+/* The period is when the enquiry was RECEIVED (first seen), which is what the
+   server filters on; it is named so, not "completed in", so a request received
+   in April and closed yesterday is not expected under "last 7 days". */
+const ARCHIVE_PERIODS = [
+  ["all", "Received: all time"], ["7d", "Received in the last 7 days"],
+  ["30d", "Received in the last 30 days"], ["90d", "Received in the last 3 months"],
+  ["365d", "Received in the last 12 months"],
+];
+const ARCHIVE_DAYS = { "7d": 7, "30d": 30, "90d": 90, "365d": 365 };
+
+/* The first IST calendar day of a period, as the server takes it (YYYY-MM-DD),
+   or null for all time. */
+function archiveSince(period) {
+  const days = ARCHIVE_DAYS[period];
+  if (!days) return null;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: IST, year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date(Date.now() - days * 86400000));
+}
+
+let archiveResultsNode = null;
+let archiveCountNode = null;
+
+/* `more` loads the next page under what is shown; `refresh` re-runs the last
+   search for as many rows as are shown, so a settle the desk noticed does not
+   fold a list the operator was reading back to its first page. */
+async function loadArchive(more, refresh) {
+  const a = ui.archive;
+  if (a.loading) {
+    /* One search at a time; one asked meanwhile runs after, not never. */
+    a.again = true;
+    return;
   }
+  const offset = more ? a.items.length : 0;
+  const limit = refresh ? Math.min(100, Math.max(a.items.length, a.limit)) : a.limit;
+  a.loading = true;
+  a.error = null;
+  renderArchiveResults();
+  const f = ui.filter;
+  const params = ["stage=completed", `offset=${offset}`, `limit=${limit}`];
+  for (const group of ["direction", "mode", "load", "outcome", "handler"]) {
+    if (f[group]) params.push(`${group}=${encodeURIComponent(f[group])}`);
+  }
+  const text = a.query.trim();
+  if (text) params.push(`q=${encodeURIComponent(text)}`);
+  const since = archiveSince(a.period);
+  if (since) params.push(`since=${since}`);
+  try {
+    const response = await fetch(`/api/live/archive?${params.join("&")}`);
+    if (response.status === 401) {
+      window.location.assign("/login");
+      return;
+    }
+    const payload = await response.json();
+    if (!response.ok) {
+      a.error = payload.error || `Search failed (HTTP ${response.status})`;
+    } else {
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      a.items = more ? a.items.concat(items) : items;
+      a.groups = Array.isArray(payload.groups) ? payload.groups : [];
+      a.total = typeof payload.total === "number" ? payload.total : items.length;
+    }
+  } catch (err) {
+    a.error = "The Quotation Desk server did not respond. Try the search again.";
+  }
+  a.loading = false;
+  if (a.again) {
+    a.again = false;
+    await loadArchive(false);
+    return;
+  }
+  renderArchiveResults();
+}
 
-  holder.replaceChildren(...groups);
+/* The results, segregated by how each request ended: one group per outcome
+   the server counted, in its order, each headed with its total over the whole
+   match. The rows under a heading are the ones loaded so far; a group whose
+   rows are all further back says so instead of looking empty. */
+function archiveResults() {
+  const a = ui.archive;
+  const nodes = [];
+  if (a.error) nodes.push(el("p", { class: "banner banner-red", role: "alert" }, `⚠ ${a.error}`));
+  if (a.loading) nodes.push(el("p", { class: "muted small" }, "Searching…"));
+  else if (a.total === 0) {
+    nodes.push(el("p", { class: "muted small" }, "No completed request matches. Try a wider period, fewer words or fewer filters."));
+  }
+  const byOutcome = {};
+  a.items.forEach((r) => {
+    const key = (r.outcome && r.outcome.key) || "in_progress";
+    (byOutcome[key] = byOutcome[key] || []).push(r);
+  });
+  a.groups.forEach((group) => {
+    const rows = byOutcome[group.key] || [];
+    let body = null;
+    if (rows.length) body = el("div", { class: "request-list" }, ...rows.map((r) => requestCard(r, r.archived)));
+    else if (group.total) {
+      body = el("p", { class: "muted small" },
+        "Further back than the requests loaded so far — use Show more, or pick this outcome in the bar.");
+    }
+    nodes.push(el("section", { class: `outcome-group${group.total ? "" : " outcome-empty"}`, "aria-label": group.label },
+      el("h3", { class: "outcome-head" },
+        group.label, el("span", { class: "outcome-count" }, String(group.total))),
+      body));
+  });
+  if (!a.loading && a.total !== null && a.items.length < a.total) {
+    nodes.push(el("div", { class: "archive-more" },
+      el("span", { class: "muted small" }, `Showing the newest ${a.items.length} of ${a.total}.`),
+      button("Show more", "secondary", () => loadArchive(true))));
+  }
+  return nodes;
+}
+
+function archiveCount() {
+  const total = ui.archive.total;
+  return total === null ? "…" : String(total);
+}
+
+function renderArchiveResults() {
+  if (archiveResultsNode) archiveResultsNode.replaceChildren(...archiveResults());
+  if (archiveCountNode) archiveCountNode.textContent = archiveCount();
+}
+
+function archivePanel() {
+  archiveResultsNode = el("div", { class: "archive-results" }, ...archiveResults());
+  archiveCountNode = el("span", { class: "active-count archive-count" }, archiveCount());
+  return el("section", { class: "archive-band", "aria-label": "Completed requests" },
+    el("div", { class: "active-head" },
+      el("h2", { class: "archive-head" }, "Completed"),
+      archiveCountNode),
+    el("p", { class: "muted small archive-note" },
+      "Every request the desk has held stays on record, however old, grouped by how it ended. " +
+      "The bar above filters this list and Pending alike."),
+    archiveResultsNode);
+}
+
+/* The owner's two views of the desk, read from the snapshot's `counts`.
+
+   Stages: received = pending + quoted + closed, so the numbers always add up.
+   Pending is anything still in play (including a request a person must handle);
+   quoted is a quotation that reached the client; closed ended without one.
+   Bifurcation: direction is relative to India; load is counted for sea only; a
+   request that cannot be placed from reviewed data is "Not determined", never
+   put in the nearest bucket. Counts cover every enquiry the desk holds, so they
+   do not shrink when a settled request leaves the History list. */
+function deskCounts(counts) {
+  if (!counts) return null;
+  const tile = (key, label, value) => el("div", { class: `count-tile count-${key}` },
+    el("span", { class: "count-num" }, String(value)),
+    el("span", { class: "count-label" }, label));
+  const part = (label, value) => el("li", { class: "split-item" },
+    el("span", { class: "split-label" }, label), el("span", { class: "split-num" }, String(value)));
+  const split = (title, items) => el("div", { class: "split" },
+    el("h3", { class: "split-title" }, title),
+    el("ul", { class: "split-list" }, ...items.map(([label, value]) => part(label, value))));
+  const d = counts.direction || {};
+  const m = counts.mode || {};
+  const l = counts.load || {};
+  return el("section", { class: "totals-band", "aria-label": "Enquiry totals" },
+    el("div", { class: "count-tiles" },
+      tile("received", "Received", counts.received),
+      tile("pending", "Pending", counts.pending),
+      tile("quoted", "Quotes sent", counts.quoted),
+      tile("closed", "Closed without quotation", counts.closed)),
+    el("p", { class: "muted small count-note" },
+      "Received = Pending + Quotes sent + Closed, over every enquiry the desk has ever held. " +
+      "Air means no sea wording was recorded; LCL/FCL is counted for sea only."),
+    el("div", { class: "splits" },
+      split("Import / Export", [
+        ["Import", d.import || 0], ["Export", d.export || 0],
+        ["Domestic", d.domestic || 0], ["Not determined", d.undetermined || 0]]),
+      split("Sea / Air", [["Sea", m.sea || 0], ["Air", m.air || 0]]),
+      split("LCL / FCL (sea)", [
+        ["LCL", l.lcl || 0], ["FCL", l.fcl || 0], ["Not stated", l.undetermined || 0]])));
+}
+
+const DIRECTION_LABEL = { import: "Import", export: "Export", domestic: "Domestic" };
+
+/* Direction, mode and (sea only) load as small tags on a request card. */
+function profileTags(profile) {
+  if (!profile) return null;
+  const tag = (text, kind) => el("span", { class: `profile-tag profile-${kind}` }, text);
+  const tags = [
+    tag(DIRECTION_LABEL[profile.direction] || "Direction not determined",
+      profile.direction || "unknown"),
+    tag(profile.mode === "sea" ? "Sea" : "Air", profile.mode === "sea" ? "sea" : "air"),
+  ];
+  if (profile.mode === "sea") {
+    tags.push(tag(profile.load ? profile.load.toUpperCase() : "LCL/FCL not stated", "load"));
+  }
+  return el("p", { class: "profile-tags" }, ...tags);
 }
 
 /* The system-wide automation pause, as the operator sees and works it.
@@ -607,14 +984,6 @@ function mailboxDownBanner(poll) {
 
 /* History, folded by default and kept the way the operator left it: the fold is
    rebuilt on every state change, so its open state lives in `ui`, not the DOM. */
-function historyBand(history) {
-  const fold = el("details", { class: "history-band", open: ui.historyOpen ? "" : null },
-    el("summary", { class: "group-head" }, `History (${history.length})`),
-    el("div", { class: "request-list" }, ...history.map(requestCard)));
-  if (ui.historyOpen) fold.open = true;
-  fold.addEventListener("toggle", () => { ui.historyOpen = Boolean(fold.open); });
-  return fold;
-}
 
 /* The operator's next move on a request, from facts the summary already
    carries — first match wins, in this order. `action` is something the
@@ -656,10 +1025,13 @@ function manualReviewSummary(notes) {
   return `Handed to a person — ${notes[0]}${more}`;
 }
 
-function requestCard(request) {
+function requestCard(request, archived) {
   /* Non-breaking inside the timestamp: on a narrow card the line may wrap
-     between the reference and the time, never through "10:52 PM IST". */
-  const received = (fmtStamp(request.received_at) || "").replace(/ /g, "\u00A0") || null;
+     between the reference and the time, never through "10:52 PM IST". A
+     request restored from the store has no live email, so its first-seen
+     time (the earliest audit entry) stands in; neither is ever invented. */
+  const received = (fmtStamp(request.received_at || request.first_seen_at) || "")
+    .replace(/ /g, "\u00A0") || null;
   const muted = !request.is_enquiry;
   return el("article", { class: `card request-card${muted ? " request-muted" : ""}` },
     el("div", { class: "card-body" },
@@ -672,13 +1044,18 @@ function requestCard(request) {
             [request.request_id, received].filter(Boolean).join("  ·  ")),
           el("h2", { class: "request-title" }, request.headline),
           request.lane ? el("p", { class: "route" }, request.lane) : null,
+          profileTags(request.profile),
           el("p", { class: "muted small" },
-            [request.weight, request.client_address].filter(Boolean).join(" · "))),
+            [request.weight, request.client_address].filter(Boolean).join(" · ")),
+          request.handled_by
+            ? el("p", { class: "muted small handled-by" }, `Handled by ${request.handled_by}`)
+            : null),
         el("div", { class: "request-side" },
           mailboxTag(request.account),
           pill(request.status.label, request.status.tone),
           button("Open request", "primary", () => {
             ui.selected = request.request_id;
+            ui.archived = Boolean(archived);
             ui.view = "detail";
             window.scrollTo(0, 0);
             refresh(true);
@@ -1965,6 +2342,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-back").addEventListener("click", () => {
     ui.view = "dashboard";
     ui.selected = null;
+    ui.archived = false;
     refresh(true);
   });
 
