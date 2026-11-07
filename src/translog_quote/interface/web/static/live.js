@@ -69,12 +69,14 @@ const ui = {
      by the Pending band and the Completed panel, so a click on Import shows
      the import requests in both, segregated as pending and completed. */
   filter: { direction: null, mode: null, load: null, outcome: null, handler: null },
+  /* Which facet columns show their zero rows too. */
+  facetsOpen: {},
   archive: {
     /* `text` is being typed; `query` is what was last searched for. A refresh
        the desk triggers on its own re-runs `query`, never a half-typed word. */
     text: "", query: "", period: "all",
-    items: [], groups: [], total: null, limit: 25,
-    loading: false, again: false, error: null, countsKey: null,
+    items: [], groups: [], total: null, page: 1,
+    loading: false, again: null, error: null, countsKey: null,
   },
 };
 
@@ -530,7 +532,7 @@ function renderDashboard() {
      (not only the ones listed below). Null on an older server or an empty desk. */
   const totals = deskCounts(snap.counts);
   /* The bar every list below answers to: a search, a period for Completed, and
-     one chip per bifurcation value and per outcome, each with its all-time
+     one row per bifurcation value, outcome and handler, each with its all-time
      count. Null, like the totals, on an older server without counts. */
   const bar = filterBar(snap.counts);
 
@@ -543,7 +545,7 @@ function renderDashboard() {
   const unanswered = ui.archive.total === null && !ui.archive.error;
   if (unanswered || countsKey !== ui.archive.countsKey) {
     ui.archive.countsKey = countsKey;
-    loadArchive(false, true);
+    loadArchive(ui.archive.page);
   }
 
   /* Only Translog quotation requests and replies to them reach here — unrelated
@@ -582,16 +584,18 @@ function renderDashboard() {
 
 /* ------------------------------------------------------------- filter bar */
 
-/* One bar, every list. A chip is one value of one bifurcation or one outcome;
-   at most one chip per group is on, groups combine. Every chip is always
-   there with its all-time count, zero included and muted, so the bar reads the
-   same each time the page is opened. */
-const DIRECTION_CHIPS = [
+/* One bar, every list. The bar is five fixed columns, one per question the
+   owner asks (direction, mode, load, outcome, who handled it), each a plain
+   list of rows with the all-time count on the right. A row is one value; at
+   most one row per column is on, columns combine. Every row is always there,
+   zero included and muted, so the bar reads the same each time the page is
+   opened. */
+const DIRECTION_FACETS = [
   ["import", "Import"], ["export", "Export"], ["domestic", "Domestic"],
-  ["undetermined", "Direction not determined"],
+  ["undetermined", "Not determined"],
 ];
-const MODE_CHIPS = [["sea", "Sea"], ["air", "Air"]];
-const LOAD_CHIPS = [["lcl", "LCL"], ["fcl", "FCL"], ["undetermined", "LCL/FCL not stated"]];
+const MODE_FACETS = [["sea", "Sea"], ["air", "Air"]];
+const LOAD_FACETS = [["lcl", "LCL"], ["fcl", "FCL"], ["undetermined", "Not stated"]];
 
 function isFiltering() {
   const f = ui.filter;
@@ -627,23 +631,36 @@ function applyFilter() {
      session (see watchForChanges). */
   ui.editing = false;
   render();
-  loadArchive(false);
+  loadArchive(1);
 }
 
-function chip(group, value, label, count) {
+function facet(group, value, label, count) {
   const on = ui.filter[group] === value;
   return el("button", {
     type: "button",
-    class: `chip${on ? " chip-on" : ""}${count ? "" : " chip-zero"}`,
+    class: `facet${on ? " facet-on" : ""}${count ? "" : " facet-zero"}`,
     "aria-pressed": on ? "true" : "false",
     onClick: () => { ui.filter[group] = on ? null : value; applyFilter(); },
-  }, label, el("span", { class: "chip-count" }, String(count || 0)));
+  }, el("span", { class: "facet-label" }, label), el("span", { class: "facet-count" }, String(count || 0)));
 }
 
-function chipRow(title, group, pairs, counts) {
-  return el("div", { class: "chip-row", role: "group", "aria-label": title },
-    el("span", { class: "chip-group-label" }, title),
-    ...pairs.map(([value, label]) => chip(group, value, label, (counts || {})[value] || 0)));
+/* Rows with a count, then one quiet link for the rows with none, so a column
+   is as long as the data and no longer. The link opens them in place; the
+   choice survives a redraw. A row that is on is always shown. */
+function facetGroup(title, group, pairs, counts) {
+  const count = (value) => (counts || {})[value] || 0;
+  const open = Boolean(ui.facetsOpen[group]);
+  const shown = pairs.filter(([value]) => open || count(value) || ui.filter[group] === value);
+  const hidden = pairs.length - shown.length;
+  return el("div", { class: "facet-group", role: "group", "aria-label": title },
+    el("h3", { class: "facet-title" }, title),
+    ...shown.map(([value, label]) => facet(group, value, label, count(value))),
+    hidden || open
+      ? el("button", {
+          type: "button", class: "facet-more",
+          onClick: () => { ui.facetsOpen[group] = !open; render(); },
+        }, open ? "Fewer" : `${hidden} more with none`)
+      : null);
 }
 
 function filterBar(counts) {
@@ -660,7 +677,7 @@ function filterBar(counts) {
   });
   const period = el("select", {
     class: "archive-select", "aria-label": "Period",
-    onChange: (event) => { a.period = event.target.value; loadArchive(false); },
+    onChange: (event) => { a.period = event.target.value; loadArchive(1); },
   }, ...ARCHIVE_PERIODS.map(([value, label]) =>
     el("option", { value, selected: value === a.period ? "" : null }, label)));
   const go = button("Search", "primary", () => { a.query = a.text; applyFilter(); });
@@ -674,21 +691,22 @@ function filterBar(counts) {
     : null;
   const labels = counts.outcome_labels || {};
   const outcomePairs = Object.keys(labels).map((key) => [key, labels[key]]);
-  /* One chip per person who has handled an enquiry, by the name they signed
+  /* One row per person who has handled an enquiry, by the name they signed
      with, so the owner reads the workload and can filter to one person. */
   const handlers = Object.keys(counts.handler || {}).sort().map((name) => [name, name]);
-  const handlerRow = handlers.length
-    ? chipRow("Handled by", "handler", handlers, counts.handler)
-    : el("div", { class: "chip-row", role: "group", "aria-label": "Handled by" },
-        el("span", { class: "chip-group-label" }, "Handled by"),
-        el("span", { class: "muted small" }, "Nobody has handled a request yet"));
+  const handlerGroup = handlers.length
+    ? facetGroup("Handled by", "handler", handlers, counts.handler)
+    : el("div", { class: "facet-group", role: "group", "aria-label": "Handled by" },
+        el("h3", { class: "facet-title" }, "Handled by"),
+        el("p", { class: "muted small" }, "Nobody yet"));
   return el("section", { class: "filter-bar", "aria-label": "Filters" },
     el("div", { class: "archive-controls" }, search, period, go, clear),
-    chipRow("Import / Export", "direction", DIRECTION_CHIPS, counts.direction),
-    chipRow("Sea / Air", "mode", MODE_CHIPS, counts.mode),
-    chipRow("LCL / FCL", "load", LOAD_CHIPS, counts.load),
-    chipRow("Outcome", "outcome", outcomePairs, counts.outcome),
-    handlerRow);
+    el("div", { class: "facets" },
+      facetGroup("Import / Export", "direction", DIRECTION_FACETS, counts.direction),
+      facetGroup("Sea / Air", "mode", MODE_FACETS, counts.mode),
+      facetGroup("LCL / FCL", "load", LOAD_FACETS, counts.load),
+      facetGroup("Outcome", "outcome", outcomePairs, counts.outcome),
+      handlerGroup));
 }
 
 /* Every pending request is in exactly one of these, by whose move it is. The
@@ -745,23 +763,26 @@ function archiveSince(period) {
 let archiveResultsNode = null;
 let archiveCountNode = null;
 
-/* `more` loads the next page under what is shown; `refresh` re-runs the last
-   search for as many rows as are shown, so a settle the desk noticed does not
-   fold a list the operator was reading back to its first page. */
-async function loadArchive(more, refresh) {
+/* Completed is read five at a time, newest first, with a pager: the whole
+   match is counted, one page of it is shown. Asking for a page while one is
+   loading runs it after, not never; a page past the end (something left the
+   list) steps back to the last one. */
+const ARCHIVE_PAGE_SIZE = 5;
+
+async function loadArchive(page) {
   const a = ui.archive;
+  const wanted = Math.max(1, page || 1);
   if (a.loading) {
-    /* One search at a time; one asked meanwhile runs after, not never. */
-    a.again = true;
+    a.again = wanted;
     return;
   }
-  const offset = more ? a.items.length : 0;
-  const limit = refresh ? Math.min(100, Math.max(a.items.length, a.limit)) : a.limit;
   a.loading = true;
   a.error = null;
   renderArchiveResults();
   const f = ui.filter;
-  const params = ["stage=completed", `offset=${offset}`, `limit=${limit}`];
+  const params = [
+    "stage=completed", `offset=${(wanted - 1) * ARCHIVE_PAGE_SIZE}`, `limit=${ARCHIVE_PAGE_SIZE}`,
+  ];
   for (const group of ["direction", "mode", "load", "outcome", "handler"]) {
     if (f[group]) params.push(`${group}=${encodeURIComponent(f[group])}`);
   }
@@ -779,58 +800,70 @@ async function loadArchive(more, refresh) {
     if (!response.ok) {
       a.error = payload.error || `Search failed (HTTP ${response.status})`;
     } else {
-      const items = Array.isArray(payload.items) ? payload.items : [];
-      a.items = more ? a.items.concat(items) : items;
+      a.items = Array.isArray(payload.items) ? payload.items : [];
       a.groups = Array.isArray(payload.groups) ? payload.groups : [];
-      a.total = typeof payload.total === "number" ? payload.total : items.length;
+      a.total = typeof payload.total === "number" ? payload.total : a.items.length;
+      a.page = wanted;
     }
   } catch (err) {
     a.error = "The Quotation Desk server did not respond. Try the search again.";
   }
   a.loading = false;
   if (a.again) {
-    a.again = false;
-    await loadArchive(false);
+    const next = a.again;
+    a.again = null;
+    await loadArchive(next);
+    return;
+  }
+  const pages = Math.max(1, Math.ceil((a.total || 0) / ARCHIVE_PAGE_SIZE));
+  if (!a.items.length && a.total > 0 && a.page > pages) {
+    await loadArchive(pages);
     return;
   }
   renderArchiveResults();
 }
 
-/* The results, segregated by how each request ended: one group per outcome
-   the server counted, in its order, each headed with its total over the whole
-   match. The rows under a heading are the ones loaded so far; a group whose
-   rows are all further back says so instead of looking empty. */
+/* How the matching requests ended, one line: each outcome with its count over
+   the whole match. Clicking one is the Outcome filter, the same as the bar. */
+function outcomeSummary() {
+  const groups = ui.archive.groups.filter((group) => group.total);
+  if (!groups.length) return null;
+  return el("p", { class: "outcome-summary", role: "group", "aria-label": "By outcome" },
+    ...groups.map((group) => {
+      const on = ui.filter.outcome === group.key;
+      return el("button", {
+        type: "button", class: `outcome-link${on ? " outcome-on" : ""}`,
+        "aria-pressed": on ? "true" : "false",
+        onClick: () => { ui.filter.outcome = on ? null : group.key; applyFilter(); },
+      }, group.label, el("span", { class: "outcome-count" }, String(group.total)));
+    }));
+}
+
+function pager() {
+  const a = ui.archive;
+  const pages = Math.max(1, Math.ceil(a.total / ARCHIVE_PAGE_SIZE));
+  const first = (a.page - 1) * ARCHIVE_PAGE_SIZE + 1;
+  const last = Math.min(a.total, a.page * ARCHIVE_PAGE_SIZE);
+  return el("nav", { class: "pager", "aria-label": "Completed pages" },
+    button("Previous", "secondary", () => loadArchive(a.page - 1), a.page <= 1),
+    el("span", { class: "pager-status muted small" }, `${first}–${last} of ${a.total} · Page ${a.page} of ${pages}`),
+    button("Next", "secondary", () => loadArchive(a.page + 1), a.page >= pages));
+}
+
 function archiveResults() {
   const a = ui.archive;
   const nodes = [];
   if (a.error) nodes.push(el("p", { class: "banner banner-red", role: "alert" }, `⚠ ${a.error}`));
-  if (a.loading) nodes.push(el("p", { class: "muted small" }, "Searching…"));
-  else if (a.total === 0) {
+  if (a.loading && !a.items.length) nodes.push(el("p", { class: "muted small" }, "Searching…"));
+  const summary = outcomeSummary();
+  if (summary) nodes.push(summary);
+  if (!a.loading && a.total === 0) {
     nodes.push(el("p", { class: "muted small" }, "No completed request matches. Try a wider period, fewer words or fewer filters."));
   }
-  const byOutcome = {};
-  a.items.forEach((r) => {
-    const key = (r.outcome && r.outcome.key) || "in_progress";
-    (byOutcome[key] = byOutcome[key] || []).push(r);
-  });
-  a.groups.forEach((group) => {
-    const rows = byOutcome[group.key] || [];
-    let body = null;
-    if (rows.length) body = el("div", { class: "request-list" }, ...rows.map((r) => requestCard(r, r.archived)));
-    else if (group.total) {
-      body = el("p", { class: "muted small" },
-        "Further back than the requests loaded so far — use Show more, or pick this outcome in the bar.");
-    }
-    nodes.push(el("section", { class: `outcome-group${group.total ? "" : " outcome-empty"}`, "aria-label": group.label },
-      el("h3", { class: "outcome-head" },
-        group.label, el("span", { class: "outcome-count" }, String(group.total))),
-      body));
-  });
-  if (!a.loading && a.total !== null && a.items.length < a.total) {
-    nodes.push(el("div", { class: "archive-more" },
-      el("span", { class: "muted small" }, `Showing the newest ${a.items.length} of ${a.total}.`),
-      button("Show more", "secondary", () => loadArchive(true))));
+  if (a.items.length) {
+    nodes.push(el("div", { class: "request-list" }, ...a.items.map((r) => requestCard(r, r.archived))));
   }
+  if (a.total > ARCHIVE_PAGE_SIZE) nodes.push(pager());
   return nodes;
 }
 
@@ -851,9 +884,6 @@ function archivePanel() {
     el("div", { class: "active-head" },
       el("h2", { class: "archive-head" }, "Completed"),
       archiveCountNode),
-    el("p", { class: "muted small archive-note" },
-      "Every request the desk has held stays on record, however old, grouped by how it ended. " +
-      "The bar above filters this list and Pending alike."),
     archiveResultsNode);
 }
 
@@ -871,14 +901,6 @@ function deskCounts(counts) {
   const tile = (key, label, value) => el("div", { class: `count-tile count-${key}` },
     el("span", { class: "count-num" }, String(value)),
     el("span", { class: "count-label" }, label));
-  const part = (label, value) => el("li", { class: "split-item" },
-    el("span", { class: "split-label" }, label), el("span", { class: "split-num" }, String(value)));
-  const split = (title, items) => el("div", { class: "split" },
-    el("h3", { class: "split-title" }, title),
-    el("ul", { class: "split-list" }, ...items.map(([label, value]) => part(label, value))));
-  const d = counts.direction || {};
-  const m = counts.mode || {};
-  const l = counts.load || {};
   return el("section", { class: "totals-band", "aria-label": "Enquiry totals" },
     el("div", { class: "count-tiles" },
       tile("received", "Received", counts.received),
@@ -886,15 +908,7 @@ function deskCounts(counts) {
       tile("quoted", "Quotes sent", counts.quoted),
       tile("closed", "Closed without quotation", counts.closed)),
     el("p", { class: "muted small count-note" },
-      "Received = Pending + Quotes sent + Closed, over every enquiry the desk has ever held. " +
-      "Air means no sea wording was recorded; LCL/FCL is counted for sea only."),
-    el("div", { class: "splits" },
-      split("Import / Export", [
-        ["Import", d.import || 0], ["Export", d.export || 0],
-        ["Domestic", d.domestic || 0], ["Not determined", d.undetermined || 0]]),
-      split("Sea / Air", [["Sea", m.sea || 0], ["Air", m.air || 0]]),
-      split("LCL / FCL (sea)", [
-        ["LCL", l.lcl || 0], ["FCL", l.fcl || 0], ["Not stated", l.undetermined || 0]])));
+      "Received = Pending + Quotes sent + Closed, over every enquiry the desk has ever held."));
 }
 
 const DIRECTION_LABEL = { import: "Import", export: "Export", domestic: "Domestic" };
