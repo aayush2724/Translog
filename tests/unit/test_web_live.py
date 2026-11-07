@@ -327,6 +327,64 @@ def test_a_decision_cannot_be_recorded_anonymously(
     assert len(to_client(sink)) == 1
 
 
+@pytest.mark.parametrize("choice", ["approve", "decline"])
+def test_a_decision_is_not_stuck_after_the_review_email_fails_to_send(
+    after_reply: LiveSession,
+    sink: CollectingEmailSink,
+    monkeypatch: pytest.MonkeyPatch,
+    choice: str,
+) -> None:
+    from translog_quote.errors import PermanentFailure
+
+    request_id = only_request(after_reply).request_id  # type: ignore[attr-defined]
+    real_send = sink.send
+    calls = {"n": 0}
+
+    def send_fails_once(message: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermanentFailure("Gmail send token revoked (invalid_grant)")
+        real_send(message)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sink, "send", send_fails_once)
+
+    with pytest.raises(PermanentFailure, match="invalid_grant"):
+        after_reply.decide(request_id, choice=choice, by=APPROVER)
+
+    # Not "A decision is already waiting to be applied": the retry goes through.
+    request = after_reply.decide(request_id, choice=choice, by=APPROVER)
+    assert request.quotation_sent is (choice == "approve")
+
+
+def test_a_failed_client_send_neither_sticks_the_gate_nor_sends_twice(
+    after_reply: LiveSession, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from translog_quote.errors import IllegalTransition, PermanentFailure
+
+    request_id = only_request(after_reply).request_id  # type: ignore[attr-defined]
+    real_send = sink.send
+    calls = {"n": 0}
+
+    def client_send_fails(message: object) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:  # the review email goes, the client quotation does not
+            raise PermanentFailure("Gmail send token revoked (invalid_grant)")
+        real_send(message)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sink, "send", client_send_fails)
+
+    with pytest.raises(PermanentFailure, match="invalid_grant"):
+        after_reply.decide(request_id, choice="approve", by=APPROVER)
+    sent_after_failure = len(sink.sent)
+
+    # The stage's own ledger refuses the retry before it can send anything,
+    # and the gate is free rather than holding the retry's decision.
+    with pytest.raises(IllegalTransition, match="already been decided"):
+        after_reply.decide(request_id, choice="approve", by=APPROVER)
+    assert len(sink.sent) == sent_after_failure
+    assert after_reply._gate.has_decision is False  # type: ignore[attr-defined]
+
+
 def test_a_request_cannot_be_decided_twice(
     after_reply: LiveSession, sink: CollectingEmailSink
 ) -> None:
