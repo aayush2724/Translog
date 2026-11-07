@@ -1059,6 +1059,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         except AdminRefused as exc:
             self._send_json({"error": str(exc)}, status=409)
         except TranslogError as exc:
+            _log.warning("Admin action %s failed: %s", name, exc, exc_info=True)
             self._send_json({"error": type(exc).__name__}, status=500)
         except Exception as exc:  # noqa: BLE001 - the boundary of the process
             _log.exception("Unhandled failure in admin action %s", name)
@@ -1104,6 +1105,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         except TranslogError as exc:
             # The class of failure, never its contents: adapter messages can
             # carry provider detail that does not belong in a browser.
+            #
+            # Logged in full with its traceback, though: the browser sees only
+            # the class name, so without this a 500 on approve left nothing to
+            # say whether the send token, the rate or the draft was at fault.
+            _log.warning("Live action %s failed: %s", name, exc, exc_info=True)
             self._send_json({"error": type(exc).__name__}, status=500)
         except Exception as exc:  # noqa: BLE001 - the boundary of the process
             # Not every failure below is a TranslogError — `NotADecision` and
