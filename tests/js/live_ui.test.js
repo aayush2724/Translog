@@ -2519,6 +2519,24 @@ checkAsync("an Enter search does not hold the automatic refresh, and the Complet
   eq(holder.find((n) => n.className === "active-count archive-count").textContent, "2", "the heading follows the new search");
 });
 
+check("while Completed is answering it says so and dims the previous rows; a desk with nothing pending shows 0, not 0 of 0", () => {
+  const t = load(() => new Promise(() => {}), { archive: true });
+  t.ui.snap = snapshotWith([], { active: true, following: 0 });
+  t.ui.snap.counts = totals();
+  t.ui.archive.items = [request({ request_id: "R-OLD", archived: true })];
+  t.ui.archive.groups = [{ key: "quotation_sent", label: "Quotation sent", total: 1 }];
+  t.ui.archive.total = 1;
+  t.ui.filter.direction = "import";
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  eq(activeCount(holder), "0", "nothing pending at all reads as 0, even under a filter");
+  t.loadArchive(1);
+  const results = holder.find((n) => /^archive-results/.test(n.className || ""));
+  eq(results.className, "archive-results is-updating", "the results are marked as updating while the answer is awaited");
+  eq(/Updating…/.test(results.textContent), true, "and say so");
+  eq(/R-OLD/.test(results.textContent), true, "with the previous rows still there, dimmed");
+});
+
 check("a request opened from the desk is never marked archived", () => {
   const t = load();
   t.ui.snap = snapshotWith([request({ request_id: "R-LIVE" })], { active: true, following: 1 });

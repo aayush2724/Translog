@@ -1008,17 +1008,22 @@ def test_the_timeline_completes_once_the_quotation_is_sent(
     assert rows["quotation_sent"]["at"]
 
 
-def test_a_decline_leaves_the_quotation_row_unreached(after_reply: LiveSession) -> None:
+def test_a_decline_ends_the_timeline_with_the_decline(after_reply: LiveSession) -> None:
+    """The quotation step will never happen after a decline, so it is not shown
+    as pending: the timeline ends with how the request ended."""
     after_reply.decide(
         only_request(after_reply).request_id,
         choice="decline",
         by=APPROVER,  # type: ignore[attr-defined]
     )
 
-    rows = {row["key"]: row for row in timeline_of(after_reply)}
-    assert rows["approval_decided"]["state"] == "done"
-    assert rows["quotation_sent"]["state"] != "done"
-    assert rows["quotation_sent"]["at"] is None
+    rows = timeline_of(after_reply)
+    by_key = {row["key"]: row for row in rows}
+    assert by_key["approval_decided"]["state"] == "done"
+    assert "quotation_sent" not in by_key
+    assert rows[-1]["key"] == "ended"
+    assert rows[-1]["label"] == "Declined on the desk, not sent"
+    assert rows[-1]["at"] is not None
 
 
 def test_the_timeline_survives_a_restart(settings: Settings, sink: CollectingEmailSink) -> None:
@@ -2632,3 +2637,18 @@ def test_every_state_has_one_outcome_the_archive_groups_it_under() -> None:
         "Sent for manual review",
         "Declined on the desk, not sent",
     }
+
+
+def test_a_completed_request_timeline_ends_with_how_it_ended(after_reply: LiveSession) -> None:
+    """A declined request used to end "Quotation sent · Pending" — a step that
+    will never happen. It ends with the outcome, at the moment it settled, and
+    nothing after it reads as still owed."""
+    request_id = next(iter(after_reply.requests))
+    after_reply.decide(request_id, choice="decline", by=APPROVER, reason="price")
+    request = after_reply.requests[request_id]
+
+    rows = live_serialize.timeline_json(request, after_reply.audit.events)
+    assert rows[-1]["label"] == "Declined on the desk, not sent"
+    assert rows[-1]["state"] == "done"
+    assert rows[-1]["at"] == request.settled_at.isoformat()  # type: ignore[union-attr]
+    assert all(row["state"] == "done" for row in rows)

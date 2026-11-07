@@ -1070,3 +1070,42 @@ h1 { font-size: 1.3rem; font-weight: 600; }
 .outcome-on { color: var(--wc-accent-deep); border-bottom-color: var(--wc-accent); font-weight: 700; }
 .pager { display: flex; align-items: center; justify-content: space-between; gap: 0.8rem; margin-top: 1rem; }
 .pager-status { font-variant-numeric: tabular-nums; }
+
+/* --- a little colour per section, all of it quiet ---------------------------- */
+
+/* Tiles: a wash in the tile's own meaning (amber = waiting, green = sent). */
+.count-received { background: #f4f6fb; border-color: #e3e8f2; }
+.count-pending { background: #fff8e8; border-color: #f6e7c3; }
+.count-quoted { background: #eef8f1; border-color: #d3ecdb; }
+.count-closed { background: #f6f6f8; border-color: #e6e6ec; }
+
+/* The bar: the faintest lavender, so it reads as controls, not content. */
+.filter-bar { background: #fbfaff; border-color: #ebe6f9; }
+.facet-title { color: #8b84a8; border-bottom-color: #ebe6f9; }
+
+/* Pending: the accent it already has, plus one colour per group — amber for
+   the operator's own list, blue for the client, slate for the desk. */
+.active-band { background: #fdfcff; }
+.pending-sub-head { border-left: 3px solid #cbd5e1; padding-left: 0.5rem; }
+.pending-you .pending-sub-head { border-left-color: #f59e0b; color: #92400e; }
+.pending-client .pending-sub-head { border-left-color: #60a5fa; color: #1e40af; }
+.pending-desk .pending-sub-head { border-left-color: #94a3b8; color: #475569; }
+.pending-you .outcome-count { background: #fef3c7; color: #92400e; }
+.pending-client .outcome-count { background: #dbeafe; color: #1e40af; }
+.pending-empty .pending-sub-head { color: #8a93a5; border-left-color: #e2e8f0; }
+
+/* Completed: a cool slate-teal edge against Pending's violet, and the outcome
+   line tinted by what each outcome means. */
+.archive-band { background: #fbfdfe; border-left-color: #6b9bb0; }
+.archive-count { background: #6b9bb0; }
+.outcome-quotation_sent .outcome-count, .outcome-accepted .outcome-count { background: #e3f2e8; color: #1d6b3a; }
+.outcome-manual_review .outcome-count { background: #fef3c7; color: #92400e; }
+.outcome-declined .outcome-count, .outcome-client_declined .outcome-count, .outcome-failed .outcome-count { background: #fbe9ea; color: #9f2a2a; }
+.outcome-no_rates .outcome-count { background: #e8edf2; color: #475569; }
+.outcome-in_progress .outcome-count { background: var(--wc-accent-soft); color: var(--wc-accent-deep); }
+
+/* While Completed is answering, what is shown is the previous answer. */
+.is-updating .request-list,
+.is-updating .pager,
+.is-updating .outcome-summary { opacity: 0.45; transition: opacity 0.2s; }
+.archive-updating { margin: 0 0 0.6rem; }

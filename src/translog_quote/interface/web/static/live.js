@@ -573,7 +573,7 @@ function renderDashboard() {
     el("div", { class: "active-head" },
       el("h2", { class: "group-head" }, "Pending"),
       el("span", { class: "active-count" },
-        filtering ? `${shown.length} of ${enquiries.length}` : String(enquiries.length)),
+        filtering && enquiries.length ? `${shown.length} of ${enquiries.length}` : String(enquiries.length)),
       attention
         ? el("span", { class: "active-attention" }, `${attention} waiting on you`)
         : null),
@@ -728,7 +728,7 @@ function pendingGroups(rows) {
   const by = { you: [], client: [], desk: [] };
   rows.forEach((row) => by[pendingGroup(row)].push(row));
   return PENDING_GROUPS.map(([key, label]) =>
-    el("section", { class: `pending-group${by[key].length ? "" : " pending-empty"}`, "aria-label": label },
+    el("section", { class: `pending-group pending-${key}${by[key].length ? "" : " pending-empty"}`, "aria-label": label },
       el("h3", { class: "pending-sub-head" }, label, el("span", { class: "outcome-count" }, String(by[key].length))),
       by[key].length ? el("div", { class: "request-list" }, ...by[key].map((r) => requestCard(r))) : null));
 }
@@ -832,7 +832,7 @@ function outcomeSummary() {
     ...groups.map((group) => {
       const on = ui.filter.outcome === group.key;
       return el("button", {
-        type: "button", class: `outcome-link${on ? " outcome-on" : ""}`,
+        type: "button", class: `outcome-link outcome-${group.key}${on ? " outcome-on" : ""}`,
         "aria-pressed": on ? "true" : "false",
         onClick: () => { ui.filter.outcome = on ? null : group.key; applyFilter(); },
       }, group.label, el("span", { class: "outcome-count" }, String(group.total)));
@@ -854,7 +854,10 @@ function archiveResults() {
   const a = ui.archive;
   const nodes = [];
   if (a.error) nodes.push(el("p", { class: "banner banner-red", role: "alert" }, `⚠ ${a.error}`));
-  if (a.loading && !a.items.length) nodes.push(el("p", { class: "muted small" }, "Searching…"));
+  /* Said while a load is in flight, with the rows dimmed underneath: an
+     answer can wait a few seconds behind the mailbox poll, and a list that
+     looks current while the filter above has already changed misleads. */
+  if (a.loading) nodes.push(el("p", { class: "muted small archive-updating" }, a.items.length ? "Updating…" : "Searching…"));
   const summary = outcomeSummary();
   if (summary) nodes.push(summary);
   if (!a.loading && a.total === 0) {
@@ -873,12 +876,15 @@ function archiveCount() {
 }
 
 function renderArchiveResults() {
-  if (archiveResultsNode) archiveResultsNode.replaceChildren(...archiveResults());
+  if (archiveResultsNode) {
+    archiveResultsNode.replaceChildren(...archiveResults());
+    archiveResultsNode.className = `archive-results${ui.archive.loading ? " is-updating" : ""}`;
+  }
   if (archiveCountNode) archiveCountNode.textContent = archiveCount();
 }
 
 function archivePanel() {
-  archiveResultsNode = el("div", { class: "archive-results" }, ...archiveResults());
+  archiveResultsNode = el("div", { class: `archive-results${ui.archive.loading ? " is-updating" : ""}` }, ...archiveResults());
   archiveCountNode = el("span", { class: "active-count archive-count" }, archiveCount());
   return el("section", { class: "archive-band", "aria-label": "Completed requests" },
     el("div", { class: "active-head" },

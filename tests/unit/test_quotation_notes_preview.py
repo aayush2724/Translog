@@ -140,8 +140,7 @@ def test_a_decline_ignores_the_notes_and_sends_nothing(
 # --- the edited email -------------------------------------------------------------
 
 EDITED = (
-    "Dear Priya,\n\nOur rate for your 4 cartons is Rs 18,499 all in.\n\n"
-    "Kind regards,\nTranslog"
+    "Dear Priya,\n\nOur rate for your 4 cartons is Rs 18,499 all in.\n\n" "Kind regards,\nTranslog"
 )
 
 
@@ -340,5 +339,10 @@ def test_the_payload_and_review_email_show_arrival_and_per_kg(
 def test_a_request_with_no_subject_is_named_so() -> None:
     from types import SimpleNamespace
 
-    request = SimpleNamespace(subject="", request_id="account-a:R-GMAIL-9c8378463d")
+    bare = SimpleNamespace(origin=None, destination=None)
+    request = SimpleNamespace(subject="", request_id="account-a:R-GMAIL-9c8378463d", record=bare)
     assert live_serialize._headline(request) == "(no subject) · R-GMAIL-9c8378463d"  # type: ignore[arg-type]
+    # With a lane, the lane names it: the reference is already on the line above.
+    laned = SimpleNamespace(origin="Mumbai (BOM)", destination="Dubai (DXB)")
+    request = SimpleNamespace(subject="", request_id="account-a:R-GMAIL-9c8378463d", record=laned)
+    assert live_serialize._headline(request) == "Mumbai (BOM) → Dubai (DXB)"  # type: ignore[arg-type]
