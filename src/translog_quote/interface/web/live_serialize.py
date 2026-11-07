@@ -711,6 +711,27 @@ def timeline_json(request: LiveRequest, events: list[AuditEvent]) -> list[Json]:
                 "waiting_on": None if notified else "operator",
             }
         )
+    if stage_of(request) == "completed":
+        # A declined or failed request: nothing further will happen, so the
+        # first step still owed becomes the end — how the request actually
+        # ended, at the moment it settled — and the steps after it are dropped
+        # rather than left reading as pending. The endings written above
+        # (resolved, no rates) are already complete and are left alone.
+        for index, row in enumerate(rows):
+            if row["state"] != "done":
+                ended = _settled_at(request)
+                row.update(
+                    {
+                        "key": "ended",
+                        "label": outcome_of(request)[1],
+                        "state": "done",
+                        "at": ended.isoformat() if ended is not None else None,
+                        "note": None,
+                        "waiting_on": None,
+                    }
+                )
+                del rows[index + 1 :]
+                break
     return rows
 
 
@@ -744,8 +765,19 @@ def _headline(request: LiveRequest) -> str:
     while subject.lower().startswith("re:"):
         subject = subject[3:].strip()
     head, separator, _ = subject.partition(" - ")
-    # No subject at all: say so, with the short id so the card stays identifiable.
-    return (head if separator else subject) or f"(no subject) · {request.request_id.split(':')[-1]}"
+    headline = head if separator else subject
+    if headline:
+        return headline
+    # No subject: the lane names the request better than its reference does;
+    # the reference stays on the line above. Only with no lane either does the
+    # card say so, with the short id so it stays identifiable.
+    record = getattr(request, "record", None)
+    lane = " → ".join(
+        part
+        for part in (getattr(record, "origin", None), getattr(record, "destination", None))
+        if part
+    )
+    return lane or f"(no subject) · {request.request_id.split(':')[-1]}"
 
 
 #: States a demonstration request is still "new" in: nothing has been sent for
