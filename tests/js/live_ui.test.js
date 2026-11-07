@@ -2096,8 +2096,9 @@ check("the dashboard shows Enquiries received / pending / quoted and the bifurca
   eq(num("Quotes sent"), "2", "quoted");
   eq(num("Closed without quotation"), "1", "the fourth tile, so the four add up");
   eq(/Received = Pending \+ Quotes sent \+ Closed/.test(text), true, "and the rule is written under them");
-  for (const word of ["Import / Export", "Sea / Air", "LCL / FCL", "Not determined", "Domestic"]) {
-    eq(text.includes(word), true, `${word} is shown`);
+  eq(holder.findAll((n) => n.className === "split").length, 0, "the bifurcation is not repeated under the tiles: the bar carries it");
+  for (const word of ["Import / Export", "Sea / Air", "LCL / FCL", "Not determined"]) {
+    eq(text.includes(word), true, `${word} is on the bar`);
   }
   eq(bandHeadings(holder).length, 1, "the totals add no band heading: still only Active");
 });
@@ -2323,14 +2324,13 @@ check("Completed is open on an empty desk, boxed, and searches by itself", () =>
   eq(urls.length, 2, "moved desk totals — something ended — search again");
 });
 
-checkAsync("a search sends the words, period and outcome, and lists what came back under how it ended", async () => {
+checkAsync("a search sends the words, period and outcome; Completed shows an outcome line and five a page with a pager", async () => {
   const urls = [];
   const answer = {
-    total: 3, offset: 0, limit: 25,
+    total: 7, offset: 0, limit: 5,
     groups: [
-      { key: "quotation_sent", label: "Quotation sent", total: 1 },
-      { key: "manual_review", label: "Sent for manual review", total: 1 },
-      { key: "declined", label: "Declined on the desk, not sent", total: 1 },
+      { key: "quotation_sent", label: "Quotation sent", total: 4 },
+      { key: "manual_review", label: "Sent for manual review", total: 3 },
       { key: "failed", label: "Failed", total: 0 },
     ],
     items: [
@@ -2348,6 +2348,7 @@ checkAsync("a search sends the words, period and outcome, and lists what came ba
   t.renderDashboard();
   await new Promise((resolve) => setTimeout(resolve, 0));
   eq(urls.length, 1, "the first search ran by itself");
+  eq(/offset=0&limit=5/.test(urls[0]), true, "five a page, from the first");
   const holder = t.holderFor("dashboard-list");
   const search = holder.find((n) => n.className === "archive-search");
   search.fire("input", { target: { value: "  Mumbai " } });
@@ -2362,42 +2363,40 @@ checkAsync("a search sends the words, period and outcome, and lists what came ba
   eq(/outcome=quotation_sent/.test(urls[1]), true, "the outcome");
   eq(/since=\d{4}-\d{2}-\d{2}/.test(urls[1]), true, "the period as a calendar day");
   const panel = holder.find((n) => n.className === "archive-band");
-  const heads = panel.findAll((n) => n.className === "outcome-head").map((n) => n.textContent);
-  eq(JSON.stringify(heads),
-    JSON.stringify(["Quotation sent1", "Sent for manual review1", "Declined on the desk, not sent1", "Failed0"]),
-    "one heading per outcome with its count, in the server's order, an empty one included");
-  const quoted = panel.find((n) => n.attrs["aria-label"] === "Quotation sent");
-  eq(/R-OLD/.test(quoted.textContent), true, "the quoted request sits under Quotation sent");
-  eq(/Handled by Priya/.test(quoted.textContent), true, "and says who handled it");
-  eq(/R-MAN/.test(quoted.textContent), false, "and not under another heading");
-  const declined = panel.find((n) => n.attrs["aria-label"] === "Declined on the desk, not sent");
-  eq(/Further back/.test(declined.textContent), true, "a counted outcome with no loaded row says where its rows are");
+  const links = panel.findAll((n) => /^outcome-link/.test(n.className || "")).map((n) => n.textContent);
+  eq(JSON.stringify(links), JSON.stringify(["Quotation sent4", "Sent for manual review3"]),
+    "one line of outcomes with counts over the whole match; an outcome with none is not listed");
+  eq(panel.find((n) => /outcome-on/.test(n.className || "")).textContent, "Quotation sent4", "the filtered outcome reads as on");
+  eq(/R-OLD/.test(panel.textContent) && /R-MAN/.test(panel.textContent), true, "the page's rows are listed");
+  eq(/Handled by Priya/.test(panel.textContent), true, "and say who handled them");
   eq(/2025/.test(panel.textContent), true, "a request with no live email is dated from when it was first seen");
-  eq(/Showing the newest 2 of 3/.test(panel.textContent), true, "the total is stated");
-  const more = panel.find((n) => isButton(n) && n.textContent === "Show more");
-  eq(Boolean(more), true, "more can be loaded");
-  more.fire("click");
-  eq(/offset=2/.test(urls[2]), true, "the next page starts after the rows shown");
-  const chips = holder.findAll((n) => /^chip/.test(n.className || ""));
-  const on = chips.filter((n) => /chip-on/.test(n.className)).map((n) => n.textContent);
-  eq(JSON.stringify(on), JSON.stringify(["Quotation sent2"]), "the bar shows the outcome chip as on, with its all-time count");
+  eq(/1–5 of 7 · Page 1 of 2/.test(panel.textContent), true, "the pager states the page");
+  const prev = panel.find((n) => isButton(n) && n.textContent === "Previous");
+  eq(prev.disabled, true, "no page before the first");
+  const next = panel.find((n) => isButton(n) && n.textContent === "Next");
+  next.fire("click");
+  eq(/offset=5&limit=5/.test(urls[2]), true, "Next asks for the second page");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  eq(/Page 2 of 2/.test(holder.find((n) => n.className === "archive-band").textContent), true, "and the pager follows");
 });
 
-check("every chip is always on the bar with its count, zero ones muted, and the search covers who handled it", () => {
+check("each facet column lists the rows with a count, folds the rest behind one link, and the search covers who handled it", () => {
   const t = load();
   t.ui.snap = snapshotWith([request({ handled_by: "Priya" })], { active: true, following: 1 });
   t.ui.snap.counts = totals();
   t.renderDashboard();
-  const holder = t.holderFor("dashboard-list");
-  const chips = holder.findAll((n) => /^chip/.test(n.className || ""));
-  const texts = chips.map((n) => n.textContent);
-  for (const want of ["Import1", "Export3", "Domestic0", "Sea2", "Air4", "LCL1", "FCL0",
-    "Quotation sent2", "Accepted by the client0", "Declined by the client0", "Sent for manual review1",
-    "Declined on the desk, not sent0", "No rates found0", "Failed0", "Still in progress3"]) {
-    eq(texts.includes(want), true, `${want} is on the bar`);
+  let holder = t.holderFor("dashboard-list");
+  const rows = () => holder.findAll((n) => /^facet( |$)/.test(n.className || "")).map((n) => n.textContent);
+  for (const want of ["Import1", "Export3", "Not determined2", "Sea2", "Air4", "LCL1", "Not stated1",
+    "Quotation sent2", "Sent for manual review1", "Still in progress3", "Priya4", "Rahul1"]) {
+    eq(rows().includes(want), true, `${want} is on the bar`);
   }
-  eq(chips.find((n) => n.textContent === "FCL0").className, "chip chip-zero", "a zero chip is there, muted");
-  eq(texts.includes("Priya4") && texts.includes("Rahul1"), true, "one chip per person who handled something");
+  eq(rows().includes("Domestic0") || rows().includes("FCL0"), false, "rows with none are folded");
+  const more = holder.find((n) => n.className === "facet-more" && n.textContent === "1 more with none");
+  eq(Boolean(more), true, "one quiet link says how many are folded");
+  more.fire("click");
+  holder = t.holderFor("dashboard-list");
+  eq(holder.find((n) => n.textContent === "Domestic0").className, "facet facet-zero", "opened: the zero row is there, muted");
   eq(/Handled by Priya/.test(holder.textContent), true, "a pending card says who handled it");
   eq(Boolean(holder.find((n) => isButton(n) && n.textContent === "Clear filters")), false, "nothing to clear yet");
 });
@@ -2412,11 +2411,11 @@ checkAsync("clicking Import shows the import requests only, pending and complete
     request({ request_id: "R-EXP", profile: { direction: "export", mode: "air", load: null } }),
     request({ request_id: "R-IMP", profile: { direction: "import", mode: "sea", load: "fcl" } }),
   ], { active: true, following: 2 });
-  t.ui.snap.counts = totals();
+  t.ui.snap.counts = totals({ load: { lcl: 1, fcl: 1, undetermined: 1 } });
   t.renderDashboard();
   await new Promise((resolve) => setTimeout(resolve, 0));
   let holder = t.holderFor("dashboard-list");
-  const importChip = holder.find((n) => /^chip/.test(n.className || "") && n.textContent === "Import1");
+  const importChip = holder.find((n) => /^facet/.test(n.className || "") && n.textContent === "Import1");
   importChip.fire("click");
   await new Promise((resolve) => setTimeout(resolve, 0));
   holder = t.holderFor("dashboard-list");
@@ -2425,14 +2424,14 @@ checkAsync("clicking Import shows the import requests only, pending and complete
   eq(/R-EXP/.test(band.textContent), false, "the export one is filtered out");
   eq(activeCount(holder), "1 of 2", "the count says how many of the pending ones match");
   eq(/direction=import/.test(urls[urls.length - 1]), true, "Completed is asked for import requests too");
-  eq(holder.find((n) => /^chip/.test(n.className || "") && n.textContent === "Import1").attrs["aria-pressed"], "true", "the chip reads as on");
+  eq(holder.find((n) => /^facet/.test(n.className || "") && n.textContent === "Import1").attrs["aria-pressed"], "true", "the chip reads as on");
   const clear = holder.find((n) => isButton(n) && n.textContent === "Clear filters");
   eq(Boolean(clear), true, "Clear filters appears");
   clear.fire("click");
   holder = t.holderFor("dashboard-list");
   eq(/R-EXP/.test(holder.find((n) => n.className === "active-band").textContent), true, "cleared: everything is back");
   eq(activeCount(holder), "2", "and the count is the plain total again");
-  const fcl = holder.find((n) => /^chip/.test(n.className || "") && n.textContent === "FCL0");
+  const fcl = holder.find((n) => /^facet/.test(n.className || "") && n.textContent === "FCL1");
   fcl.fire("click");
   holder = t.holderFor("dashboard-list");
   eq(/R-IMP/.test(holder.find((n) => n.className === "active-band").textContent), true, "FCL keeps the sea FCL request");
