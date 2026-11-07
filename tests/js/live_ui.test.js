@@ -75,6 +75,21 @@ class Node {
 
 const intervals = [];
 
+/* The dashboard searches Past requests on its own as soon as it draws. Most
+   checks here are about the state read or an action and count every fetch, so
+   that search is answered here with an empty archive and kept out of their
+   stub; a check about the archive itself asks for the calls with `archive`. */
+const EMPTY_ARCHIVE = { total: 0, offset: 0, limit: 25, groups: [], items: [] };
+function withArchive(fetchStub, options) {
+  if (options && options.archive) return fetchStub;
+  return (url, init) => {
+    if (/^\/api\/live\/archive\?/.test(String(url))) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(EMPTY_ARCHIVE) });
+    }
+    return fetchStub(url, init);
+  };
+}
+
 function makeContext(fetchStub) {
   const byId = {};
   const document = {
@@ -107,16 +122,16 @@ function makeContext(fetchStub) {
   });
 }
 
-function load(fetchStub) {
+function load(fetchStub, options) {
   intervals.length = 0;
-  const context = makeContext(fetchStub);
+  const context = makeContext(withArchive(fetchStub || (() => Promise.reject(new Error("no fetch"))), options));
   const source =
     fs.readFileSync(SOURCE, "utf8") +
     "\n;globalThis.__t = { ui, canDecide, sectionClarification, sectionApproval," +
     " renderDashboard, renderTimeline, render, post, sectionRates, refresh," +
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
-    " automationPanel, renderLiveIndicator," +
+    " automationPanel, renderLiveIndicator, loadArchive," +
     " syncApprover: () => syncApprover && syncApprover()," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
@@ -479,6 +494,11 @@ function headings(holder) {
 
 /* The dashboard's band subheadings only — a request card's own title is an h2
    too, and counting those would make "no subheading" impossible to assert. */
+function activeCount(holder) {
+  const count = holder.find((n) => n.className === "active-count");
+  return count ? count.textContent : null;
+}
+
 function bandHeadings(holder) {
   return holder
     .findAll((n) => n.className === "group-head")
@@ -495,7 +515,7 @@ check("the dashboard shows this session's requests under a named Active band", (
   eq(/Earlier enquiries/.test(text), false, "no band of historical work exists any more");
   eq(/request\(s\)/.test(text), false, "no legacy 'N request(s)' counter");
   eq(bandHeadings(t.holderFor("dashboard-list")).length, 1, "one band heading: Active");
-  eq(/Active \(1\)/.test(text), true, "the Active band is labelled with its count");
+  eq(activeCount(t.holderFor("dashboard-list")), "1", "the Active band is labelled with its count");
 });
 
 check("a request with cargo warnings is flagged on the dashboard list", () => {
@@ -528,7 +548,7 @@ check("a non-enquiry is never rendered — unrelated mail is filtered upstream",
   const text = t.holderFor("dashboard-list").textContent;
 
   eq(bandHeadings(t.holderFor("dashboard-list")).length, 1, "only the Active band — no 'Other messages' band");
-  eq(/Active \(1\)/.test(text), true, "only the one enquiry is counted in the Active band");
+  eq(activeCount(t.holderFor("dashboard-list")), "1", "only the one enquiry is counted in the Active band");
   eq(/R-1/.test(text), true, "the enquiry is shown");
   eq(/R-2/.test(text), false, "the non-enquiry is not exposed");
 });
@@ -1474,55 +1494,6 @@ check("mailbox: a transient failure or a healthy poll gets no banner", () => {
   eq(t.mailboxDownBanner({}), null, "an older server without the field");
 });
 
-check("resolve: the manual-review next step points at resolving it", () => {
-  const t = load();
-  const step = t.nextStep({ status: { state: "manual_review" } });
-  eq(step !== null && /mark it resolved/.test(step[1]), true, "names the way out");
-});
-
-function historySnapshot(activeId) {
-  const snap = snapshotWith([request({ request_id: activeId })], { active: true, following: 1 });
-  snap.history = [request({ request_id: "R-OLD", status: { state: "quotation_sent", label: "QUOTATION SENT", tone: "green" } })];
-  return snap;
-}
-const isDetails = (n) => n.tagName === "details";
-
-check("B4: an open History stays open when the dashboard is rebuilt", () => {
-  const t = load();
-  t.ui.snap = historySnapshot("R-1");
-  t.renderDashboard();
-  const fold = t.holderFor("dashboard-list").find(isDetails);
-  eq(fold.open === true, false, "closed by default");
-
-  fold.open = true;
-  fold.fire("toggle");
-  t.ui.snap = historySnapshot("R-2");
-  t.renderDashboard();
-  const rebuilt = t.holderFor("dashboard-list").find(isDetails);
-
-  eq(rebuilt !== fold, true, "it really was rebuilt");
-  eq(rebuilt.open, true, "and is still open");
-  eq(rebuilt.attrs.open, "", "open in the markup too");
-});
-
-checkAsync("B4: a polling update does not collapse History; closing it is remembered too", async () => {
-  const t = load(scriptedReads(historySnapshot("R-1"), historySnapshot("R-2"), historySnapshot("R-3")));
-  await t.refresh(true);
-  const fold = t.holderFor("dashboard-list").find(isDetails);
-  fold.open = true;
-  fold.fire("toggle");
-
-  await t.refresh(false);  // a real change, so the page is rebuilt
-  const afterPoll = t.holderFor("dashboard-list").find(isDetails);
-  eq(/R-2/.test(t.holderFor("dashboard-list").textContent), true, "the update rendered");
-  eq(afterPoll.open, true, "History survived the poll");
-
-  afterPoll.open = false;
-  afterPoll.fire("toggle");
-  await t.refresh(false);
-  eq(t.holderFor("dashboard-list").find(isDetails).open === true, false, "and stays closed once closed");
-});
-
 check("B7: a request that disappeared clears its header, timeline and sections", () => {
   const t = load();
   t.holderFor("detail-header").replaceChildren(new Node("h1"));
@@ -2092,6 +2063,70 @@ function pausedSnapshot(extra) {
   );
 }
 
+function totals(overrides) {
+  return Object.assign({
+    received: 6, pending: 3, quoted: 2, closed: 1,
+    direction: { import: 1, export: 3, domestic: 0, undetermined: 2 },
+    mode: { sea: 2, air: 4 },
+    load: { lcl: 1, fcl: 0, undetermined: 1 },
+    outcome: { quotation_sent: 2, accepted: 0, client_declined: 0, manual_review: 1,
+      declined: 0, no_rates: 0, failed: 0, in_progress: 3 },
+    outcome_labels: { quotation_sent: "Quotation sent", accepted: "Accepted by the client",
+      client_declined: "Declined by the client", manual_review: "Sent for manual review",
+      declined: "Declined on the desk, not sent", no_rates: "No rates found", failed: "Failed",
+      in_progress: "Still in progress" },
+    handler: { Priya: 4, Rahul: 1 },
+  }, overrides);
+}
+
+check("the dashboard shows Enquiries received / pending / quoted and the bifurcation", () => {
+  const t = load();
+  const snap = snapshotWith([request()], { active: true, following: 1 });
+  snap.counts = totals();
+  t.ui.snap = snap;
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  const text = holder.textContent;
+  const num = (label) => holder
+    .findAll((n) => n.className === "count-tile" || /^count-tile /.test(n.className || ""))
+    .find((n) => n.textContent.includes(label)).findAll((n) => n.className === "count-num")[0].textContent;
+
+  eq(num("Received"), "6", "received");
+  eq(num("Pending"), "3", "pending");
+  eq(num("Quotes sent"), "2", "quoted");
+  eq(num("Closed without quotation"), "1", "the fourth tile, so the four add up");
+  eq(/Received = Pending \+ Quotes sent \+ Closed/.test(text), true, "and the rule is written under them");
+  for (const word of ["Import / Export", "Sea / Air", "LCL / FCL", "Not determined", "Domestic"]) {
+    eq(text.includes(word), true, `${word} is shown`);
+  }
+  eq(bandHeadings(holder).length, 1, "the totals add no band heading: still only Active");
+});
+
+check("a desk with no enquiries, or an older server without counts, shows no totals", () => {
+  const t = load();
+  const snap = snapshotWith([request()], { active: true, following: 1 });
+  t.ui.snap = snap;
+  t.renderDashboard();
+  eq(/Quotes sent/.test(t.holderFor("dashboard-list").textContent), false, "no counts block, no totals");
+  snap.counts = totals({ received: 0, pending: 0, quoted: 0, closed: 0 });
+  t.renderDashboard();
+  eq(/Quotes sent/.test(t.holderFor("dashboard-list").textContent), true, "a desk with counts shows them even at zero: the page reads the same every time");
+});
+
+check("a request card tags direction and mode, and load for sea only", () => {
+  const t = load();
+  const tagsFor = (profile) => {
+    t.ui.snap = snapshotWith([request({ profile })], { active: true, following: 1 });
+    t.renderDashboard();
+    return t.holderFor("dashboard-list")
+      .findAll((n) => /^profile-tag /.test(n.className || "")).map((n) => n.textContent);
+  };
+  eq(JSON.stringify(tagsFor({ direction: "export", mode: "air", load: null })), JSON.stringify(["Export", "Air"]), "air export");
+  eq(JSON.stringify(tagsFor({ direction: "import", mode: "sea", load: "fcl" })), JSON.stringify(["Import", "Sea", "FCL"]), "sea import FCL");
+  eq(JSON.stringify(tagsFor({ direction: null, mode: "sea", load: null })),
+    JSON.stringify(["Direction not determined", "Sea", "LCL/FCL not stated"]), "undetermined is said, not hidden");
+});
+
 function runningSnapshot() {
   return withAutomation(
     snapshotWith([request()], { active: true, following: 1 }),
@@ -2238,6 +2273,261 @@ check("an older server without the automation block renders the dashboard exactl
   eq(buttonNamed(holder, /Resume automation/), undefined, "and no Resume");
   t.renderLiveIndicator();
   eq(t.holderFor("live-label").textContent, "Live", "the indicator is the mailbox's");
+});
+
+
+/* --- Active leads; Past requests reaches everything ever held ------------- */
+
+check("resolve: the manual-review next step points at resolving it", () => {
+  const t = load();
+  const step = t.nextStep({ status: { state: "manual_review" } });
+  eq(step !== null && /mark it resolved/.test(step[1]), true, "names the way out");
+});
+
+check("the Pending band is the boxed panel, with its count and the decisions it is waiting on", () => {
+  const t = load();
+  t.ui.snap = snapshotWith(
+    [request({ request_id: "R-A", awaiting_decision: true }), request({ request_id: "R-B" })],
+    { active: true, following: 2 }
+  );
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  const band = holder.find((n) => n.className === "active-band");
+  eq(Boolean(band), true, "Pending is its own band");
+  eq(activeCount(holder), "2", "the count is a pill on the heading");
+  eq(/1 waiting on you/.test(band.textContent), true, "the decisions owed are counted");
+  const archive = holder.find((n) => n.className === "archive-band");
+  eq(holder.children.indexOf(archive) > holder.children.indexOf(band), true, "Completed sits below Pending");
+});
+
+check("Completed is open on an empty desk, boxed, and searches by itself", () => {
+  const urls = [];
+  const t = load((url) => {
+    urls.push(url);
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ total: 0, offset: 0, limit: 25, groups: [], items: [] }) });
+  }, { archive: true });
+  t.ui.snap = snapshotWith([], { active: true, following: 0 });
+  t.renderDashboard();
+  const panel = t.holderFor("dashboard-list").find((n) => n.className === "archive-band");
+  eq(Boolean(panel), true, "the panel is there with nothing active");
+  eq(panel.tagName, "section", "a section, not a fold the operator has to open");
+  eq(Boolean(panel.find((n) => n.className === "archive-head" && n.textContent === "Completed")), true, "headed as such");
+  eq(urls.length, 1, "it searches as soon as the page draws");
+  eq(/stage=completed/.test(urls[0]) && !/since=/.test(urls[0]), true, "the default search: every completed request, all time");
+  t.renderDashboard();
+  eq(urls.length, 1, "a redraw with the same desk totals does not search again");
+  t.ui.snap = snapshotWith([], { active: true, following: 0 });
+  t.ui.snap.counts = totals();
+  t.ui.archive.loading = false;
+  t.renderDashboard();
+  eq(urls.length, 2, "moved desk totals — something ended — search again");
+});
+
+checkAsync("a search sends the words, period and outcome, and lists what came back under how it ended", async () => {
+  const urls = [];
+  const answer = {
+    total: 3, offset: 0, limit: 25,
+    groups: [
+      { key: "quotation_sent", label: "Quotation sent", total: 1 },
+      { key: "manual_review", label: "Sent for manual review", total: 1 },
+      { key: "declined", label: "Declined on the desk, not sent", total: 1 },
+      { key: "failed", label: "Failed", total: 0 },
+    ],
+    items: [
+      request({ request_id: "R-OLD", archived: true, received_at: null, handled_by: "Priya",
+        first_seen_at: "2025-08-01T10:00:00+05:30", outcome: { key: "quotation_sent", label: "Quotation sent" } }),
+      request({ request_id: "R-MAN", archived: false, outcome: { key: "manual_review", label: "Sent for manual review" } }),
+    ],
+  };
+  const t = load((url) => {
+    urls.push(url);
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(answer) });
+  }, { archive: true });
+  t.ui.snap = snapshotWith([], { active: true, following: 0 });
+  t.ui.snap.counts = totals();
+  t.renderDashboard();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  eq(urls.length, 1, "the first search ran by itself");
+  const holder = t.holderFor("dashboard-list");
+  const search = holder.find((n) => n.className === "archive-search");
+  search.fire("input", { target: { value: "  Mumbai " } });
+  t.ui.archive.period = "365d";
+  t.ui.filter.outcome = "quotation_sent";
+  search.fire("keydown", { key: "Enter" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  eq(urls.length, 2, "Enter ran the operator's search");
+  eq(/^\/api\/live\/archive\?stage=completed/.test(urls[1]), true, "the archive endpoint, completed only");
+  eq(/q=Mumbai(&|$)/.test(urls[1]), true, "the words, trimmed");
+  eq(/outcome=quotation_sent/.test(urls[1]), true, "the outcome");
+  eq(/since=\d{4}-\d{2}-\d{2}/.test(urls[1]), true, "the period as a calendar day");
+  const panel = holder.find((n) => n.className === "archive-band");
+  const heads = panel.findAll((n) => n.className === "outcome-head").map((n) => n.textContent);
+  eq(JSON.stringify(heads),
+    JSON.stringify(["Quotation sent1", "Sent for manual review1", "Declined on the desk, not sent1", "Failed0"]),
+    "one heading per outcome with its count, in the server's order, an empty one included");
+  const quoted = panel.find((n) => n.attrs["aria-label"] === "Quotation sent");
+  eq(/R-OLD/.test(quoted.textContent), true, "the quoted request sits under Quotation sent");
+  eq(/Handled by Priya/.test(quoted.textContent), true, "and says who handled it");
+  eq(/R-MAN/.test(quoted.textContent), false, "and not under another heading");
+  const declined = panel.find((n) => n.attrs["aria-label"] === "Declined on the desk, not sent");
+  eq(/Further back/.test(declined.textContent), true, "a counted outcome with no loaded row says where its rows are");
+  eq(/2025/.test(panel.textContent), true, "a request with no live email is dated from when it was first seen");
+  eq(/Showing the newest 2 of 3/.test(panel.textContent), true, "the total is stated");
+  const more = panel.find((n) => isButton(n) && n.textContent === "Show more");
+  eq(Boolean(more), true, "more can be loaded");
+  more.fire("click");
+  eq(/offset=2/.test(urls[2]), true, "the next page starts after the rows shown");
+  const chips = holder.findAll((n) => /^chip/.test(n.className || ""));
+  const on = chips.filter((n) => /chip-on/.test(n.className)).map((n) => n.textContent);
+  eq(JSON.stringify(on), JSON.stringify(["Quotation sent2"]), "the bar shows the outcome chip as on, with its all-time count");
+});
+
+check("every chip is always on the bar with its count, zero ones muted, and the search covers who handled it", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request({ handled_by: "Priya" })], { active: true, following: 1 });
+  t.ui.snap.counts = totals();
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  const chips = holder.findAll((n) => /^chip/.test(n.className || ""));
+  const texts = chips.map((n) => n.textContent);
+  for (const want of ["Import1", "Export3", "Domestic0", "Sea2", "Air4", "LCL1", "FCL0",
+    "Quotation sent2", "Accepted by the client0", "Declined by the client0", "Sent for manual review1",
+    "Declined on the desk, not sent0", "No rates found0", "Failed0", "Still in progress3"]) {
+    eq(texts.includes(want), true, `${want} is on the bar`);
+  }
+  eq(chips.find((n) => n.textContent === "FCL0").className, "chip chip-zero", "a zero chip is there, muted");
+  eq(texts.includes("Priya4") && texts.includes("Rahul1"), true, "one chip per person who handled something");
+  eq(/Handled by Priya/.test(holder.textContent), true, "a pending card says who handled it");
+  eq(Boolean(holder.find((n) => isButton(n) && n.textContent === "Clear filters")), false, "nothing to clear yet");
+});
+
+checkAsync("clicking Import shows the import requests only, pending and completed alike, and Clear filters resets", async () => {
+  const urls = [];
+  const t = load((url) => {
+    urls.push(url);
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ total: 0, offset: 0, limit: 25, groups: [], items: [] }) });
+  }, { archive: true });
+  t.ui.snap = snapshotWith([
+    request({ request_id: "R-EXP", profile: { direction: "export", mode: "air", load: null } }),
+    request({ request_id: "R-IMP", profile: { direction: "import", mode: "sea", load: "fcl" } }),
+  ], { active: true, following: 2 });
+  t.ui.snap.counts = totals();
+  t.renderDashboard();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  let holder = t.holderFor("dashboard-list");
+  const importChip = holder.find((n) => /^chip/.test(n.className || "") && n.textContent === "Import1");
+  importChip.fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  holder = t.holderFor("dashboard-list");
+  const band = holder.find((n) => n.className === "active-band");
+  eq(/R-IMP/.test(band.textContent), true, "the import request stays on Pending");
+  eq(/R-EXP/.test(band.textContent), false, "the export one is filtered out");
+  eq(activeCount(holder), "1 of 2", "the count says how many of the pending ones match");
+  eq(/direction=import/.test(urls[urls.length - 1]), true, "Completed is asked for import requests too");
+  eq(holder.find((n) => /^chip/.test(n.className || "") && n.textContent === "Import1").attrs["aria-pressed"], "true", "the chip reads as on");
+  const clear = holder.find((n) => isButton(n) && n.textContent === "Clear filters");
+  eq(Boolean(clear), true, "Clear filters appears");
+  clear.fire("click");
+  holder = t.holderFor("dashboard-list");
+  eq(/R-EXP/.test(holder.find((n) => n.className === "active-band").textContent), true, "cleared: everything is back");
+  eq(activeCount(holder), "2", "and the count is the plain total again");
+  const fcl = holder.find((n) => /^chip/.test(n.className || "") && n.textContent === "FCL0");
+  fcl.fire("click");
+  holder = t.holderFor("dashboard-list");
+  eq(/R-IMP/.test(holder.find((n) => n.className === "active-band").textContent), true, "FCL keeps the sea FCL request");
+  eq(/R-EXP/.test(holder.find((n) => n.className === "active-band").textContent), false, "an air request matches no load");
+});
+
+checkAsync("opening a past request carries archived=1 on every read and action while it is open", async () => {
+  const calls = [];
+  const empty = snapshotWith([], { active: true, following: 0 });
+  const t = load((url, init) => {
+    calls.push({ url, init });
+    return Promise.resolve({
+      ok: true, status: 200,
+      text: () => Promise.resolve(JSON.stringify(empty)),
+      json: () => Promise.resolve(empty),
+    });
+  }, { archive: true });
+  t.ui.snap = empty;
+  t.ui.archive.items = [request({ request_id: "R-OLD", archived: true })];
+  t.ui.archive.groups = [{ key: "in_progress", label: "Still in progress", total: 1 }];
+  t.ui.archive.total = 1;
+  t.renderDashboard();
+  const open = t.holderFor("dashboard-list").find((n) => isButton(n) && n.textContent === "Open request");
+  open.fire("click");
+  eq(t.ui.selected, "R-OLD", "the request is selected");
+  eq(t.ui.archived, true, "and remembered as archived");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  eq(/request_id=R-OLD&archived=1/.test(calls[calls.length - 1].url), true, "the first read asks for it as archived");
+  await t.refresh(false);
+  eq(/request_id=R-OLD&archived=1/.test(calls[calls.length - 1].url), true, "so does the next poll");
+  t.ui.approver = "A person";
+  await t.post("quotation/decide", { choice: "approve", by: "A person" }, "Deciding…");
+  const body = JSON.parse(calls[calls.length - 1].init.body);
+  eq(body.archived, true, "an action re-reads it as archived too");
+  eq(body.request_id, "R-OLD", "for the same request");
+});
+
+check("every pending request sits in exactly one of three groups, all three always shown", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([
+    request({ request_id: "R-YOU", awaiting_decision: true }),
+    request({ request_id: "R-CLIENT", status: { state: "clarification_sent", label: "AWAITING CLIENT REPLY", tone: "blue" } }),
+    request({ request_id: "R-DESK", rate_search_pending: true }),
+  ], { active: true, following: 3 });
+  t.ui.snap.counts = totals();
+  t.renderDashboard();
+  const band = t.holderFor("dashboard-list").find((n) => n.className === "active-band");
+  const group = (label) => band.find((n) => n.attrs["aria-label"] === label);
+  eq(/R-YOU/.test(group("Waiting on you").textContent) && !/R-CLIENT|R-DESK/.test(group("Waiting on you").textContent), true, "a decision owed is on the operator's list");
+  eq(/R-CLIENT/.test(group("Waiting on the client").textContent), true, "a clarification out is on the client");
+  eq(/R-DESK/.test(group("Desk working").textContent), true, "a rate search is the desk's");
+  eq(/1 waiting on you/.test(band.textContent), true, "the heading counts the operator's list");
+  t.ui.snap = snapshotWith([request({ request_id: "R-DESK", rate_search_pending: true })], { active: true, following: 1 });
+  t.ui.snap.counts = totals();
+  t.renderDashboard();
+  const again = t.holderFor("dashboard-list").find((n) => n.className === "active-band");
+  eq(/Waiting on you0/.test(again.textContent), true, "an empty group is still there with its zero");
+  t.ui.snap = snapshotWith([], { active: true, following: 0 });
+  t.ui.snap.counts = totals();
+  t.renderDashboard();
+  const empty = t.holderFor("dashboard-list").find((n) => n.className === "active-band");
+  eq(/Waiting for new enquiry/.test(empty.textContent), true, "an empty desk keeps the band, with the empty state inside it");
+});
+
+checkAsync("an Enter search does not hold the automatic refresh, and the Completed count follows the search", async () => {
+  let total = 5;
+  const t = load((url) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+    total, offset: 0, limit: 25, groups: [{ key: "quotation_sent", label: "Quotation sent", total }], items: [] }) }),
+  { archive: true });
+  t.ui.snap = snapshotWith([request()], { active: true, following: 1 });
+  t.ui.snap.counts = totals();
+  t.renderDashboard();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  let holder = t.holderFor("dashboard-list");
+  eq(holder.find((n) => n.className === "active-count archive-count").textContent, "5", "the heading carries the total");
+  const search = holder.find((n) => n.className === "archive-search");
+  search.fire("focus");
+  eq(t.ui.editing, true, "typing holds the refresh");
+  total = 2;
+  search.fire("input", { target: { value: "x" } });
+  search.fire("keydown", { key: "Enter" });
+  eq(t.ui.editing, false, "Enter releases it: the rebuilt box can never blur");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  holder = t.holderFor("dashboard-list");
+  eq(holder.find((n) => n.className === "active-count archive-count").textContent, "2", "the heading follows the new search");
+});
+
+check("a request opened from the desk is never marked archived", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request({ request_id: "R-LIVE" })], { active: true, following: 1 });
+  t.renderDashboard();
+  const open = t.holderFor("dashboard-list").find((n) => isButton(n) && n.textContent === "Open request");
+  open.fire("click");
+  eq(t.ui.selected, "R-LIVE", "selected");
+  eq(t.ui.archived, false, "an active request needs no flag");
 });
 
 (async () => {

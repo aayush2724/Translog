@@ -12,6 +12,9 @@ name — or accidentally depend on — the implementation behind it.
 
 from __future__ import annotations
 
+import os
+import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from translog_quote.config import Settings, load_settings
@@ -19,7 +22,7 @@ from translog_quote.config.settings import is_valid_account_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
-    from pathlib import Path
+    from datetime import datetime
 
     from translog_quote.config import GmailAccount
     from translog_quote.domain.clarification import UnresolvedPlace
@@ -43,6 +46,8 @@ if TYPE_CHECKING:
         RateSearchPort,
         StorePort,
     )
+    from translog_quote.ports.mailbox_consent import MailboxConsent
+    from translog_quote.ports.mailbox_credentials import MailboxCredentialStore
 
 __all__ = [
     "Settings",
@@ -53,12 +58,14 @@ __all__ = [
     "build_clarification_workflow",
     "build_console_approval",
     "build_location_resolver",
+    "build_mailbox_consent",
     "build_recorded_approval",
     "build_correlation_policy",
     "build_demo_rate_provider",
     "build_extractor",
     "build_gmail_email_sink",
     "build_gmail_email_source",
+    "build_hosted_credential_store",
     "build_inbound_router",
     "build_rate_provider",
     "build_fixed_clock",
@@ -71,8 +78,11 @@ __all__ = [
     "commit_request",
     "commit_thread",
     "ensure_worker_session_authenticated",
+    "hosted_account",
+    "hosted_required_scopes",
     "load_settings",
     "persistent_state_files",
+    "resolve_hosted_accounts",
     "seed_store",
 ]
 
@@ -145,12 +155,20 @@ def build_gmail_email_source(
             f"Gmail account {account.account_id!r} has no address; cannot read its mailbox."
         )
 
-    transport = HttpxGmailTransport(
-        token_path=read_token_path,
-        timeout_seconds=gmail.timeout_seconds,
-        max_retries=gmail.max_retries,
-        backoff_seconds=gmail.retry_backoff_seconds,
-    )
+    if account is not None and account.credential_source == "hosted":
+        transport = HttpxGmailTransport(
+            token_provider=_hosted_token_provider(settings, account),
+            timeout_seconds=gmail.timeout_seconds,
+            max_retries=gmail.max_retries,
+            backoff_seconds=gmail.retry_backoff_seconds,
+        )
+    else:
+        transport = HttpxGmailTransport(
+            token_path=read_token_path,
+            timeout_seconds=gmail.timeout_seconds,
+            max_retries=gmail.max_retries,
+            backoff_seconds=gmail.retry_backoff_seconds,
+        )
     return GmailEmailSource(
         transport,
         mailbox_address=address,
@@ -472,17 +490,161 @@ def build_gmail_email_sink(settings: Settings, *, account: GmailAccount | None =
                 "No Gmail sender address configured. Set TRANSLOG_GMAIL__SENDER_ADDRESS "
                 "(or TRANSLOG_GMAIL__TEST_ADDRESS) in .env (see .env.example)."
             )
-        raise PermanentFailure(
-            f"Gmail account {account.account_id!r} has no sender address."
-        )
+        raise PermanentFailure(f"Gmail account {account.account_id!r} has no sender address.")
 
-    transport = HttpxGmailSendTransport(
-        token_path=send_token_path,
-        timeout_seconds=gmail.timeout_seconds,
-        max_retries=gmail.max_retries,
-        backoff_seconds=gmail.retry_backoff_seconds,
-    )
+    if account is not None and account.credential_source == "hosted":
+        transport = HttpxGmailSendTransport(
+            token_provider=_hosted_token_provider(settings, account),
+            timeout_seconds=gmail.timeout_seconds,
+            max_retries=gmail.max_retries,
+            backoff_seconds=gmail.retry_backoff_seconds,
+        )
+    else:
+        transport = HttpxGmailSendTransport(
+            token_path=send_token_path,
+            timeout_seconds=gmail.timeout_seconds,
+            max_retries=gmail.max_retries,
+            backoff_seconds=gmail.retry_backoff_seconds,
+        )
     return GmailEmailSink(transport, sender_address=sender)
+
+
+# --- Hosted Gmail onboarding -------------------------------------------------
+
+#: Read from the environment, never from ``Settings``: like the desk and admin
+#: tokens, the key must not travel inside an object that gets logged or dumped.
+HOSTED_KEY_VAR = "TRANSLOG_TOKEN_ENCRYPTION_KEY"
+HOSTED_PREVIOUS_KEY_VAR = "TRANSLOG_TOKEN_ENCRYPTION_KEY_PREVIOUS"
+
+_hosted_stores: dict[tuple[str, str, str], MailboxCredentialStore] = {}
+_hosted_stores_lock = threading.Lock()
+
+
+def build_hosted_credential_store(settings: Settings) -> MailboxCredentialStore | None:
+    """The encrypted credential store, or ``None`` when hosted onboarding is not
+    switched on here (not configured, or no key).
+
+    One instance per directory and key, shared by every session and the
+    onboarding service, so their writes go through the same lock. A key that is
+    present but malformed raises: that is a deployment mistake to see at start-up,
+    not a reason to quietly run without the feature.
+    """
+    if not settings.onboarding.configured:
+        return None
+    current = os.environ.get(HOSTED_KEY_VAR, "").strip()
+    if not current:
+        return None
+    # Imported only now: a deployment without hosted onboarding must not need
+    # the cryptography package.
+    from translog_quote.adapters.credentials import EncryptedFileCredentialStore, key_ring_from
+
+    previous = os.environ.get(HOSTED_PREVIOUS_KEY_VAR, "").strip()
+    directory = settings.onboarding.credentials_dir or settings.demo.state_dir / "credentials"
+    cache_key = (str(directory), current, previous)
+    with _hosted_stores_lock:
+        store = _hosted_stores.get(cache_key)
+        if store is None:
+            ring = key_ring_from(current, previous or None)
+            store = EncryptedFileCredentialStore(directory, ring)
+            _hosted_stores[cache_key] = store
+        return store
+
+
+def build_mailbox_consent(settings: Settings) -> MailboxConsent | None:
+    """Google's web-client consent, or ``None`` when onboarding is not configured."""
+    from translog_quote.adapters.email.gmail_web_oauth import GoogleWebConsent
+
+    onboarding = settings.onboarding
+    if not onboarding.configured or onboarding.google_client_secret is None:
+        return None
+    assert onboarding.google_client_id is not None
+    assert onboarding.redirect_uri is not None
+    return GoogleWebConsent(
+        client_id=onboarding.google_client_id,
+        client_secret=onboarding.google_client_secret.get_secret_value(),
+        redirect_uri=onboarding.redirect_uri,
+    )
+
+
+def hosted_required_scopes() -> frozenset[str]:
+    from translog_quote.adapters.email.gmail_web_oauth import REQUIRED_SCOPES
+
+    return frozenset(REQUIRED_SCOPES)
+
+
+def _hosted_token_provider(settings: Settings, account: GmailAccount) -> Callable[[], Any]:
+    from translog_quote.adapters.email.hosted_token import hosted_token_provider
+    from translog_quote.errors import PermanentFailure
+
+    store = build_hosted_credential_store(settings)
+    secret = settings.onboarding.google_client_secret
+    client_id = settings.onboarding.google_client_id
+    if store is None or secret is None or not client_id:
+        raise PermanentFailure(
+            f"Mailbox {account.account_id!r} is hosted, but hosted onboarding is not "
+            "configured on this service."
+        )
+    return hosted_token_provider(
+        store,
+        account.account_id,
+        client_id=client_id,
+        client_secret=secret.get_secret_value(),
+        expected_address=account.address,
+    )
+
+
+def resolve_hosted_accounts(
+    settings: Settings, slots: Collection[str], *, taken: Collection[str] = ()
+) -> tuple[GmailAccount, ...]:
+    """The slots that have a stored credential, as accounts. Never raises for a
+    slot it cannot use: a slot with nothing stored, or whose record cannot be
+    opened, is simply left out (the desk shows it as needing a reconnect), so one
+    bad record cannot stop the service starting. Slots in ``taken`` — the
+    file-based accounts — always win."""
+    from translog_quote.errors import PermanentFailure
+    from translog_quote.observability import get_logger
+
+    store = build_hosted_credential_store(settings)
+    if store is None:
+        return ()
+    log = get_logger("bootstrap")
+    accounts: list[GmailAccount] = []
+    for slot in slots:
+        if slot in taken:
+            continue
+        try:
+            credential = store.load(slot)
+        except PermanentFailure:
+            log.warning("Hosted credential for mailbox %s cannot be opened; skipping it.", slot)
+            continue
+        if credential is None:
+            continue
+        accounts.append(
+            hosted_account(settings, slot, credential.address, connected_at=credential.connected_at)
+        )
+    return tuple(accounts)
+
+
+def hosted_account(
+    settings: Settings, slot: str, address: str, *, connected_at: datetime
+) -> GmailAccount:
+    """A hosted slot as an account. The token paths are inert placeholders that
+    are unique per slot; nothing reads them. Mail is read from the moment of
+    connection, so an employee's existing inbox is never pulled in."""
+    from translog_quote.config.settings import GmailAccount
+
+    gmail = settings.gmail
+    return GmailAccount(
+        account_id=slot,
+        address=address,
+        read_token_path=Path(f"hosted-credential/{slot}.read"),
+        send_token_path=Path(f"hosted-credential/{slot}.send"),
+        approver_address=gmail.approver_address,
+        query=gmail.query,
+        enabled=True,
+        operations_since=connected_at,
+        credential_source="hosted",
+    )
 
 
 def build_console_approval(
@@ -676,6 +838,24 @@ def build_location_resolver(settings: Settings) -> LocationResolverPort:
     from translog_quote.adapters.routing import StatedLocationResolver
 
     return StatedLocationResolver()
+
+
+def build_airport_code_lookup() -> Callable[[str], str | None]:
+    """Place wording -> airport code, or None, for the dashboard's Import/Export
+    split. Always the reviewed table, whatever the rate-search mode: the split
+    must read the same on a laptop as in production, and it only ever reads."""
+    from translog_quote.adapters.routing import CanonicalLocationResolver
+    from translog_quote.errors import UnresolvedLocation
+
+    resolver = CanonicalLocationResolver()
+
+    def code_of(place: str) -> str | None:
+        try:
+            return resolver.resolve(place).code
+        except UnresolvedLocation:
+            return None
+
+    return code_of
 
 
 def build_demo_rate_provider() -> RateSearchPort:

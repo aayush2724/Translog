@@ -59,6 +59,14 @@ class FakeRedis:
         self._strings[name] = _b(value)
         return True
 
+    def getdel(self, name: str) -> bytes | None:
+        """Atomic get-and-delete, the primitive a single-use value relies on."""
+        return self._strings.pop(name, None)
+
+    def hdel(self, name: str, *keys: object) -> int:
+        bucket = self._hashes.get(name, {})
+        return sum(1 for key in keys if bucket.pop(_b(key), None) is not None)
+
     def delete(self, *names: str) -> int:
         removed = 0
         for name in names:

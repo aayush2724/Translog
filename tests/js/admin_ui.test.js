@@ -55,7 +55,8 @@ function load(fetchStub, assign) {
     setTimeout, clearTimeout, Date, Number, JSON, Math, Object, Array, String,
   });
   const source = fs.readFileSync(SOURCE, "utf8") +
-    "\n;globalThis.__t = { admin, render, post, submitRotation, holderFor: (id) => document.getElementById(id) };";
+    "\n;globalThis.__t = { admin, render, post, submitRotation, renderMailboxes, mailboxAction, loadMailboxes, hideLink," +
+    " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
   return context.__t;
 }
@@ -155,6 +156,170 @@ checkAsync("an expired admin session sends the page back to the sign-in", async 
   t.admin.state = state();
   await t.post("secrets/rotate", { kind: "admin" }, "done");
   eq(assigned[0], "/admin/login", "redirected");
+});
+
+/* ---- Employee mailboxes ---- */
+
+const LINK = "https://desk.example/onboard#abcdef0123456789.SECRETSECRETSECRETSECRETSECRETSECRETSECRET1";
+
+function slots(overrides) {
+  const rows = "abcdefghijklmnop".split("").map((slot) => ({
+    slot, state: "available", address: null, connected_at: null, invite_expires_at: null,
+  }));
+  for (const [slot, patch] of Object.entries(overrides || {})) {
+    Object.assign(rows.find((row) => row.slot === slot), patch);
+  }
+  return rows;
+}
+
+function mailboxReply(rows, extra) {
+  return okReply(Object.assign({ ok: true, configured: true, slots: rows }, extra));
+}
+
+function descendants(node, out) {
+  out = out || [];
+  for (const child of node.children) { out.push(child); descendants(child, out); }
+  return out;
+}
+
+function buttonLabels(row) {
+  return descendants(row).filter((n) => n.tagName === "button").map((n) => n.textContent);
+}
+
+function clickButton(root, label) {
+  const button = descendants(root).find((n) => n.tagName === "button" && n.textContent === label);
+  if (!button) throw new Error(`no button "${label}"`);
+  return button.listeners.click[0]();
+}
+
+function mailboxPage(fetchStub, rows) {
+  const t = load(fetchStub);
+  t.holderFor("mailbox-by").value = "Dana";
+  t.admin.mailboxes = { configured: true, slots: rows || slots() };
+  t.renderMailboxes();
+  return t;
+}
+
+check("the mailbox section stays hidden until onboarding is configured", () => {
+  const t = load();
+  t.admin.mailboxes = { configured: false, slots: [] };
+  t.renderMailboxes();
+  eq(t.holderFor("mailbox-section").hidden, true, "hidden");
+  eq(t.holderFor("mailbox-list").children.length, 0, "no rows");
+});
+
+check("sixteen rows, each with only the actions its state allows", () => {
+  const t = mailboxPage(null, slots({
+    a: { state: "connected", address: "emp@example.com", connected_at: "2026-11-01T09:00:00+00:00" },
+    b: { state: "reauth_required", address: "b@example.com" },
+    c: { state: "pending_connection", address: "c@example.com", invite_expires_at: "2026-11-10T09:00:00+00:00" },
+    d: { state: "disabled", address: "d@example.com" },
+    p: { state: "file" },
+  }));
+  const rows = t.holderFor("mailbox-list").children;
+  eq(rows.length, 16, "rows");
+  eq(buttonLabels(rows[0]).join("|"), "Reconnect|Pause|Disconnect", "connected");
+  eq(buttonLabels(rows[1]).join("|"), "Reconnect|Disconnect", "needs reconnecting");
+  eq(buttonLabels(rows[2]).join("|"), "New link", "pending");
+  eq(buttonLabels(rows[3]).join("|"), "Resume|Disconnect", "paused");
+  eq(buttonLabels(rows[4]).join("|"), "Create link", "available");
+  eq(buttonLabels(rows[15]).length, 0, "account-file slot is read-only");
+  eq(/emp@example.com/.test(rows[0].textContent) && /Connected/.test(rows[0].textContent), true, "address and state");
+  eq(/Needs reconnecting/.test(rows[1].textContent), true, "reauth label");
+  eq(/Set up from account files/.test(rows[15].textContent), true, "file label");
+});
+
+checkAsync("an action without a name never reaches the server", async () => {
+  let posted = 0;
+  const t = mailboxPage(() => { posted += 1; return mailboxReply(slots()); });
+  t.holderFor("mailbox-by").value = "   ";
+  const done = await t.mailboxAction("invite", "a", { address: "emp@example.com" });
+  eq(done, null, "nothing sent");
+  eq(posted, 0, "no fetch");
+  eq(/Enter your name/.test(t.holderFor("admin-error").textContent), true, "the reason");
+});
+
+checkAsync("an invite posts slot, address and name, shows the link once, and never prints it in the table", async () => {
+  const calls = [];
+  const t = mailboxPage((url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return mailboxReply(
+      slots({ a: { state: "pending_connection", address: "emp@example.com", invite_expires_at: "2026-11-10T09:00:00+00:00" } }),
+      { link: LINK, expires_at: "2026-11-10T09:00:00+00:00" });
+  });
+  await t.mailboxAction("invite", "a", { address: "emp@example.com" });
+  eq(calls[0].url, "/api/admin/mailboxes/invite", "route");
+  eq(JSON.stringify(calls[0].body), JSON.stringify({ slot: "a", by: "Dana", address: "emp@example.com" }), "exact body");
+  eq(t.holderFor("mailbox-link").hidden, false, "link box shown");
+  eq(t.holderFor("mailbox-link-value").value, LINK, "the link");
+  eq(/slot A/.test(t.holderFor("mailbox-link-slot").textContent), true, "which slot");
+  eq(t.holderFor("mailbox-list").textContent.includes("SECRETSECRET"), false, "not in the table");
+  eq(t.holderFor("admin-notice").textContent.includes("SECRETSECRET"), false, "not in the notice");
+  t.hideLink();
+  eq(t.holderFor("mailbox-link").hidden, true, "hidden again");
+  eq(t.holderFor("mailbox-link-value").value, "", "and cleared");
+});
+
+checkAsync("any later action clears a link that was on screen", async () => {
+  let call = 0;
+  const t = mailboxPage(() => {
+    call += 1;
+    return call === 1 ? mailboxReply(slots(), { link: LINK, expires_at: null }) : mailboxReply(slots());
+  });
+  await t.mailboxAction("invite", "a", { address: "emp@example.com" });
+  eq(t.holderFor("mailbox-link").hidden, false, "shown");
+  await t.mailboxAction("disable", "a", {});
+  eq(t.holderFor("mailbox-link").hidden, true, "gone");
+  eq(t.admin.link, null, "not kept");
+});
+
+checkAsync("disconnect asks for a second click before anything is sent", async () => {
+  const calls = [];
+  const t = mailboxPage((url, init) => {
+    calls.push(JSON.parse(init.body));
+    return mailboxReply(slots(), { revoked_at_google: true });
+  }, slots({ a: { state: "connected", address: "emp@example.com" } }));
+  const row = () => t.holderFor("mailbox-list").children[0];
+  clickButton(row(), "Disconnect");
+  eq(calls.length, 0, "first click only asks");
+  eq(buttonLabels(row()).includes("Confirm: disconnect slot a"), true, "confirmation offered");
+  await clickButton(row(), "Confirm: disconnect slot a");
+  eq(calls.length, 1, "now sent");
+  eq(JSON.stringify(calls[0]), JSON.stringify({ slot: "a", by: "Dana" }), "body");
+  eq(/access removed at Google/.test(t.holderFor("admin-notice").textContent), true, "says Google was told");
+});
+
+checkAsync("a disconnect Google could not confirm tells the admin what to do", async () => {
+  const t = mailboxPage(() => mailboxReply(slots(), { revoked_at_google: false }));
+  await t.mailboxAction("disconnect", "a", {});
+  eq(/myaccount\.google\.com\/permissions/.test(t.holderFor("admin-notice").textContent), true, "the manual step");
+});
+
+checkAsync("a refusal shows the server's sentence and no link", async () => {
+  const t = mailboxPage(() => Promise.resolve({
+    ok: false, status: 409, json: () => Promise.resolve({ error: "Slot a is already connected; use reconnect instead." }),
+  }));
+  await t.mailboxAction("invite", "a", { address: "emp@example.com" });
+  eq(t.holderFor("admin-error").textContent, "⚠ Slot a is already connected; use reconnect instead.", "sentence");
+  eq(t.admin.link, null, "no link");
+});
+
+checkAsync("an expired admin session sends the mailbox table back to the sign-in too", async () => {
+  const assigned = [];
+  const t = load(
+    () => Promise.resolve({ ok: false, status: 401, json: () => Promise.resolve({}) }),
+    (url) => assigned.push(url),
+  );
+  t.holderFor("mailbox-by").value = "Dana";
+  await t.mailboxAction("invite", "a", { address: "emp@example.com" });
+  await t.loadMailboxes();
+  eq(assigned.join(","), "/admin/login,/admin/login", "both redirected");
+});
+
+checkAsync("loading the table when onboarding is off leaves the section hidden", async () => {
+  const t = load(() => okReply({ configured: false, slots: [] }));
+  await t.loadMailboxes();
+  eq(t.holderFor("mailbox-section").hidden, true, "hidden");
 });
 
 (async () => {

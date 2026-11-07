@@ -46,13 +46,19 @@ from translog_quote.adapters.email.gmail import (
     _load_token_file,
     _oauth_error_code,
     _Throttled,
+    _TokenFile,
     _Unauthorized,
 )
 from translog_quote.adapters.extraction.transport import (
     MAX_RETRY_WAIT_SECONDS,
     _parse_retry_after,
 )
-from translog_quote.errors import ContractViolation, PermanentFailure, TransientFailure
+from translog_quote.errors import (
+    ContractViolation,
+    GmailAuthorizationRevoked,
+    PermanentFailure,
+    TransientFailure,
+)
 from translog_quote.observability import get_logger
 
 if TYPE_CHECKING:
@@ -101,7 +107,8 @@ class HttpxGmailSendTransport:
     def __init__(
         self,
         *,
-        token_path: Path,
+        token_path: Path | None = None,
+        token_provider: Callable[[], _TokenFile] | None = None,
         timeout_seconds: int,
         max_retries: int,
         backoff_seconds: float = 1.0,
@@ -109,8 +116,16 @@ class HttpxGmailSendTransport:
         sleep: Callable[[float], None] = time.sleep,
         jitter: Callable[[], float] = random.random,
     ) -> None:
-        # Fail at construction, not halfway through a demo.
-        self._token_file = _load_token_file(token_path, command="gmail-auth-send")
+        if (token_path is None) == (token_provider is None):
+            raise ContractViolation("Give the Gmail send transport a token path or a provider.")
+        if token_path is not None:
+            # Fail at construction, not halfway through a demo.
+            token_file = _load_token_file(token_path, command="gmail-auth-send")
+            self._credential: Callable[[], _TokenFile] = lambda: token_file
+        else:
+            # Looked up at each refresh: see HttpxGmailTransport.
+            assert token_provider is not None
+            self._credential = token_provider
         self._timeout = timeout_seconds
         self._max_retries = max_retries
         self._backoff = max(0.0, backoff_seconds)
@@ -194,10 +209,11 @@ class HttpxGmailSendTransport:
         return self._access_token
 
     def _refresh_access_token(self) -> str:
+        credential = self._credential()
         payload = {
-            "client_id": self._token_file.client_id,
-            "client_secret": self._token_file.client_secret,
-            "refresh_token": self._token_file.refresh_token,
+            "client_id": credential.client_id,
+            "client_secret": credential.client_secret,
+            "refresh_token": credential.refresh_token,
             "grant_type": "refresh_token",
         }
         try:
@@ -210,7 +226,11 @@ class HttpxGmailSendTransport:
             ) from exc
 
         if response.status_code != 200:
-            raise PermanentFailure(
+            # Same rule as the inbound transport: a 400/401 is Google refusing
+            # the stored grant itself, so only a new consent helps and the desk
+            # must be able to say so.
+            revoked = response.status_code in (400, 401)
+            raise (GmailAuthorizationRevoked if revoked else PermanentFailure)(
                 f"Gmail send token refresh was rejected ({response.status_code}: "
                 f"{_oauth_error_code(response)}). Re-run the gmail-auth-send consent command."
             )
@@ -323,6 +343,10 @@ class GmailEmailSink:
         self._transport = transport
         self._sender_address = sender_address
         self.sent: list[OutboundMessage] = []
+        # Whether the last send was refused because Google revoked the grant.
+        # Read by the desk so a dead send token shows as "needs reconnecting"
+        # even while the read token still polls fine.
+        self.authorization_revoked = False
         self.sent_provider_ids: set[str] = set()
         """Gmail's own id for every message this sink delivered.
 
@@ -357,7 +381,12 @@ class GmailEmailSink:
 
     def send(self, message: OutboundMessage) -> None:
         raw = build_mime(message, sender_address=self._sender_address)
-        accepted = self._transport.post_json(SEND_PATH, {"raw": raw})
+        try:
+            accepted = self._transport.post_json(SEND_PATH, {"raw": raw})
+        except GmailAuthorizationRevoked:
+            self.authorization_revoked = True
+            raise
+        self.authorization_revoked = False
         provider_id = accepted.get("id")
         if isinstance(provider_id, str) and provider_id:
             self.sent_provider_ids.add(provider_id)
