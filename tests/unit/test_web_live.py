@@ -1199,6 +1199,33 @@ def test_an_error_response_names_the_class_and_nothing_else(
     assert payload == {"error": "RuntimeError"}
 
 
+def test_a_translog_error_is_logged_with_its_traceback_and_not_sent_to_the_browser(
+    live_server: DemoServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A rejected send token surfaces as `PermanentFailure`. The browser gets the
+    class name only, but the operator's log must say what broke and where."""
+    import logging
+
+    from translog_quote.errors import PermanentFailure
+    from translog_quote.interface.web.live_session import LiveSession as Live
+
+    def explode(self: object) -> None:
+        raise PermanentFailure("Gmail send token revoked (invalid_grant)")
+
+    monkeypatch.setattr(Live, "poll", explode)
+
+    with caplog.at_level(logging.WARNING, logger="translog_quote.interface.web.server"):
+        status, payload = call(live_server, "POST", "/api/live/poll", {})
+
+    assert status == 500
+    assert payload == {"error": "PermanentFailure"}
+    record = next(r for r in caplog.records if "failed" in r.getMessage())
+    assert "invalid_grant" in record.getMessage()
+    assert record.exc_info is not None
+
+
 # --- the page reads the mailbox by no action of anyone's ------------------------
 
 
