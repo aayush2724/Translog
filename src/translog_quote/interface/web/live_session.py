@@ -1095,12 +1095,19 @@ class LiveSession:
                     )
                 )
         self._gate.record(decision)
-        outcome = self._quotation.run(
-            packet,
-            client_address=request.client_address,
-            is_simulated=request.rates.uses_mock_data if request.rates else True,
-            in_reply_to=request.last_message_id,
-        )
+        try:
+            outcome = self._quotation.run(
+                packet,
+                client_address=request.client_address,
+                is_simulated=request.rates.uses_mock_data if request.rates else True,
+                in_reply_to=request.last_message_id,
+            )
+        except BaseException:
+            # A failure before the halt (the review email would not send)
+            # leaves the decision unconsumed; left there it blocks every later
+            # decision with "already waiting". A no-op once the halt consumed it.
+            self._gate.discard()
+            raise
 
         request.decision = outcome.decision
         request.quotation_sent = outcome.sent
