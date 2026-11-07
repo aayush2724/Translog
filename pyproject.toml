@@ -36,6 +36,8 @@ api = [
     "uvicorn>=0.30",
     "redis>=5.0",
     "rq>=1.16",
+    # Seals hosted-onboarding Gmail credentials at rest (AES-256-GCM).
+    "cryptography>=43",
 ]
 # The browser worker: one queue consumer owning one persistent headless
 # Chromium with an authenticated WebCargo session. Deliberately not part of
@@ -127,6 +129,8 @@ runtime-evaluated-base-classes = ["pydantic.BaseModel", "typing.Protocol"]
 "src/translog_quote/domain/rates/transit.py" = ["N818"]
 # And `AdminRefused`: an admin request refused as asked, answered in a sentence.
 "src/translog_quote/interface/web/admin_store.py" = ["N818"]
+# And `OnboardingRefused`, on the same grounds.
+"src/translog_quote/interface/web/onboarding_store.py" = ["N818"]
 # Ports are the project's published contracts and are read far more often than
 # they are imported. Hiding their types behind TYPE_CHECKING to save an import
 # makes a six-line interface harder to read for no runtime benefit.

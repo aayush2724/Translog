@@ -460,7 +460,7 @@ class LiveSession:
         # request; nothing else here branches on it beyond choosing this
         # account's mailbox, credentials and state directory below.
         self.account = account
-        account_id = account.account_id if account is not None else None
+        account_id = account.state_id if account is not None else None
         # Injectable like every other collaborator, so a test can exercise a
         # provider that cannot identify a particular place without needing a
         # real one. The default is whatever the configured mode calls for.
@@ -472,8 +472,8 @@ class LiveSession:
         self._clock = clock or bootstrap.build_system_clock()
         # Persisted, so a restarted server still shows what happened rather
         # than an empty history for a request that plainly progressed.
-        self.audit: CollectingAudit | JsonFileAuditLog | RedisAuditLog = (
-            audit or build_audit_log(settings, account_id=account_id)
+        self.audit: CollectingAudit | JsonFileAuditLog | RedisAuditLog = audit or build_audit_log(
+            settings, account_id=account_id
         )
 
         self._durable = (
@@ -832,6 +832,12 @@ class LiveSession:
         if self._demonstration.current.last_poll_watermark is not None:
             return
         since = self._settings.demo.operations_since
+        if (
+            self.account is not None
+            and self.account.credential_source == "hosted"
+            and self.account.operations_since is not None
+        ):
+            since = self.account.operations_since
         if since is None:
             raise PermanentFailure(
                 "Operations mode has no mail cutoff yet. Set TRANSLOG_DEMO__OPERATIONS_SINCE "
@@ -1719,6 +1725,31 @@ class LiveSession:
                     sent_by_us=self._sent_provider_ids,
                 )
         return self._source.fetch_new(since=since)
+
+    @property
+    def send_authorization_revoked(self) -> bool:
+        """Whether Google refused this mailbox's send grant on the last send.
+
+        Duck-typed like ``sent_provider_ids``: a sink that does not track it
+        (the collecting sink, any stub) simply reports False.
+        """
+        return getattr(self._sink, "authorization_revoked", False) is True
+
+    @property
+    def needs_reauthorization(self) -> bool:
+        """Whether a person must reconnect this mailbox: Google refused the read
+        grant on the last poll, or the send grant on the last send."""
+        return self.last_poll_error == "GmailAuthorizationRevoked" or (
+            self.send_authorization_revoked
+        )
+
+    def mark_reconnected(self) -> None:
+        """A fresh credential was stored for this mailbox. Forget the refusals
+        of the old one; the next poll or send proves the new one."""
+        if hasattr(self._sink, "authorization_revoked"):
+            self._sink.authorization_revoked = False
+        if self.last_poll_error == "GmailAuthorizationRevoked":
+            self.last_poll_error = None
 
     def _sent_provider_ids(self) -> Collection[str]:
         """Provider ids of everything this session has delivered.
@@ -3118,7 +3149,15 @@ def build_live_session(settings: Settings) -> LiveSession | MultiAccountSession:
     else:
         from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
-        session = MultiAccountSession.build(settings)
+        if settings.onboarding.configured:
+            from translog_quote.interface.web.onboarding_store import build_onboarding_store
+
+            onboarding_store = build_onboarding_store(settings)
+            session = MultiAccountSession.build(
+                settings, disabled=lambda: onboarding_store.disabled_slots(strict=True)
+            )
+        else:
+            session = MultiAccountSession.build(settings)
 
     if session.operations_mode:
         session.resume_operations()

@@ -12,9 +12,12 @@ weight or a transit time is spelled.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
+from translog_quote import bootstrap
 from translog_quote.domain.goods_type import dangerous_goods_declared
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
@@ -23,6 +26,7 @@ from translog_quote.domain.quotation import (
 )
 from translog_quote.domain.rates import RateStrategy, rate_options
 from translog_quote.domain.rates.offers import offer_for, other_offers
+from translog_quote.domain.shipment_profile import ShipmentProfile, profile_of
 from translog_quote.domain.workflow import RequestState
 from translog_quote.interface.demo.formatting import FIELD_LABELS, render_transit
 from translog_quote.interface.demo.poc_demo import FIELD_TITLES
@@ -36,6 +40,8 @@ from translog_quote.interface.web.serialize import (
 from translog_quote.pipeline.audit import AuditEventType
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
     from translog_quote.domain.quotation import ReviewPacket
     from translog_quote.domain.rates import Rate, RateOptions, RatePreference, Selection
     from translog_quote.interface.jobs.automation import AutomationStatus
@@ -747,6 +753,288 @@ def _headline(request: LiveRequest) -> str:
 #: the request is under way and the badge would be describing the past.
 _UNTOUCHED = frozenset({RequestState.RECEIVED, RequestState.EXTRACTED, RequestState.NEEDS_INFO})
 
+#: The audit reason recorded when a first-contact enquiry for sea freight is
+#: handed to a person (pipeline/clarification_loop.py). The one place the
+#: desk records that an enquiry was sea, and which loading terms it used.
+_SEA_REASON = "out_of_scope_sea_freight"
+
+#: Quote-stage states: a quotation reached the client (it may since have been
+#: accepted or declined by them).
+_QUOTED = frozenset({RequestState.QUOTATION_SENT, RequestState.ACCEPTED, RequestState.DECLINED})
+_airport_code = bootstrap.build_airport_code_lookup()
+
+
+def sea_markers_by_request(events: Iterable[AuditEvent]) -> dict[str, tuple[str, ...]]:
+    """request_id -> the sea terms the desk recorded when it handed that enquiry
+    over, in one pass over the audit. A request with no such event is air."""
+    found: dict[str, tuple[str, ...]] = {}
+    for event in events:
+        if event.event is AuditEventType.MANUAL_REVIEW_ESCALATED and (
+            event.detail.get("reason") == _SEA_REASON
+        ):
+            found[event.request_id] = tuple(str(m) for m in event.detail.get("markers", ()))
+    return found
+
+
+def shipment_profile(
+    request: LiveRequest, sea_markers: Mapping[str, tuple[str, ...]]
+) -> ShipmentProfile:
+    """Direction, mode and load for one request, from reviewed data only."""
+    return profile_of(
+        origin=request.record.origin,
+        destination=request.record.destination,
+        sea_markers=sea_markers.get(request.request_id, ()),
+        code_of=_airport_code,
+    )
+
+
+_DIRECTIONS = ("import", "export", "domestic", "undetermined")
+_LOADS = ("lcl", "fcl", "undetermined")
+
+
+def empty_desk_counts() -> Json:
+    return {
+        "received": 0,
+        "pending": 0,
+        "quoted": 0,
+        "closed": 0,
+        "direction": dict.fromkeys(_DIRECTIONS, 0),
+        "mode": {"sea": 0, "air": 0},
+        "load": dict.fromkeys(_LOADS, 0),
+        # How every enquiry ended, all-time, so the page's filter chips carry
+        # a count before any search is run. Labels travel with the keys so the
+        # page never has its own copy of the owner's words.
+        "outcome": dict.fromkeys(OUTCOME_LABELS, 0),
+        "outcome_labels": dict(OUTCOME_LABELS),
+        # Enquiries per person who handled them, by the name they signed with.
+        "handler": {},
+    }
+
+
+def add_to_desk_counts(
+    counts: Json,
+    request: LiveRequest,
+    sea_markers: Mapping[str, tuple[str, ...]],
+    handled: Mapping[str, str] | None = None,
+) -> None:
+    """Count one request into the desk totals. Only enquiries count, so the three
+    stages and every bifurcation add up to ``received``. Load is counted for sea
+    only. Called for every request the desk holds, not just those still listed,
+    so a settled request does not drop out of "quoted" when it leaves History."""
+    if not request.looks_like_an_enquiry:
+        return
+    profile = shipment_profile(request, sea_markers)
+    counts["received"] += 1  # type: ignore[operator]
+    if stage_of(request) == "pending":
+        counts["pending"] += 1  # type: ignore[operator]
+    elif request.state in _QUOTED:
+        counts["quoted"] += 1  # type: ignore[operator]
+    else:
+        counts["closed"] += 1  # type: ignore[operator]
+    counts["outcome"][outcome_of(request)[0]] += 1  # type: ignore[index]
+    counts["direction"][profile.direction or "undetermined"] += 1  # type: ignore[index]
+    counts["mode"][profile.mode] += 1  # type: ignore[index]
+    if profile.mode == "sea":
+        counts["load"][profile.load or "undetermined"] += 1  # type: ignore[index]
+    handler = handled.get(request.request_id) if handled else None
+    if handler:
+        by_handler = counts["handler"]
+        by_handler[handler] = by_handler.get(handler, 0) + 1  # type: ignore[attr-defined, index]
+
+
+def stage_of(request: LiveRequest) -> str:
+    """Pending or completed: the one rule the Pending band, the tiles, the
+    filter bar and the archive share. A request is pending exactly while it
+    is on the Pending band — not settled, not restored already terminal — so
+    a request in manual review is pending (a person owes it a decision) and
+    the same request never shows in both bands."""
+    return "completed" if request.is_settled or request.history else "pending"
+
+
+#: The desk's operators read dates in IST, so a calendar day asked of the
+#: archive ("since 1 August") is an IST day. Display conversion is the page's
+#: (live.js); this is the one server-side place a day boundary is drawn.
+DESK_TIMEZONE = ZoneInfo("Asia/Kolkata")
+
+#: How a request ended, in the order the owner reads the past: the groups the
+#: archive is segregated into. A request still in play is the last group, so
+#: a search by reference finds it here as well as on the Active list.
+OUTCOMES: tuple[tuple[str, str, frozenset[RequestState]], ...] = (
+    ("quotation_sent", "Quotation sent", frozenset({RequestState.QUOTATION_SENT})),
+    ("accepted", "Accepted by the client", frozenset({RequestState.ACCEPTED})),
+    ("client_declined", "Declined by the client", frozenset({RequestState.DECLINED})),
+    (
+        "manual_review",
+        "Sent for manual review",
+        frozenset({RequestState.MANUAL_REVIEW, RequestState.RESOLVED}),
+    ),
+    ("declined", "Declined on the desk, not sent", frozenset({RequestState.MAKER_REJECTED})),
+    (
+        "no_rates",
+        "No rates found",
+        frozenset({RequestState.CLOSED_NO_RATES, RequestState.NO_ELIGIBLE_RATE}),
+    ),
+    ("failed", "Failed", frozenset({RequestState.FAILED})),
+)
+_IN_PROGRESS = ("in_progress", "Still in progress")
+OUTCOME_LABELS: dict[str, str] = {key: label for key, label, _ in OUTCOMES} | {
+    _IN_PROGRESS[0]: _IN_PROGRESS[1]
+}
+#: What the archive can be asked for: a stage (the page's Completed panel asks
+#: for "completed", so it never repeats the Pending band), one outcome, and
+#: one value of each bifurcation — or all of any of them.
+ARCHIVE_STAGES: frozenset[str] = frozenset({"all", "pending", "completed"})
+ARCHIVE_OUTCOMES: frozenset[str] = frozenset(OUTCOME_LABELS) | {"all"}
+ARCHIVE_DIRECTIONS: frozenset[str] = frozenset(_DIRECTIONS) | {"all"}
+ARCHIVE_MODES: frozenset[str] = frozenset({"all", "sea", "air"})
+ARCHIVE_LOADS: frozenset[str] = frozenset(_LOADS) | {"all"}
+ARCHIVE_PAGE = 25
+
+
+def outcome_of(request: LiveRequest) -> tuple[str, str]:
+    for key, label, states in OUTCOMES:
+        if request.state in states:
+            return key, label
+    return _IN_PROGRESS
+
+
+ARCHIVE_PAGE_MAX = 100
+ARCHIVE_TEXT_MAX = 200
+
+
+@dataclass(frozen=True)
+class ArchiveQuery:
+    """One archive search: plain substrings and day bounds, never a pattern."""
+
+    text: str = ""
+    since: datetime | None = None
+    until: datetime | None = None
+    stage: str = "all"
+    outcome: str = "all"
+    direction: str = "all"
+    mode: str = "all"
+    load: str = "all"
+    handler: str = ""
+    offset: int = 0
+    limit: int = ARCHIVE_PAGE
+
+    def _wants(
+        self, stage: str, outcome: str, profile: ShipmentProfile, handled_by: str | None
+    ) -> bool:
+        if self.stage != "all" and stage != self.stage:
+            return False
+        if self.handler and (handled_by or "").casefold() != self.handler.casefold():
+            return False
+        if self.outcome != "all" and outcome != self.outcome:
+            return False
+        if self.direction != "all" and (profile.direction or "undetermined") != self.direction:
+            return False
+        if self.mode != "all" and profile.mode != self.mode:
+            return False
+        # Load is a sea question: an air request matches no load, "not stated"
+        # included, exactly as the desk totals count it.
+        return self.load == "all" or (
+            profile.mode == "sea" and (profile.load or "undetermined") == self.load
+        )
+
+
+def _haystack(request: LiveRequest, account: str | None, handled_by: str | None) -> str:
+    parts = (
+        request.request_id,
+        request.subject,
+        request.client_address,
+        _headline(request),
+        request.record.origin,
+        request.record.destination,
+        status_json(request)["label"],
+        account,
+        handled_by,
+    )
+    return " ".join(str(part) for part in parts if part).casefold()
+
+
+def archive(session: LiveSession | MultiAccountSession, query: ArchiveQuery) -> Json:
+    """Every enquiry the desk holds, however old, filtered and paged.
+
+    Reads the same requests the snapshot reads: in operations mode that is the
+    whole durable store, which nothing ever deletes; a demonstration shows only
+    what it follows. The audit is read once per mailbox for the first-seen
+    dates. A request with no recorded date is listed under "all time" and found
+    by text, but is never placed inside a date range it may not belong to.
+    Filtering and ordering use cheap fields; a full row is built for the page
+    slice only. Read-only.
+    """
+    from translog_quote.interface.web.multi_account_session import MultiAccountSession
+
+    owners: list[tuple[str | None, LiveSession]]
+    if isinstance(session, MultiAccountSession):
+        owners = list(session.sessions.items())
+    else:
+        owners = [(None, session)]
+    text = query.text.casefold().strip()
+    first_seen_of = {account: first_seen_by_request(sess.audit.events) for account, sess in owners}
+    markers = {account: sea_markers_by_request(sess.audit.events) for account, sess in owners}
+    handled_of = {account: handled_by_request(sess.audit.events) for account, sess in owners}
+    found: list[tuple[datetime | None, str | None, LiveSession, LiveRequest]] = []
+    per_outcome = dict.fromkeys(OUTCOME_LABELS, 0)
+    for account, sess in owners:
+        first_seen = first_seen_of[account]
+        for request in sess.requests.values():
+            if not sess.operations_mode and not sess.in_demonstration(request.request_id):
+                continue
+            if not request.looks_like_an_enquiry:
+                continue
+            outcome = outcome_of(request)[0]
+            profile = shipment_profile(request, markers[account])
+            handled_by = handled_of[account].get(request.request_id)
+            if not query._wants(stage_of(request), outcome, profile, handled_by):
+                continue
+            seen = _first_seen(sess, request, first_seen)
+            if query.since is not None and (seen is None or seen < query.since):
+                continue
+            if query.until is not None and (seen is None or seen >= query.until):
+                continue
+            if text and text not in _haystack(request, account, handled_by):
+                continue
+            found.append((seen, account, sess, request))
+            per_outcome[outcome] += 1
+    found.sort(key=lambda item: item[0] or _OLDEST_ACTIVITY, reverse=True)
+    page = found[query.offset : query.offset + query.limit]
+    rows: list[Json] = []
+    for _, account, sess, request in page:
+        row = request_summary(
+            sess, request, markers[account], first_seen_of[account], handled_of[account]
+        )
+        if account is not None:
+            row["account"] = account
+        # Opening a settled row needs the archived flag: past its History
+        # window the ordinary snapshot has no card for it.
+        row["archived"] = request.is_settled or request.history
+        rows.append(row)
+    return {
+        "total": len(found),
+        "offset": query.offset,
+        "limit": query.limit,
+        "query": {
+            "text": query.text,
+            "since": query.since.isoformat() if query.since else None,
+            "until": query.until.isoformat() if query.until else None,
+            "stage": query.stage,
+            "outcome": query.outcome,
+            "direction": query.direction,
+            "mode": query.mode,
+            "load": query.load,
+            "handler": query.handler,
+        },
+        # How the matching requests ended, every group and its count over the
+        # whole match (not only this page), in the order the desk shows them.
+        "groups": [
+            {"key": key, "label": label, "total": per_outcome[key]}
+            for key, label in OUTCOME_LABELS.items()
+        ],
+        "items": rows,
+    }
+
 
 def _paused_notice(session: LiveSession, request: LiveRequest) -> str | None:
     """While automation is paused, say so on a request whose next step is the
@@ -880,17 +1168,76 @@ def _msds_note(msds_attached: bool | None) -> str | None:
     return None
 
 
-def _first_seen_at(session: LiveSession, request: LiveRequest) -> str | None:
+def first_seen_by_request(events: Iterable[AuditEvent]) -> dict[str, datetime]:
+    """request_id -> its earliest audit event, in one pass over the trail."""
+    seen: dict[str, datetime] = {}
+    for event in events:
+        earliest = seen.get(event.request_id)
+        if earliest is None or event.at < earliest:
+            seen[event.request_id] = event.at
+    return seen
+
+
+def handled_by_request(events: Iterable[AuditEvent]) -> dict[str, str]:
+    """request_id -> the person named in its latest operator action, in one
+    pass. The desk records a ``by`` on every action a named person takes (a
+    decision, a draft approved or closed, a goods type, a manual email, a
+    resolution) and on nothing automatic, so the last ``by`` is who handled
+    it. ``None`` for a request nobody has touched."""
+    handled: dict[str, str] = {}
+    for event in events:
+        by = event.detail.get("by")
+        if isinstance(by, str) and by.strip():
+            handled[event.request_id] = by.strip()
+    return handled
+
+
+def _handled_by(
+    session: LiveSession,
+    request: LiveRequest,
+    handled: Mapping[str, str] | None = None,
+) -> str | None:
+    if handled is None:
+        handled = handled_by_request(
+            event for event in session.audit.events if event.request_id == request.request_id
+        )
+    return handled.get(request.request_id)
+
+
+def _first_seen(
+    session: LiveSession,
+    request: LiveRequest,
+    first_seen: Mapping[str, datetime] | None = None,
+) -> datetime | None:
     """The earliest time this request is known to have been seen: the live
     enquiry's receipt time, or — for a request restored from the store, which
-    carries no enquiry email — the earliest persisted audit event for it."""
+    carries no enquiry email — the earliest persisted audit event for it.
+    ``None`` when neither exists; a date is never guessed."""
     if request.enquiry is not None:
-        return request.enquiry.received_at.isoformat()
-    times = [event.at for event in session.audit.events if event.request_id == request.request_id]
-    return min(times).isoformat() if times else None
+        return request.enquiry.received_at
+    if first_seen is None:
+        first_seen = first_seen_by_request(
+            event for event in session.audit.events if event.request_id == request.request_id
+        )
+    return first_seen.get(request.request_id)
 
 
-def request_summary(session: LiveSession, request: LiveRequest) -> Json:
+def _first_seen_at(
+    session: LiveSession,
+    request: LiveRequest,
+    first_seen: Mapping[str, datetime] | None = None,
+) -> str | None:
+    seen = _first_seen(session, request, first_seen)
+    return seen.isoformat() if seen is not None else None
+
+
+def request_summary(
+    session: LiveSession,
+    request: LiveRequest,
+    sea_markers: Mapping[str, tuple[str, ...]] | None = None,
+    first_seen: Mapping[str, datetime] | None = None,
+    handled: Mapping[str, str] | None = None,
+) -> Json:
     """One dashboard row.
 
     Carries enough to be useful before extraction has filled anything in: the
@@ -903,8 +1250,13 @@ def request_summary(session: LiveSession, request: LiveRequest) -> Json:
     """
     received = request.enquiry.received_at if request.enquiry else None
     fields = request.shipment_field_count
+    if sea_markers is None:
+        sea_markers = sea_markers_by_request(session.audit.events)
     return {
         "request_id": request.request_id,
+        # Import/Export, Sea/Air, LCL/FCL — decided from reviewed data only;
+        # None means not determined, never a guess (domain/shipment_profile.py).
+        "profile": shipment_profile(request, sea_markers).as_json(),
         "is_new": request.state in _UNTOUCHED,
         "headline": _headline(request),
         # What the pipeline's own extraction found, reported so the operator
@@ -934,8 +1286,11 @@ def request_summary(session: LiveSession, request: LiveRequest) -> Json:
         # enquiry email, absent on a request restored from the store) this falls
         # back to the earliest audit event, so a restored request still has an
         # age the operations healthcheck can measure staleness against.
-        "first_seen_at": _first_seen_at(session, request),
+        "first_seen_at": _first_seen_at(session, request, first_seen),
         "status": status_json(request),
+        "stage": stage_of(request),
+        "outcome": dict(zip(("key", "label"), outcome_of(request), strict=True)),
+        "handled_by": _handled_by(session, request, handled),
         "awaiting_clarification": request.awaiting_clarification_approval,
         # Why this request has no rates, when it has none. Reported rather
         # than hidden: a request stuck before pricing looks idle otherwise.
@@ -1147,6 +1502,7 @@ def snapshot(
     *,
     selected: str | None = None,
     now: datetime | None = None,
+    include_archived: bool = False,
 ) -> Json:
     """Everything the browser may know, in one shape.
 
@@ -1173,11 +1529,18 @@ def snapshot(
     `now` is the instant the History window is measured against; it defaults
     to the session's own clock and exists so a test can look an hour ahead
     without a movable clock.
+
+    `include_archived` is the one relaxation of the window: a request opened
+    from the archive is served in full however long ago it settled. The desk
+    lists are untouched by it, and nothing on a settled request can be acted
+    on, so it widens what can be read, not what can be done.
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
     if isinstance(session, MultiAccountSession):
-        return _multi_snapshot(session, selected=selected, now=now)
+        return _multi_snapshot(
+            session, selected=selected, now=now, include_archived=include_archived
+        )
     at = now or session.now()
 
     # Operations mode follows the store, not the demonstration's request_ids
@@ -1201,12 +1564,19 @@ def snapshot(
     )
     history = [r for r in followed if (r.is_settled or r.history) and _in_history_window(r, at)]
     chosen = session.requests.get(selected) if selected else None
-    if chosen is not None and (chosen.is_settled or chosen.history):
+    if chosen is not None and (chosen.is_settled or chosen.history) and not include_archived:
         # Off the desk means off the detail pane too, so the page cannot keep
         # showing a request that has no card anywhere.
         chosen = chosen if _in_history_window(chosen, at) else None
     demonstration = session.demonstration
+    sea_markers = sea_markers_by_request(session.audit.events)
+    first_seen = first_seen_by_request(session.audit.events)
+    handled = handled_by_request(session.audit.events)
+    counts = empty_desk_counts()
+    for request in followed:
+        add_to_desk_counts(counts, request, sea_markers, handled)
     return {
+        "counts": counts,
         "demonstration": {
             "active": demonstration.is_active,
             "startup_mode": "operations" if session.operations_mode else "demonstration",
@@ -1236,11 +1606,17 @@ def snapshot(
         # The desk-wide pause, from the value cached on the last poll (or the
         # last pause/resume) — the render path never reads shared state.
         "automation": automation_json(session.automation_status),
-        "requests": [request_summary(session, request) for request in active],
+        "requests": [
+            request_summary(session, request, sea_markers, first_seen, handled)
+            for request in active
+        ],
         # Terminal requests, restored from the store. Sent to the browser but
         # hidden behind a filter by default, so the desk leads with live work
         # while a settled request stays inspectable rather than gone.
-        "history": [request_summary(session, request) for request in history],
+        "history": [
+            request_summary(session, request, sea_markers, first_seen, handled)
+            for request in history
+        ],
         "selected": None if chosen is None else request_detail(session, chosen),
         "audit": audit_json(session.audit.events),
         "poll": {
@@ -1256,7 +1632,7 @@ def snapshot(
             "last_checked_at": session.last_poll_at.isoformat() if session.last_poll_at else None,
             "error": session.last_poll_error,
             "mailbox_problems": [_mailbox_problem(None, session)]
-            if session.last_poll_error
+            if _has_mailbox_problem(session)
             else [],
         },
     }
@@ -1267,18 +1643,28 @@ def snapshot(
 _REAUTH_ERRORS = frozenset({"GmailAuthorizationRevoked"})
 
 
+def _has_mailbox_problem(session: LiveSession) -> bool:
+    return bool(session.last_poll_error) or session.send_authorization_revoked
+
+
 def _mailbox_problem(account: str | None, session: LiveSession) -> Json:
-    """One mailbox whose last poll failed: which, and whether a person must
-    re-authorise it (it will not come back by itself) or it is retrying."""
+    """One mailbox whose last poll or last send failed: which, and whether a
+    person must re-authorise it (it will not come back by itself) or it is
+    retrying. A revoked SEND grant counts even while the read side polls fine."""
     return {
         "account": account,
         "address": session.mailbox_address,
-        "needs_reauth": session.last_poll_error in _REAUTH_ERRORS,
+        "needs_reauth": session.last_poll_error in _REAUTH_ERRORS
+        or session.send_authorization_revoked,
     }
 
 
 def _multi_snapshot(
-    session: MultiAccountSession, *, selected: str | None = None, now: datetime | None = None
+    session: MultiAccountSession,
+    *,
+    selected: str | None = None,
+    now: datetime | None = None,
+    include_archived: bool = False,
 ) -> Json:
     """The unified snapshot across every account's session.
 
@@ -1290,13 +1676,18 @@ def _multi_snapshot(
     that stamped the settle."""
     active_pairs: list[tuple[datetime, Json]] = []
     history_rows: list[Json] = []
+    counts = empty_desk_counts()
     for account_id, sess in session.sessions.items():
         at = now or sess.now()
+        sea_markers = sea_markers_by_request(sess.audit.events)
+        first_seen = first_seen_by_request(sess.audit.events)
+        handled = handled_by_request(sess.audit.events)
         if sess.operations_mode:
             followed = list(sess.requests.values())
         else:
             followed = [r for r in sess.requests.values() if sess.in_demonstration(r.request_id)]
         for request in followed:
+            add_to_desk_counts(counts, request, sea_markers, handled)
             # Two groups only: History is terminal/completed (settled, or restored
             # already terminal) and only while inside its HISTORY_RETENTION
             # window; Active is everything else, any age. A live-settled request
@@ -1305,11 +1696,11 @@ def _multi_snapshot(
             if request.history or request.is_settled:
                 if not _in_history_window(request, at):
                     continue
-                row = request_summary(sess, request)
+                row = request_summary(sess, request, sea_markers, first_seen, handled)
                 row["account"] = account_id
                 history_rows.append(row)
             else:
-                row = request_summary(sess, request)
+                row = request_summary(sess, request, sea_markers, first_seen, handled)
                 row["account"] = account_id
                 active_pairs.append((_activity_at(request), row))
     # Newest activity first, across all accounts.
@@ -1323,7 +1714,11 @@ def _multi_snapshot(
                 # Same rule as the single-account path: past its History window a
                 # settled request has no card, so it has no detail pane either.
                 settled = chosen.is_settled or chosen.history
-                if settled and not _in_history_window(chosen, now or sess.now()):
+                if (
+                    settled
+                    and not include_archived
+                    and not _in_history_window(chosen, now or sess.now())
+                ):
                     break
                 chosen_detail = request_detail(sess, chosen)
                 chosen_detail["account"] = account_id
@@ -1347,6 +1742,7 @@ def _multi_snapshot(
     )
 
     return {
+        "counts": counts,
         "demonstration": {
             "active": any(s.demonstration.is_active for s in session.sessions.values()),
             "startup_mode": "operations" if session.operations_mode else "demonstration",
@@ -1387,7 +1783,7 @@ def _multi_snapshot(
             "mailbox_problems": [
                 _mailbox_problem(account_id, sess)
                 for account_id, sess in session.sessions.items()
-                if sess.last_poll_error
+                if _has_mailbox_problem(sess)
             ],
         },
     }

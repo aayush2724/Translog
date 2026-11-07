@@ -26,7 +26,12 @@ from translog_quote.adapters.email.gmail_send import (
     build_mime,
 )
 from translog_quote.domain.email import OutboundMessage
-from translog_quote.errors import ContractViolation, PermanentFailure, TransientFailure
+from translog_quote.errors import (
+    ContractViolation,
+    GmailAuthorizationRevoked,
+    PermanentFailure,
+    TransientFailure,
+)
 
 MESSAGE = OutboundMessage(
     to_address="client@example.com",
@@ -177,6 +182,31 @@ def test_a_failed_send_is_not_recorded_as_delivered() -> None:
     assert sink.sent == []
 
 
+def test_the_sink_remembers_a_revoked_grant_until_a_send_succeeds() -> None:
+    revoked = GmailEmailSink(
+        StubTransport(fail=GmailAuthorizationRevoked("invalid_grant")), sender_address=SENDER
+    )
+    assert revoked.authorization_revoked is False
+
+    with pytest.raises(GmailAuthorizationRevoked):
+        revoked.send(MESSAGE)
+    assert revoked.authorization_revoked is True
+
+    healed = GmailEmailSink(StubTransport(), sender_address=SENDER)
+    healed.authorization_revoked = True
+    healed.send(MESSAGE)
+    assert healed.authorization_revoked is False
+
+
+def test_an_ordinary_send_failure_is_not_a_revoked_grant() -> None:
+    sink = GmailEmailSink(StubTransport(fail=TransientFailure("boom")), sender_address=SENDER)
+
+    with pytest.raises(TransientFailure):
+        sink.send(MESSAGE)
+
+    assert sink.authorization_revoked is False
+
+
 def test_the_sink_refuses_to_build_without_a_sender_address() -> None:
     with pytest.raises(PermanentFailure, match="sender address"):
         GmailEmailSink(StubTransport(), sender_address="")
@@ -259,6 +289,29 @@ def test_a_rejected_send_credential_says_which_command_fixes_it(tmp_path: Path) 
 
     with pytest.raises(PermanentFailure, match="gmail-auth-send"):
         transport_for(tmp_path, client).post_json(SEND_PATH, {"raw": "eA=="})
+
+
+@pytest.mark.parametrize("status", [400, 401])
+def test_a_revoked_send_grant_is_classed_as_needing_a_new_consent(
+    tmp_path: Path, status: int
+) -> None:
+    """The send token can be revoked on its own (live, 2026-11-05) while the
+    read token still works, so the send side has to say so in the same class."""
+    client = RecordingClient(httpx.Response(status, json={"error": "invalid_grant"}))
+
+    with pytest.raises(GmailAuthorizationRevoked, match="invalid_grant"):
+        transport_for(tmp_path, client).post_json(SEND_PATH, {"raw": "eA=="})
+
+    assert len(client.requests) == 1  # the refusal is final, never retried
+
+
+def test_a_send_token_endpoint_outage_is_not_called_a_revoked_grant(tmp_path: Path) -> None:
+    client = RecordingClient(httpx.Response(503, json={"error": "backend_error"}))
+
+    with pytest.raises(PermanentFailure) as excinfo:
+        transport_for(tmp_path, client).post_json(SEND_PATH, {"raw": "eA=="})
+
+    assert not isinstance(excinfo.value, GmailAuthorizationRevoked)
 
 
 def test_a_permanent_send_failure_is_never_retried(tmp_path: Path) -> None:
