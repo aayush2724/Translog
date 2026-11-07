@@ -83,6 +83,26 @@
       </section>
     </div>
 
+    <section id="mailbox-section" class="admin-card mailbox-card" aria-labelledby="mailbox-title" hidden>
+      <h2 id="mailbox-title">Employee mailboxes</h2>
+      <p class="card-lead">Connect a Gmail mailbox without touching the server: create a one-time link
+         for a slot, send it to the employee, and they sign in with Google on their own device.
+         Nothing is shown to you except the link, once.</p>
+      <p class="hint">While Translog’s Google app is in Testing mode, add the employee’s address as a
+         Test user in Google Cloud first, or Google will refuse the sign-in.</p>
+      <label class="mailbox-by">Your name, for the record
+        <input id="mailbox-by" name="by" type="text" autocomplete="name" required>
+      </label>
+      <div id="mailbox-link" class="mailbox-link" hidden>
+        <p class="mailbox-link-title">One-time link for <strong id="mailbox-link-slot"></strong> — shown only now</p>
+        <input id="mailbox-link-value" type="text" readonly aria-label="One-time connection link">
+        <button id="mailbox-link-copy" class="btn" type="button">Copy link</button>
+        <button id="mailbox-link-hide" class="btn" type="button">Hide link</button>
+        <p class="hint" id="mailbox-link-expiry"></p>
+      </div>
+      <ul id="mailbox-list" class="mailbox-list"></ul>
+    </section>
+
     <section class="admin-card audit-card" aria-labelledby="audit-title">
       <h2 id="audit-title">Recent changes</h2>
       <p class="card-lead">Every change made here, newest first, with who made it. Values are never recorded.</p>

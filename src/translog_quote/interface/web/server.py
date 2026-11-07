@@ -18,21 +18,26 @@ import json
 import os
 import threading
 import time
+from datetime import date, datetime, timedelta
+from datetime import time as time_of_day
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from translog_quote.domain.quotation import NotADecision
 from translog_quote.errors import AutomationStateUnavailable, TranslogError
 from translog_quote.interface.web import live_serialize, serialize
 from translog_quote.interface.web.admin import AdminConsole, AdminRefused, Credential
+from translog_quote.interface.web.admin_store import checked_operator
 from translog_quote.interface.web.live_poller import LivePoller
 from translog_quote.interface.web.live_session import (
     LiveSequenceError,
     LiveSession,
     build_live_session,
 )
+from translog_quote.interface.web.onboarding import PENDING_TTL_SECONDS, Outcome, slots_payload
+from translog_quote.interface.web.onboarding_store import OnboardingRefused
 from translog_quote.interface.web.session import DemoSequenceError, DemoSession
 from translog_quote.observability import get_logger
 
@@ -41,6 +46,7 @@ if TYPE_CHECKING:
 
     from translog_quote.config import Settings
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
+    from translog_quote.interface.web.onboarding import OnboardingService
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -119,6 +125,31 @@ _ADMIN_PAGE_PATHS: frozenset[str] = frozenset({"/admin", "/admin.html"})
 #: making it and is audited; the validation lives in `AdminConsole`, never here.
 _ADMIN_ACTIONS: frozenset[str] = frozenset({"secrets/rotate"})
 
+#: The mailbox-slot actions of the admin console (hosted Gmail onboarding). A
+#: separate table from `_ADMIN_ACTIONS` so "the rotation is the only secret
+#: action" stays true; each one names a person, is audited by the service and
+#: sits behind the same admin session and cross-site guard.
+_MAILBOX_ACTIONS: frozenset[str] = frozenset(
+    {"invite", "reauth", "disable", "enable", "disconnect"}
+)
+
+#: The employee-facing connect page. Public, like the sign-in surface, but
+#: served only when onboarding is configured. Committed source, no client data.
+_ONBOARD_FILES: dict[str, tuple[str, str]] = {
+    "/onboard": ("onboard.html", "text/html; charset=utf-8"),
+    "/onboard.html": ("onboard.html", "text/html; charset=utf-8"),
+    "/onboard.css": ("onboard.css", "text/css; charset=utf-8"),
+    "/onboard.js": ("onboard.js", "text/javascript; charset=utf-8"),
+}
+
+#: The binding cookie: set when the employee clicks "Connect with Google" and
+#: required when Google redirects back, so a callback replayed from another
+#: browser is refused. `SameSite=Lax` because the return is a cross-site
+#: top-level navigation, which Strict cookies do not accompany.
+_ONBOARD_COOKIE = "translog_onboard"  # noqa: S105 - cookie name, not a secret
+_ONBOARD_COOKIE_PATH = "/onboard"
+_MAX_CALLBACK_PARAM = 2048
+
 #: Every action a browser may take. Each advances the session through the same
 #: methods the tests drive; the approval boundary lives in the session and the
 #: workflow behind it, never in this table.
@@ -138,6 +169,21 @@ def _str_or_none(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _redact_onboarding_query(request_line: str) -> str:
+    """Drop the query string from an ``/onboard`` access-log line.
+
+    Google's redirect carries the one-time ``code`` and the ``state`` in the
+    query; neither belongs in a log. The request line looks like
+    ``"GET /onboard/callback?code=... HTTP/1.1" 302 -``.
+    """
+    method, sep, rest = request_line.partition(" ")
+    target, sep2, tail = rest.partition(" ")
+    if not sep or not sep2 or not target.startswith("/onboard"):
+        return request_line
+    path = target.partition("?")[0]
+    return f"{method} {path} {tail}" if "?" in target else request_line
+
+
 def _selected(query: str) -> str | None:
     """The `request_id` from a query string, if there is exactly one.
 
@@ -149,6 +195,71 @@ def _selected(query: str) -> str | None:
         if key == "request_id" and value:
             return unquote(value)
     return None
+
+
+def _archived(query: str) -> bool:
+    """Whether a state read asks for a request past its History window."""
+    return parse_qs(query, keep_blank_values=False).get("archived", [""])[-1] == "1"
+
+
+def _desk_day(value: str, name: str) -> datetime:
+    """Midnight IST at the start of a calendar day given as ``YYYY-MM-DD``."""
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"{name} must be a date like 2026-01-31") from None
+    return datetime.combine(day, time_of_day.min, tzinfo=live_serialize.DESK_TIMEZONE)
+
+
+def _count(value: str | None, name: str, default: int) -> int:
+    if value is None:
+        return default
+    try:
+        number = int(value)
+    except ValueError:
+        raise ValueError(f"{name} must be a whole number") from None
+    if number < 0:
+        raise ValueError(f"{name} must not be negative")
+    return number
+
+
+def _archive_query(query: str) -> live_serialize.ArchiveQuery:
+    """The archive search a query string asks for, or ValueError in words.
+
+    Parsed, bounded and never used to build a path: the text is matched as a
+    plain substring, the days are IST calendar days (``until`` inclusive), and
+    the page size is clamped rather than refused.
+    """
+    params = parse_qs(query, keep_blank_values=False)
+
+    def one(name: str) -> str | None:
+        values = params.get(name)
+        return values[-1] if values else None
+
+    def choice(name: str, allowed: frozenset[str]) -> str:
+        value = one(name) or "all"
+        if value not in allowed:
+            raise ValueError(f"{name} must be one of " + ", ".join(sorted(allowed)))
+        return value
+
+    since = one("since")
+    until = one("until")
+    return live_serialize.ArchiveQuery(
+        text=(one("q") or "")[: live_serialize.ARCHIVE_TEXT_MAX],
+        since=_desk_day(since, "since") if since else None,
+        until=_desk_day(until, "until") + timedelta(days=1) if until else None,
+        stage=choice("stage", live_serialize.ARCHIVE_STAGES),
+        outcome=choice("outcome", live_serialize.ARCHIVE_OUTCOMES),
+        direction=choice("direction", live_serialize.ARCHIVE_DIRECTIONS),
+        mode=choice("mode", live_serialize.ARCHIVE_MODES),
+        load=choice("load", live_serialize.ARCHIVE_LOADS),
+        handler=(one("handler") or "")[: live_serialize.ARCHIVE_TEXT_MAX],
+        offset=_count(one("offset"), "offset", 0),
+        limit=min(
+            max(_count(one("limit"), "limit", live_serialize.ARCHIVE_PAGE), 1),
+            live_serialize.ARCHIVE_PAGE_MAX,
+        ),
+    )
 
 
 def _live_poll(session: LiveSession | MultiAccountSession, body: dict[str, object]) -> None:
@@ -315,9 +426,7 @@ def _live_pause_automation(
     can be queued meanwhile. The session refuses an unnamed operator and a
     second pause over a standing one.
     """
-    session.pause_automation(
-        by=str(body.get("by", "")), reason=str(body.get("reason", "") or "")
-    )
+    session.pause_automation(by=str(body.get("by", "")), reason=str(body.get("reason", "") or ""))
 
 
 def _live_resume_automation(
@@ -328,9 +437,7 @@ def _live_resume_automation(
     session.resume_automation(by=str(body.get("by", "")))
 
 
-_LIVE_ACTIONS: dict[
-    str, Callable[[LiveSession | MultiAccountSession, dict[str, object]], None]
-] = {
+_LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, object]], None]] = {
     "poll": _live_poll,
     "clarification/approve": _live_approve_clarification,
     "clarification/close": _live_close_clarification,
@@ -355,8 +462,10 @@ _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     (
         "Content-Security-Policy",
         "default-src 'none'; script-src 'self'; style-src 'self'; "
-        "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'",
+        "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'",
     ),
+    ("X-Frame-Options", "DENY"),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
     ("Cache-Control", "no-store"),
@@ -381,18 +490,20 @@ class DemoServer(ThreadingHTTPServer):
         *,
         live_session: LiveSession | MultiAccountSession | None = None,
         poll_interval_seconds: float | None = None,
+        onboarding: OnboardingService | None = None,
     ) -> None:
         super().__init__(address, DemoRequestHandler)
         self._settings = settings
+        # Hosted Gmail onboarding; None when it is not configured, in which
+        # case the /onboard routes and the admin mailbox actions answer 404.
+        self.onboarding = onboarding
         self.lock = threading.Lock()
         self.session = DemoSession(settings)
         self.live = live_session
         # The admin console: the two rotatable secrets. It needs settings for
         # its store; the scripted POC without settings has no console (its
         # routes answer 404 there).
-        self.admin: AdminConsole | None = (
-            AdminConsole(settings) if settings is not None else None
-        )
+        self.admin: AdminConsole | None = AdminConsole(settings) if settings is not None else None
         # The live view has no "check mail": the mailbox is read here, on a
         # timer, under the same lock the request handlers take. Started only
         # when an interval is given, so a test that wants to drive `poll()`
@@ -531,6 +642,10 @@ class _LoginLimiter:
 
 _LOGIN_LIMITER = _LoginLimiter()
 
+#: Invalid onboarding links and callbacks, per client address. Its own counter,
+#: so a guesser at /onboard cannot lock an operator out of /login.
+_ONBOARD_LIMITER = _LoginLimiter()
+
 #: How long a readiness verdict is reused. /health/ready is unauthenticated and
 #: opened a fresh Redis connection on every hit, so anyone could spend the
 #: Redis quota with a loop (2026-10-24 review); now at most one ping per window.
@@ -641,6 +756,9 @@ def _binds_publicly(host: str) -> bool:
 
 class DemoRequestHandler(BaseHTTPRequestHandler):
     server_version = "TranslogPOC/0.1"
+    #: Applied to the connection socket, so a client that opens a connection and
+    #: stalls cannot hold a thread (and the public /onboard routes) indefinitely.
+    timeout = 30
 
     @property
     def _demo(self) -> DemoServer:
@@ -740,7 +858,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         else the app logs."""
         from translog_quote.observability import get_logger
 
-        get_logger("interface.web").info("%s %s", self.address_string(), fmt % args)
+        get_logger("interface.web").info(
+            "%s %s", self.address_string(), _redact_onboarding_query(fmt % args)
+        )
 
     # ------------------------------------------------------------- routing --
 
@@ -767,9 +887,16 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_bytes((_STATIC_DIR / filename).read_bytes(), content_type)
             return
 
+        # Hosted Gmail onboarding: the employee's connect page and Google's
+        # callback. Public by design (the link is the credential), a closed
+        # table, and absent entirely when onboarding is not configured.
+        if path in _ONBOARD_FILES or path == "/onboard/callback":
+            self._do_onboard_get(path, query)
+            return
+
         # The admin console: its own gate, its own cookie. An operator session
         # does not open it; a console with no admin secret is not served at all.
-        if path in _ADMIN_FILES or path == "/api/admin/state":
+        if path in _ADMIN_FILES or path in {"/api/admin/state", "/api/admin/mailboxes"}:
             self._do_admin_get(path)
             return
 
@@ -788,7 +915,28 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "not found"}, status=404)
                 return
             with self._demo.lock:
-                self._send_json(live_serialize.snapshot(live, selected=_selected(query)))
+                self._send_json(
+                    live_serialize.snapshot(
+                        live, selected=_selected(query), include_archived=_archived(query)
+                    )
+                )
+            return
+
+        if path == "/api/live/archive":
+            # A read over every request the desk holds, however old. Same
+            # sign-in as the state read; the filters are parsed and bounded,
+            # and a malformed one is refused in words rather than guessed at.
+            live = self._demo.live
+            if live is None:
+                self._send_json({"error": "not found"}, status=404)
+                return
+            try:
+                asked = _archive_query(query)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            with self._demo.lock:
+                self._send_json(live_serialize.archive(live, asked))
             return
 
         table = _LIVE_FILES if self._demo.is_live else _STATIC_FILES
@@ -844,6 +992,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/admin/"):
             self._do_admin_post(path.removeprefix("/api/admin/"))
+            return
+        if path in {"/onboard/inspect", "/onboard/start"}:
+            self._do_onboard_post(path.removeprefix("/onboard/"))
             return
 
         if not self._authenticated():
@@ -932,9 +1083,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "invalid credentials"}, status=401)
             return
         _LOGIN_LIMITER.succeeded(client)
-        self._send_json(
-            {"ok": True}, set_cookie=_set_session_header(_mint_session(credential.key))
-        )
+        self._send_json({"ok": True}, set_cookie=_set_session_header(_mint_session(credential.key)))
 
     def _client_key(self) -> str:
         """The address a sign-in attempt is counted against. Behind Railway's
@@ -1024,14 +1173,26 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             filename, content_type = static
             self._send_bytes((_STATIC_DIR / filename).read_bytes(), content_type)
             return
+        if path == "/api/admin/mailboxes":
+            self._send_json(self._mailboxes_state())
+            return
         with self._demo.lock:
             self._send_json(console.state())
+
+    def _mailboxes_state(self) -> dict[str, object]:
+        service = self._demo.onboarding
+        if service is None:
+            return {"configured": False, "slots": []}
+        return {"configured": True, "slots": slots_payload(service.slot_table())}
 
     def _do_admin_post(self, name: str) -> None:
         """One admin action: a named person rotating a secret. The console
         validates and audits; a refusal comes back as a 409 sentence. Rotating
         the admin secret re-mints this very session under the new key."""
         console = self._demo.admin
+        if name.startswith("mailboxes/"):
+            self._do_mailbox_post(name.removeprefix("mailboxes/"))
+            return
         if console is None or name not in _ADMIN_ACTIONS:
             self._send_json({"error": "not found"}, status=404)
             return
@@ -1065,6 +1226,155 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             _log.exception("Unhandled failure in admin action %s", name)
             self._send_json({"error": type(exc).__name__}, status=500)
 
+    def _do_mailbox_post(self, action: str) -> None:
+        """One mailbox-slot action by a named admin. The service validates and
+        audits; a refusal is a 409 sentence. The invite response carries the full
+        link — the one time it is ever shown."""
+        service = self._demo.onboarding
+        if service is None or action not in _MAILBOX_ACTIONS:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        if not self._admin_authenticated():
+            self._send_json({"error": "unauthorized"}, status=401)
+            return
+        if self._rejects_cross_site():
+            self._send_json({"error": "forbidden"}, status=403)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        slot = body.get("slot")
+        extra: dict[str, object] = {}
+        try:
+            operator = checked_operator(body.get("by"))
+            if not isinstance(slot, str):
+                raise OnboardingRefused("That is not one of the 16 mailbox slots.")
+            if action in {"invite", "reauth"}:
+                address = body.get("address")
+                if not isinstance(address, str):
+                    raise OnboardingRefused("That does not look like an email address.")
+                issued = service.create_invite(
+                    slot=slot, address=address, operator=operator, reauth=action == "reauth"
+                )
+                extra = {
+                    "link": issued.url,
+                    "expires_at": issued.expires_at.isoformat() if issued.expires_at else None,
+                }
+            elif action == "disconnect":
+                extra = {"revoked_at_google": service.disconnect(slot=slot, operator=operator)}
+            else:
+                service.set_disabled(slot=slot, disabled=action == "disable", operator=operator)
+            self._send_json({"ok": True, **extra, **self._mailboxes_state()})
+        except (AdminRefused, OnboardingRefused) as exc:
+            self._send_json({"error": str(exc)}, status=409)
+        except Exception as exc:  # noqa: BLE001 - the boundary of the process
+            _log.exception("Unhandled failure in mailbox action %s", action)
+            self._send_json({"error": type(exc).__name__}, status=500)
+
+    # ------------------------------------------------------------- onboard --
+
+    def _do_onboard_get(self, path: str, query: str) -> None:
+        """The connect page and its assets, or Google's callback.
+
+        The callback is authenticated by the server-held `state` and by the
+        binding cookie of the browser that started the consent — never by the
+        link — and always ends in a 302 to `/onboard?result=<closed set>`: the
+        target is built here from the outcome enum, never from request input."""
+        service = self._demo.onboarding
+        if service is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        static = _ONBOARD_FILES.get(path)
+        if static is not None:
+            filename, content_type = static
+            self._send_bytes((_STATIC_DIR / filename).read_bytes(), content_type)
+            return
+        client = "onboard:" + self._client_key()
+        if _ONBOARD_LIMITER.retry_after(client):
+            self._redirect(
+                f"/onboard?result={Outcome.UNAVAILABLE.value}",
+                set_cookie=self._clear_onboard_cookie(),
+            )
+            return
+        params = parse_qs(query, keep_blank_values=False)
+
+        def first(name: str) -> str | None:
+            values = params.get(name)
+            return values[0][:_MAX_CALLBACK_PARAM] if values else None
+
+        try:
+            result = service.complete(
+                code=first("code"),
+                state=first("state"),
+                error=first("error"),
+                binding=_cookie_value(self.headers.get("Cookie"), _ONBOARD_COOKIE),
+            )
+            outcome = result.outcome
+        except Exception:  # noqa: BLE001 - the public edge: a person sees a sentence, not a trace
+            _log.exception("Unhandled failure completing an onboarding callback")
+            outcome = Outcome.UNAVAILABLE
+        if outcome is Outcome.INVALID_STATE:
+            _ONBOARD_LIMITER.failed(client)
+        self._redirect(f"/onboard?result={outcome.value}", set_cookie=self._clear_onboard_cookie())
+
+    def _do_onboard_post(self, name: str) -> None:
+        """`inspect` (is this link usable, and for which address) and `start`
+        (begin consent, return Google's URL). The link travels in the JSON body,
+        never a URL; every bad link answers the same 404."""
+        service = self._demo.onboarding
+        if service is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        if self._rejects_cross_site():
+            self._send_json({"error": "forbidden"}, status=403)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        client = "onboard:" + self._client_key()
+        wait = _ONBOARD_LIMITER.retry_after(client)
+        if wait:
+            self._send_json({"error": "too many attempts", "retry_after_seconds": wait}, status=429)
+            return
+        link = body.get("link")
+        link = link if isinstance(link, str) else ""
+        try:
+            if name == "inspect":
+                view = service.inspect(link)
+                if view is None:
+                    _ONBOARD_LIMITER.failed(client)
+                    self._send_json({"error": "invalid"}, status=404)
+                    return
+                self._send_json({"status": view.status.value, "address": view.address})
+                return
+            started = service.start(link)
+        except Exception:  # noqa: BLE001 - the public edge
+            _log.exception("Unhandled failure in onboarding %s", name)
+            self._send_json({"error": "unavailable"}, status=503)
+            return
+        if started is None:
+            _ONBOARD_LIMITER.failed(client)
+            self._send_json({"error": "invalid"}, status=404)
+            return
+        self._send_json(
+            {"url": started.url},
+            set_cookie=(
+                f"{_ONBOARD_COOKIE}={started.browser_binding}; HttpOnly; Secure; SameSite=Lax; "
+                f"Path={_ONBOARD_COOKIE_PATH}; Max-Age={PENDING_TTL_SECONDS}"
+            ),
+        )
+
+    @staticmethod
+    def _clear_onboard_cookie() -> str:
+        return (
+            f"{_ONBOARD_COOKIE}=; HttpOnly; Secure; SameSite=Lax; "
+            f"Path={_ONBOARD_COOKIE_PATH}; Max-Age=0"
+        )
+
     # ---------------------------------------------------------------- live --
 
     def _do_live_post(self, name: str) -> None:
@@ -1090,7 +1400,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             with self._demo.lock:
                 _LIVE_ACTIONS[name](live, body)
                 self._send_json(
-                    live_serialize.snapshot(live, selected=_str_or_none(body.get("request_id")))
+                    live_serialize.snapshot(
+                        live,
+                        selected=_str_or_none(body.get("request_id")),
+                        include_archived=body.get("archived") is True,
+                    )
                 )
         except (LiveSequenceError, NotADecision) as exc:
             # A client error: the operator asked for something out of order, or
@@ -1194,12 +1508,14 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"error": "unauthorized"}, status=401)
 
-    def _redirect(self, location: str) -> None:
+    def _redirect(self, location: str, *, set_cookie: str | None = None) -> None:
         """A 302 to a same-origin path, carrying the standard security headers
         and no body."""
         self.send_response(302)
         self.send_header("Location", location)
         self.send_header("Content-Length", "0")
+        if set_cookie is not None:
+            self.send_header("Set-Cookie", set_cookie)
         for header, value in _SECURITY_HEADERS:
             self.send_header(header, value)
         self.end_headers()
@@ -1301,8 +1617,22 @@ def run(
             return 2
         interval = live_settings.demo.poll_interval_seconds
 
+    onboarding = None
+    if live_session is not None:
+        from translog_quote.interface.web.onboarding import build_onboarding_service
+
+        try:
+            onboarding = build_onboarding_service(live_settings, live_session)
+        except Exception as exc:  # noqa: BLE001 - a bad key must be read at start-up, not as a 500
+            print(f"Cannot start hosted Gmail onboarding: {exc}")
+            return 2
+
     with DemoServer(
-        (host, port), settings, live_session=live_session, poll_interval_seconds=interval
+        (host, port),
+        settings,
+        live_session=live_session,
+        poll_interval_seconds=interval,
+        onboarding=onboarding,
     ) as server:
         if live_session is None or interval is None:
             # The scripted POC. Both are set together or not at all, so this

@@ -140,6 +140,183 @@ function render() {
   renderAudit();
 }
 
+/* ---- Employee mailboxes -------------------------------------------------
+   The server owns every decision (slot rules, who may connect, what a link
+   is); this only shows its table and sends the five actions. The one-time
+   link lives in memory for as long as it is on screen and is never stored. */
+
+const SLOT_LABELS = {
+  available: { text: "Available", cls: "secret-env" },
+  pending_connection: { text: "Waiting for the employee", cls: "secret-env" },
+  connected: { text: "Connected", cls: "secret-rotated" },
+  reauth_required: { text: "Needs reconnecting", cls: "secret-missing" },
+  disabled: { text: "Paused", cls: "secret-env" },
+  error: { text: "Needs attention", cls: "secret-missing" },
+  file: { text: "Set up from account files", cls: "secret-env" },
+};
+
+admin.mailboxes = { configured: false, slots: [] };
+admin.link = null;
+admin.confirming = null;
+
+function slotDetail(row) {
+  if (row.state === "connected") {
+    const when = fmtStamp(row.connected_at);
+    return [row.address, when ? `connected ${when}` : null].filter(Boolean).join(" · ");
+  }
+  if (row.state === "pending_connection") {
+    const until = fmtStamp(row.invite_expires_at);
+    return [row.address, until ? `link valid until ${until}` : null].filter(Boolean).join(" · ");
+  }
+  return row.address || "";
+}
+
+function actionButton(label, onClick, cls) {
+  const button = el("button", { class: `btn ${cls || ""}`.trim(), type: "button" }, label);
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function disconnectButton(row) {
+  if (admin.confirming === row.slot) {
+    return actionButton(`Confirm: disconnect slot ${row.slot}`, () => mailboxAction("disconnect", row.slot, {}), "btn-danger");
+  }
+  return actionButton("Disconnect", () => { admin.confirming = row.slot; renderMailboxes(); });
+}
+
+function slotActions(row) {
+  if (row.state === "file") return [];
+  if (row.state === "available") {
+    const input = el("input", { type: "email", placeholder: "employee@gmail.com", autocomplete: "off", "aria-label": `Gmail address for slot ${row.slot}` });
+    return [input, actionButton("Create link", () => mailboxAction("invite", row.slot, { address: input.value }), "btn-primary")];
+  }
+  if (row.state === "pending_connection") {
+    return [actionButton("New link", () => mailboxAction("invite", row.slot, { address: row.address }))];
+  }
+  if (row.state === "disabled") {
+    return [actionButton("Resume", () => mailboxAction("enable", row.slot, {})), disconnectButton(row)];
+  }
+  const reconnect = actionButton("Reconnect", () => mailboxAction("reauth", row.slot, { address: row.address }));
+  if (row.state === "connected") {
+    return [reconnect, actionButton("Pause", () => mailboxAction("disable", row.slot, {})), disconnectButton(row)];
+  }
+  return [reconnect, disconnectButton(row)];
+}
+
+function slotRow(row) {
+  const label = SLOT_LABELS[row.state] || { text: row.state, cls: "secret-env" };
+  return el("li", { class: "mailbox-row" },
+    el("span", { class: "mailbox-slot" }, row.slot.toUpperCase()),
+    el("span", { class: "mailbox-main" },
+      el("span", { class: `secret-pill ${label.cls}` }, label.text),
+      el("span", { class: "mailbox-detail" }, slotDetail(row))),
+    el("span", { class: "mailbox-actions" }, slotActions(row)));
+}
+
+function renderMailboxLink() {
+  const box = document.getElementById("mailbox-link");
+  box.hidden = !admin.link;
+  if (!admin.link) {
+    document.getElementById("mailbox-link-value").value = "";
+    return;
+  }
+  document.getElementById("mailbox-link-slot").textContent = `slot ${admin.link.slot.toUpperCase()}`;
+  document.getElementById("mailbox-link-value").value = admin.link.url;
+  const until = fmtStamp(admin.link.expires_at);
+  document.getElementById("mailbox-link-expiry").textContent = until
+    ? `Valid until ${until}. It works once, for the address you entered only.`
+    : "It works once, for the address you entered only.";
+}
+
+function renderMailboxes() {
+  const section = document.getElementById("mailbox-section");
+  section.hidden = !admin.mailboxes.configured;
+  if (!admin.mailboxes.configured) return;
+  document.getElementById("mailbox-list").replaceChildren(...admin.mailboxes.slots.map(slotRow));
+  renderMailboxLink();
+}
+
+async function loadMailboxes() {
+  const response = await fetch("/api/admin/mailboxes");
+  if (response.status === 401 || response.status === 503) {
+    window.location.assign("/admin/login");
+    return;
+  }
+  const payload = await response.json();
+  admin.mailboxes = { configured: !!payload.configured, slots: payload.slots || [] };
+  renderMailboxes();
+}
+
+const MAILBOX_NOTICES = {
+  invite: (slot) => `Link created for slot ${slot.toUpperCase()}. Send it to the employee — it will not be shown again.`,
+  reauth: (slot) => `Reconnect link created for slot ${slot.toUpperCase()}. Send it to the employee — it will not be shown again.`,
+  disable: (slot) => `Slot ${slot.toUpperCase()} is paused: no new mail is read from it.`,
+  enable: (slot) => `Slot ${slot.toUpperCase()} is running again.`,
+  disconnect: (slot, payload) => (payload.revoked_at_google
+    ? `Slot ${slot.toUpperCase()} disconnected and Translog’s access removed at Google.`
+    : `Slot ${slot.toUpperCase()} disconnected here, but Google could not be reached: ask the employee to remove Translog at myaccount.google.com/permissions.`),
+};
+
+async function mailboxAction(action, slot, extra) {
+  const by = (document.getElementById("mailbox-by").value || "").trim();
+  if (!by) {
+    showNotice(null);
+    showError("Enter your name first; it is kept in the record.");
+    return null;
+  }
+  if (admin.busy) return null;
+  admin.busy = true;
+  admin.link = null;
+  admin.confirming = null;
+  showError(null);
+  showNotice(null);
+  try {
+    const response = await fetch(`/api/admin/mailboxes/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ slot, by }, extra)),
+    });
+    if (response.status === 401) {
+      window.location.assign("/admin/login");
+      return null;
+    }
+    const payload = await response.json();
+    if (!response.ok) {
+      showError(payload.error || `Action failed (HTTP ${response.status})`);
+      renderMailboxes();
+      return null;
+    }
+    admin.mailboxes = { configured: !!payload.configured, slots: payload.slots || [] };
+    if (typeof payload.link === "string") {
+      admin.link = { slot, url: payload.link, expires_at: payload.expires_at };
+    }
+    showNotice(MAILBOX_NOTICES[action](slot, payload));
+    renderMailboxes();
+    return payload;
+  } catch (err) {
+    showError("The desk server could not be reached; the change may or may not have gone through.");
+    return null;
+  } finally {
+    admin.busy = false;
+  }
+}
+
+async function copyLink() {
+  const input = document.getElementById("mailbox-link-value");
+  try {
+    await navigator.clipboard.writeText(input.value);
+    showNotice("Link copied.");
+  } catch (err) {
+    if (typeof input.select === "function") input.select();
+    showNotice("Select the link and copy it.");
+  }
+}
+
+function hideLink() {
+  admin.link = null;
+  renderMailboxLink();
+}
+
 function formValues(form) {
   const values = {};
   for (const field of form.querySelectorAll("input")) values[field.name] = field.value;
@@ -181,5 +358,8 @@ document.addEventListener("DOMContentLoaded", () => {
     await fetch("/admin/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     window.location.assign("/admin/login");
   });
+  document.getElementById("mailbox-link-copy").addEventListener("click", copyLink);
+  document.getElementById("mailbox-link-hide").addEventListener("click", hideLink);
   load();
+  loadMailboxes().catch(() => {});
 });

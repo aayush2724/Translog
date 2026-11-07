@@ -12,6 +12,7 @@ import datetime
 import json
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -194,8 +195,8 @@ def test_approve_and_goods_type_route_to_the_owning_account(
         monkeypatch.setattr(
             sess,
             "approve_clarification",
-            lambda *, by, request_id, body_text=None, _a=account_id: (
-                seen.__setitem__("approve", _a)
+            lambda *, by, request_id, body_text=None, _a=account_id: seen.__setitem__(
+                "approve", _a
             ),
         )
         monkeypatch.setattr(
@@ -208,8 +209,8 @@ def test_approve_and_goods_type_route_to_the_owning_account(
         monkeypatch.setattr(
             sess,
             "send_manual_email",
-            lambda request_id, *, by, subject, body, _a=account_id: (
-                seen.__setitem__("manual_email", _a)
+            lambda request_id, *, by, subject, body, _a=account_id: seen.__setitem__(
+                "manual_email", _a
             ),
         )
 
@@ -288,6 +289,30 @@ def test_a_transient_poll_failure_is_named_but_not_flagged_for_re_authorising(
     assert problems == [{"account": "beta", "address": "beta@example.com", "needs_reauth": False}]
 
 
+def test_a_revoked_send_grant_is_flagged_while_the_read_side_polls_fine(tmp_path: Path) -> None:
+    """The send token is revoked on its own (live, 2026-11-05): polling is
+    healthy, yet replies cannot leave, so the desk must still name the mailbox
+    and say it needs reconnecting."""
+    settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
+    ms = MultiAccountSession.build(settings)
+    ms.sessions["alpha"].poll = lambda: None  # type: ignore[method-assign]
+    ms.sessions["beta"].poll = lambda: None  # type: ignore[method-assign]
+    ms.poll()
+    ms.sessions["alpha"]._sink = SimpleNamespace(authorization_revoked=True)  # type: ignore[assignment]
+
+    problems = live_serialize.snapshot(ms)["poll"]["mailbox_problems"]  # type: ignore[index]
+
+    assert problems == [{"account": "alpha", "address": "alpha@example.com", "needs_reauth": True}]
+    assert ms.sessions["alpha"].last_poll_error is None
+
+
+def test_a_sink_that_does_not_track_revocation_reports_no_problem(tmp_path: Path) -> None:
+    settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
+    ms = MultiAccountSession.build(settings)
+
+    assert live_serialize.snapshot(ms)["poll"]["mailbox_problems"] == []  # type: ignore[index]
+
+
 # --- unified snapshot -----------------------------------------------------------
 
 
@@ -305,6 +330,27 @@ def test_unified_snapshot_renders_both_accounts_tagged(tmp_path: Path) -> None:
     assert {"alpha", "beta"} <= accounts
     assert {"alpha:R-1", "beta:R-1"} <= ids
     assert snap["mode"]["approver_address"] == "ops@example.com"  # type: ignore[index]
+
+
+def test_unified_snapshot_totals_sum_across_accounts_and_rows_carry_a_profile(
+    tmp_path: Path,
+) -> None:
+    settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
+    ms = MultiAccountSession.build(settings)
+    for account in ("alpha", "beta"):
+        request = _live_request(f"{account}:R-1")
+        request.record = request.record.model_copy(
+            update={"origin": "Delhi", "destination": "London"}
+        )
+        ms.sessions[account].requests[request.request_id] = request
+
+    snap = live_serialize.snapshot(ms)
+
+    counts = snap["counts"]  # type: ignore[index]
+    assert counts["received"] == 2  # type: ignore[index]
+    assert counts["received"] == counts["pending"] + counts["quoted"] + counts["closed"]  # type: ignore[index]
+    rows = list(snap["requests"]) + list(snap["history"])  # type: ignore[operator]
+    assert all(set(row["profile"]) == {"direction", "mode", "load"} for row in rows)  # type: ignore[index]
 
 
 # --- build_live_session branch --------------------------------------------------
@@ -547,3 +593,23 @@ def test_unified_detail_view_is_tagged_with_its_source_account(tmp_path: Path) -
     snap = live_serialize.snapshot(ms, selected="alpha:R-1")
     assert snap["selected"] is not None
     assert snap["selected"]["account"] == "alpha"  # type: ignore[index]
+
+
+def test_the_archive_spans_every_account_and_tags_each_row(tmp_path: Path) -> None:
+    from translog_quote.interface.web.live_serialize import ArchiveQuery
+
+    settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
+    ms = MultiAccountSession.build(settings)
+    for account in ("alpha", "beta"):
+        request = _live_request(f"{account}:R-1")
+        request.record = request.record.model_copy(
+            update={"origin": "Delhi", "destination": "London"}
+        )
+        ms.sessions[account].requests[request.request_id] = request
+
+    found = live_serialize.archive(ms, ArchiveQuery())
+    assert found["total"] == 2
+    assert {row["account"] for row in found["items"]} == {"alpha", "beta"}  # type: ignore[index, union-attr]
+
+    only_beta = live_serialize.archive(ms, ArchiveQuery(text="BETA"))
+    assert [row["request_id"] for row in only_beta["items"]] == ["beta:R-1"]  # type: ignore[index, union-attr]

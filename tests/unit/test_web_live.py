@@ -421,6 +421,26 @@ def test_the_approver_is_recorded(after_reply: LiveSession) -> None:
 # --- the snapshot the browser receives ------------------------------------------
 
 
+def test_the_snapshot_carries_desk_totals_and_a_profile_per_request(
+    after_reply: LiveSession,
+) -> None:
+    snap = live_serialize.snapshot(after_reply)
+
+    counts = snap["counts"]  # type: ignore[index]
+    assert counts["received"] == 1  # type: ignore[index]
+    assert counts["received"] == counts["pending"] + counts["quoted"] + counts["closed"]  # type: ignore[index]
+    assert counts["mode"] == {"sea": 0, "air": 1}  # type: ignore[index]
+    assert counts["outcome"]["in_progress"] == 1  # type: ignore[index]
+    assert sum(counts["outcome"].values()) == counts["received"]  # type: ignore[index, union-attr]
+    assert counts["outcome_labels"]["quotation_sent"] == "Quotation sent"  # type: ignore[index]
+    assert counts["handler"] == {APPROVER: 1}  # type: ignore[index]
+    row = snap["requests"][0]  # type: ignore[index]
+    assert row["stage"] == "pending"
+    assert row["handled_by"] == APPROVER  # the clarification was approved by a person
+    assert row["profile"]["mode"] == "air"
+    assert row["profile"]["load"] is None
+
+
 def test_simulated_rates_are_labelled_in_the_rate_view(after_reply: LiveSession) -> None:
     snap = live_serialize.snapshot(after_reply, selected=only_request(after_reply).request_id)  # type: ignore[attr-defined]
 
@@ -2404,3 +2424,211 @@ def test_reads_are_not_gated_by_the_post_guard(live_server: DemoServer) -> None:
     status, _ = call(live_server, "GET", "/api/live/state")
 
     assert status == 200
+
+
+# --- the archive: every request the desk has ever held ---------------------------
+
+
+def test_a_request_settled_a_year_ago_is_off_the_desk_but_in_the_archive(
+    after_reply: LiveSession,
+) -> None:
+    """A year on, the desk lists show nothing of a quoted request. The archive
+    still finds it, dated from its enquiry, and its detail opens with the
+    archived flag — and only with it; the desk lists stay as they were."""
+    from translog_quote.interface.web.live_serialize import ArchiveQuery
+
+    request_id = next(iter(after_reply.requests))
+    after_reply.decide(request_id, choice="approve", by=APPROVER)
+    settled_at = after_reply.requests[request_id].settled_at
+    assert settled_at is not None
+    a_year_on = settled_at + timedelta(days=365)
+
+    desk = live_serialize.snapshot(after_reply, selected=request_id, now=a_year_on)
+    assert desk["requests"] == []
+    assert desk["history"] == []
+    assert desk["selected"] is None
+
+    found = live_serialize.archive(after_reply, ArchiveQuery())
+    assert found["total"] == 1
+    row = found["items"][0]  # type: ignore[index]
+    assert row["request_id"] == request_id
+    assert row["archived"] is True
+    assert row["first_seen_at"] == ENQUIRY.received_at.isoformat()
+    assert row["outcome"] == {"key": "quotation_sent", "label": "Quotation sent"}
+    assert row["stage"] == "completed"
+    assert row["handled_by"] == APPROVER  # the person who decided, from the audit
+    groups = {g["key"]: g for g in found["groups"]}  # type: ignore[index, union-attr]
+    assert groups["quotation_sent"]["total"] == 1
+    assert groups["quotation_sent"]["label"] == "Quotation sent"
+    assert sum(g["total"] for g in groups.values()) == found["total"]
+
+    opened = live_serialize.snapshot(
+        after_reply, selected=request_id, now=a_year_on, include_archived=True
+    )
+    assert isinstance(opened["selected"], dict)
+    assert opened["selected"]["request_id"] == request_id
+    assert opened["requests"] == []
+    assert opened["history"] == []
+
+
+def test_the_archive_filters_by_period_outcome_and_words_and_pages(
+    after_reply: LiveSession,
+) -> None:
+    from translog_quote.interface.web.live_serialize import ArchiveQuery
+
+    def total(**asked: object) -> object:
+        return live_serialize.archive(after_reply, ArchiveQuery(**asked))["total"]  # type: ignore[arg-type]
+
+    request_id = next(iter(after_reply.requests))
+    seen = ENQUIRY.received_at
+    day = timedelta(days=1)
+
+    assert total(since=seen - day) == 1
+    assert total(since=seen + day) == 0
+    assert total(until=seen + day) == 1
+    assert total(until=seen - day) == 0
+
+    assert total(outcome="in_progress") == 1
+    assert total(outcome="quotation_sent") == 0
+    assert total(stage="completed") == 0
+    assert total(stage="pending") == 1
+    after_reply.decide(request_id, choice="approve", by=APPROVER)
+    assert total(outcome="quotation_sent") == 1
+    assert total(stage="completed") == 1
+    assert total(stage="pending") == 0
+    assert total(outcome="in_progress") == 0
+
+    assert total(text=CLIENT.upper()) == 1  # a plain substring, case-insensitive
+    assert total(text=APPROVER.split("@")[0]) == 1  # or who handled it
+    assert total(handler=APPROVER.upper()) == 1  # the person, as a filter of its own
+    assert total(handler="nobody") == 0
+    assert total(text=request_id[-6:]) == 1
+    assert total(text="no such words") == 0
+
+    paged = live_serialize.archive(after_reply, ArchiveQuery(offset=1, limit=1))
+    assert paged["total"] == 1
+    assert paged["items"] == []
+    assert paged["offset"] == 1
+
+
+def test_a_request_with_no_known_date_is_listed_all_time_but_never_inside_a_period(
+    settings: Settings, sink: CollectingEmailSink
+) -> None:
+    """Restored with no enquiry email and no audit line, a request has no date
+    the desk can vouch for. It is in the archive under all time and by its
+    words, and left out of any dated search rather than guessed into one."""
+    from translog_quote.domain.shipment import RequestSource, ShipmentRecord
+    from translog_quote.domain.validation import validate_shipment
+    from translog_quote.interface.web.live_serialize import ArchiveQuery
+    from translog_quote.interface.web.live_session import LiveRequest
+
+    session = session_for(settings, sink)
+    record = ShipmentRecord(
+        request_id="R-undated", source=RequestSource.EMAIL, origin="Delhi", destination="London"
+    )
+    session.requests["R-undated"] = LiveRequest(
+        request_id="R-undated",
+        client_address=CLIENT,
+        state=RequestState.QUOTATION_SENT,
+        record=record,
+        validation=validate_shipment(record),
+        history=True,
+        restored=True,
+    )
+    session._demonstration.include("R-undated")
+
+    everything = live_serialize.archive(session, ArchiveQuery())
+    assert everything["total"] == 1
+    assert everything["items"][0]["first_seen_at"] is None  # type: ignore[index]
+
+    def total(**asked: object) -> object:
+        return live_serialize.archive(session, ArchiveQuery(**asked))["total"]  # type: ignore[arg-type]
+
+    # The bifurcation filters read the same profile the desk totals count.
+    assert total(direction="export") == 1
+    assert total(direction="import") == 0
+    assert total(mode="air") == 1
+    assert total(mode="sea") == 0
+    assert total(load="lcl") == 0
+    assert total(load="undetermined") == 0  # load is a sea question; this is air
+    assert total(direction="export", mode="air", stage="completed") == 1
+    assert live_serialize.archive(session, ArchiveQuery(text="london"))["total"] == 1
+    since_long_ago = ArchiveQuery(since=datetime(2000, 1, 1, tzinfo=UTC))
+    assert live_serialize.archive(session, since_long_ago)["total"] == 0
+
+
+def test_nothing_in_the_store_can_delete_a_request() -> None:
+    """The archive's promise rests on this: no store call removes a request,
+    so a request is only ever off the desk, never off the record."""
+    from translog_quote.adapters.store.redis import RedisStore
+    from translog_quote.ports.store import StorePort
+
+    for cls in (StorePort, RedisStore, JsonFileStore):
+        names = [n for n in vars(cls) if not n.startswith("_")]
+        assert not any(("delete" in n or "remove" in n or "purge" in n) for n in names), cls
+
+
+def test_the_archive_route_refuses_a_malformed_search_in_words(live_server: DemoServer) -> None:
+    for query, word in (
+        ("since=yesterday", "since"),
+        ("until=2026-13-45", "until"),
+        ("outcome=everything", "outcome"),
+        ("stage=sideways", "stage"),
+        ("direction=sideways", "direction"),
+        ("mode=rail", "mode"),
+        ("load=heavy", "load"),
+        ("offset=-1", "offset"),
+        ("limit=many", "limit"),
+    ):
+        status, payload = call(live_server, "GET", f"/api/live/archive?{query}")
+        assert status == 400, query
+        assert word in str(payload["error"]), query
+
+
+def test_the_archive_route_reads_every_request_and_bounds_the_page(
+    live_server: DemoServer,
+) -> None:
+    assert live_server.live is not None
+    with live_server.lock:
+        live_server.live.poll()
+
+    status, payload = call(live_server, "GET", "/api/live/archive?limit=1000&since=2000-01-01")
+    assert status == 200
+    assert payload["total"] == 1
+    assert payload["limit"] == 100  # clamped, not refused
+    items = payload["items"]
+    assert isinstance(items, list)
+    assert items[0]["client_address"] == CLIENT  # type: ignore[index]
+
+    status, payload = call(live_server, "GET", "/api/live/archive?until=2000-01-01")
+    assert status == 200
+    assert payload["total"] == 0
+
+
+def test_a_state_read_serves_an_archived_request_only_when_asked(live_server: DemoServer) -> None:
+    """The dashboard sends ``archived=1`` on every read while a past request is
+    open; a read without it is the ordinary desk view."""
+    from translog_quote.interface.web.server import _archived
+
+    assert _archived("request_id=R-1&archived=1") is True
+    assert _archived("request_id=R-1") is False
+    assert _archived("archived=yes") is False
+
+
+def test_every_state_has_one_outcome_the_archive_groups_it_under() -> None:
+    """How a request ended, in the owner's words: every state falls in exactly
+    one group, the end states each in a named one and the rest as still in
+    progress, so no request is ever missing from the segregated list."""
+    from translog_quote.domain.workflow.state import TERMINAL_STATES
+    from translog_quote.interface.web.live_serialize import OUTCOME_LABELS, OUTCOMES
+
+    grouped = [state for _, _, states in OUTCOMES for state in states]
+    assert len(grouped) == len(set(grouped))
+    assert set(grouped) >= TERMINAL_STATES
+    assert set(grouped) <= set(RequestState)
+    assert "in_progress" in OUTCOME_LABELS
+    assert {label for _, label, _ in OUTCOMES} >= {
+        "Quotation sent",
+        "Sent for manual review",
+        "Declined on the desk, not sent",
+    }

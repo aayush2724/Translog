@@ -7,6 +7,7 @@ clients these values configure do not exist yet.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -320,6 +322,70 @@ class GmailSettings(BaseModel):
     polling, sending or persistence path consumes it yet."""
 
 
+class OnboardingSettings(BaseModel):
+    """Hosted Gmail onboarding: the public address the employee returns to and
+    the Google *Web* OAuth client that asks them for consent.
+
+    Everything is optional and off by default. With any of the three missing the
+    onboarding routes answer 503 and the file-based accounts work exactly as
+    before. ``TRANSLOG_ONBOARDING__*``.
+
+    The token-encryption key is deliberately NOT here: like the desk and admin
+    tokens it is read straight from ``TRANSLOG_TOKEN_ENCRYPTION_KEY`` so it never
+    travels inside a settings object that gets logged or dumped.
+    """
+
+    public_base_url: str | None = None
+    """The HTTPS origin this deployment is reached at, e.g.
+    ``https://translog.example.com`` — no path, no trailing slash. The OAuth
+    redirect URI is built from it, never from a request header, so a forged
+    ``Host`` cannot steer Google's redirect. Plain ``http`` is accepted only for
+    ``localhost`` / ``127.0.0.1``."""
+
+    google_client_id: str | None = None
+    """Client id of the Google Cloud *Web application* OAuth client. Not the
+    Desktop client the CLI consent uses: that type cannot register an HTTPS
+    redirect URI."""
+
+    google_client_secret: SecretStr | None = None
+    """No default, ever. Read at refresh time, never copied into a stored
+    credential record, so rotating it does not invalidate connected mailboxes."""
+
+    invite_ttl_hours: int = Field(default=72, ge=1, le=24 * 14)
+    """How long a connect link stays usable. Single use regardless."""
+
+    credentials_dir: Path | None = None
+    """Where encrypted mailbox credentials live. Unset means a ``credentials``
+    directory under the state directory, which is the persistent volume on
+    Railway."""
+
+    @field_validator("public_base_url")
+    @classmethod
+    def _origin_only(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlsplit(value)
+        local = parsed.hostname in {"localhost", "127.0.0.1"}
+        if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
+            raise ValueError("public_base_url must be an https:// origin")
+        if not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("public_base_url must be a plain host, with no credentials")
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            raise ValueError("public_base_url must be an origin only: no path, query or fragment")
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    @property
+    def redirect_uri(self) -> str | None:
+        """The exact URI to register in Google Cloud, or ``None`` if unset."""
+        if self.public_base_url is None:
+            return None
+        return f"{self.public_base_url}/onboard/callback"
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.public_base_url and self.google_client_id and self.google_client_secret)
+
+
 #: A filesystem- and identifier-safe account slug: letters/digits, then
 #: letters/digits/``.-_``. Keeps ``account_id`` safe to use later as a state
 #: subdirectory name and a request-id prefix.
@@ -383,6 +449,11 @@ class GmailAccount(BaseModel):
     """Overrides ``address`` as the ``From`` when set; otherwise ``address`` is
     used (see :attr:`effective_sender`)."""
 
+    credential_source: Literal["file", "hosted"] = "file"
+    """Where the OAuth credential comes from. ``file`` (every existing account)
+    reads the two token paths above. ``hosted`` ignores them — they are inert
+    placeholders — and asks the encrypted credential store at each refresh."""
+
     @field_validator("account_id")
     @classmethod
     def _valid_slug(cls, value: str) -> str:
@@ -392,6 +463,17 @@ class GmailAccount(BaseModel):
                 "and .-_ only, not starting with .-_"
             )
         return value
+
+    @property
+    def state_id(self) -> str:
+        """The namespace for this mailbox's saved requests, audit log and
+        demonstration state. A file account keeps its slot id. A hosted slot can
+        be handed to another person, so its namespace also carries a hash of the
+        address: the next person never inherits the previous one's threads."""
+        if self.credential_source != "hosted":
+            return self.account_id
+        digest = hashlib.sha256(self.address.strip().lower().encode()).hexdigest()[:12]
+        return f"{self.account_id}-{digest}"
 
     @field_validator("operations_since")
     @classmethod
@@ -616,6 +698,7 @@ class Settings(BaseSettings):
     webcargo: WebCargoSettings = WebCargoSettings()
     queue: QueueSettings = QueueSettings()
     gmail: GmailSettings = GmailSettings()
+    onboarding: OnboardingSettings = OnboardingSettings()
     demo: DemoSettings = DemoSettings()
     goods_type: GoodsTypeSettings = GoodsTypeSettings()
     quotation_branding: QuotationBrandingSettings = QuotationBrandingSettings()
@@ -685,9 +768,7 @@ def resolve_gmail_accounts(settings: Settings) -> tuple[GmailAccount, ...]:
         )
     files = sorted(accounts_dir.glob(_ACCOUNT_FILE_GLOB))
     if not files:
-        raise ValueError(
-            f"No Gmail account files ({_ACCOUNT_FILE_GLOB}) found in {accounts_dir}."
-        )
+        raise ValueError(f"No Gmail account files ({_ACCOUNT_FILE_GLOB}) found in {accounts_dir}.")
     accounts = tuple(_load_account_file(path) for path in files)
     _reject_collisions(accounts)
     return accounts
