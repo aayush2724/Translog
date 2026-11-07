@@ -100,6 +100,21 @@ INDIAN_STATES: frozenset[str] = frozenset(
     }
 )  # fmt: skip
 
+#: Foreign airports by IATA code, so "Chennai → FRA" is placed when the client
+#: writes only the code. Reviewed data, never inferred: a code not listed here
+#: (and not an Indian airport) says nothing about where the place is.
+FOREIGN_AIRPORT_CODES: frozenset[str] = frozenset(
+    {
+        "DXB", "DWC", "AUH", "SHJ", "DOH", "RUH", "JED", "DMM", "MCT", "KWI", "BAH",
+        "SIN", "HKG", "PVG", "PEK", "CAN", "SZX", "NRT", "HND", "KIX", "ICN", "TPE",
+        "BKK", "KUL", "CGK", "MNL", "SGN", "HAN", "CMB", "DAC", "KHI", "LHE",
+        "LHR", "LGW", "STN", "MAN", "FRA", "MUC", "CDG", "AMS", "BRU", "ZRH", "VIE",
+        "MXP", "FCO", "MAD", "BCN", "IST", "CPH", "ARN", "OSL", "HEL", "DUB", "LIS",
+        "JFK", "EWR", "ORD", "LAX", "SFO", "IAD", "ATL", "DFW", "IAH", "MIA", "BOS",
+        "YYZ", "YVR", "SYD", "MEL", "AKL", "JNB", "CPT", "NBO", "LOS", "CAI", "ADD",
+    }
+)  # fmt: skip
+
 _INDIA_NAMES = frozenset({"india", "in", "ind"})
 _COUNTRY_SUFFIX = re.compile(r",\s*([^,]+)$")
 _NOISE = re.compile(r"[^a-z0-9 ]+")
@@ -152,10 +167,13 @@ def _is_indian(place: str, code: str | None) -> bool:
     return _name_of(place) in INDIAN_PLACES
 
 
-def _is_foreign(place: str) -> bool:
-    """Positive evidence only: a listed foreign hub, or a place qualified with a
-    listed foreign country. A bare unknown name, or an airport code the resolver
-    passed through unchecked ("Gurgaon (NCR)"), is neither."""
+def _is_foreign(place: str, code: str | None) -> bool:
+    """Positive evidence only: a listed foreign airport code, a listed foreign
+    hub, or a place qualified with a listed foreign country. A bare unknown
+    name, or a code the resolver passed through unchecked ("Gurgaon (NCR)"),
+    is neither."""
+    if code is not None and code in FOREIGN_AIRPORT_CODES:
+        return True
     if _name_of(place) in FOREIGN_PLACES:
         return True
     return _country_of(place) in FOREIGN_COUNTRIES
@@ -175,9 +193,9 @@ def direction_of(
     destination_india = _is_indian(destination, destination_code)
     if origin_india and destination_india:
         return "domestic"
-    if origin_india and _is_foreign(destination):
+    if origin_india and _is_foreign(destination, destination_code):
         return "export"
-    if destination_india and _is_foreign(origin):
+    if destination_india and _is_foreign(origin, origin_code):
         return "import"
     return None
 

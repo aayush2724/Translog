@@ -174,3 +174,11 @@ def test_every_non_indian_place_in_the_reviewed_airport_table_is_a_listed_foreig
         if code not in INDIAN_AIRPORTS and place not in FOREIGN_PLACES
     ]
     assert unlisted == []
+
+
+def test_a_listed_foreign_airport_code_places_an_end_on_its_own() -> None:
+    assert direction_of("Chennai", "FRA", _code) == "export"
+    assert direction_of("JFK", "Mumbai (BOM)", _code) == "import"
+    assert (
+        direction_of("Delhi", "Gurgaon (NCR)", _code) is None
+    )  # a code nobody reviewed says nothing
