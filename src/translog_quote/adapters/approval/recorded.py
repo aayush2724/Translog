@@ -62,6 +62,17 @@ class RecordedDecisionGate:
             )
         self._pending = decision
 
+    def discard(self) -> None:
+        """Drop a recorded decision that the stage never reached.
+
+        For the one case where the stage failed before the halt (the review
+        email would not send), so the decision was never applied and nothing
+        else will consume it. Without this the next decision, on any request,
+        is refused as a second one. Not a way to change a decision that was
+        applied: `request` has already cleared it by then.
+        """
+        self._pending = None
+
     def request(self, review: ReviewPacket) -> ApprovalDecision:
         """The halt, resolved. Single-use, and never a default."""
         decision = self._pending
