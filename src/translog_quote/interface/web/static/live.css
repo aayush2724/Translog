@@ -383,7 +383,7 @@ body { background: var(--wc-bg); color: var(--wc-ink); }
 .brand-name { color: var(--wc-ink); font-size: 1rem; font-weight: 600; }
 .brand-sub { color: #8a93a5; font-size: 0.66rem; letter-spacing: 0.16em; }
 
-.container { max-width: 980px; padding: 2.25rem 1.5rem 4rem; }
+.container { max-width: 1560px; padding: 2.25rem 1.5rem 4rem; }
 
 .card {
   background: var(--wc-card);
@@ -522,7 +522,7 @@ h1 { font-size: 1.3rem; font-weight: 600; }
 .top-banner {
   box-sizing: border-box;
   width: calc(100% - 3rem);
-  max-width: calc(980px - 3rem); /* the request column: .container less its padding */
+  max-width: calc(1560px - 3rem); /* the request column: .container less its padding */
   margin: 0.75rem auto 0;
 }
 @media (max-width: 720px) {
@@ -1027,4 +1027,21 @@ h1 { font-size: 1.3rem; font-weight: 600; }
 .outcome-empty .outcome-count { background: #eef0f4; color: #8a93a5; }
 @media (max-width: 720px) {
   .count-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* --- use the width: on a desktop the desk is two columns ------------------ */
+
+/* Pending (the operator's work) on the left, Completed on the right, the
+   totals and the filter bar across both. One column again below 1180px, so a
+   laptop or a phone reads top to bottom as before. */
+@media (min-width: 1180px) {
+  #dashboard-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 1.5rem;
+    align-items: start;
+  }
+  #dashboard-list > * { grid-column: 1 / -1; min-width: 0; }
+  #dashboard-list > .active-band { grid-column: 1; }
+  #dashboard-list > .archive-band { grid-column: 2; margin-top: 1.75rem; }
 }
