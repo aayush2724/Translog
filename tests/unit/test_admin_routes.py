@@ -148,6 +148,36 @@ def rotate(
 # --- the gate ----------------------------------------------------------------------
 
 
+def test_a_translog_error_in_an_admin_action_is_logged_with_its_traceback(
+    server: DemoServer,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The browser gets the class name only; the operator's log must say what broke."""
+    import logging
+
+    from translog_quote.errors import PermanentFailure
+    from translog_quote.interface.web.admin import AdminConsole
+
+    cookie = admin_cookie(server)
+
+    def explode(self: object, **_: object) -> None:
+        raise PermanentFailure("admin store unwritable")
+
+    monkeypatch.setattr(AdminConsole, "rotate", explode)
+
+    with caplog.at_level(logging.WARNING, logger="translog_quote.interface.web.server"):
+        status, payload, _ = rotate(
+            server, cookie, kind="dashboard", current=ENV_ADMIN, new=LONG, by="Test Admin"
+        )
+
+    assert status == 500
+    assert payload == {"error": "PermanentFailure"}
+    record = next(r for r in caplog.records if "failed" in r.getMessage())
+    assert "admin store unwritable" in record.getMessage()
+    assert record.exc_info is not None
+
+
 def test_the_console_has_its_own_closed_whitelists() -> None:
     assert set(_ADMIN_PUBLIC_FILES) == {
         "/admin/login",
