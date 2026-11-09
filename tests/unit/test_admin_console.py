@@ -22,7 +22,12 @@ from tests.unit.test_multi_account_session import _single_settings
 
 from translog_quote import bootstrap
 from translog_quote.interface.jobs.automation import SYSTEM_REQUEST_ID
-from translog_quote.interface.web.admin import ADMIN_TOKEN_VAR, DASHBOARD_TOKEN_VAR, AdminConsole
+from translog_quote.interface.web.admin import (
+    ADMIN_TOKEN_VAR,
+    DASHBOARD_CREDENTIAL_TTL_SECONDS,
+    DASHBOARD_TOKEN_VAR,
+    AdminConsole,
+)
 from translog_quote.interface.web.admin_store import (
     MIN_SECRET_CHARS,
     AdminRefused,
@@ -227,6 +232,75 @@ def test_deleting_the_stored_hash_falls_back_to_the_environment_value(
     admin = console.admin_credential()
     assert admin is not None and admin.source == "env"
     assert admin.verify(ENV_ADMIN) and not admin.verify(LONG)
+
+
+class _CountingStore(FileAdminStore):
+    """A file store that counts reads of the stored secrets and can be told to
+    read as unreachable (``None``, as ``RedisAdminStore`` does on a blip)."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.reads = 0
+        self.down = False
+
+    def secret(self, kind: Any) -> Any:
+        self.reads += 1
+        return None if self.down else super().secret(kind)
+
+
+def test_a_stored_desk_password_is_read_once_per_ttl(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Every desk request checks the password; each store read is a billed
+    Redis command, so a stored one is reused for a short while."""
+    monkeypatch.setenv(ADMIN_TOKEN_VAR, ENV_ADMIN)
+    store = _CountingStore(tmp_path / "admin")
+    now = [1000.0]
+    console = AdminConsole(_single_settings(tmp_path), store=store, monotonic=lambda: now[0])
+    console.rotate(kind="dashboard", current=ENV_ADMIN, new=LONG, by="Dana")
+    store.reads = 0
+
+    for _ in range(5):
+        credential = console.dashboard_credential()
+        assert credential is not None and credential.verify(LONG)
+    assert store.reads == 1
+
+    now[0] += DASHBOARD_CREDENTIAL_TTL_SECONDS
+    console.dashboard_credential()
+    assert store.reads == 2, "read again once the TTL has passed"
+
+
+def test_a_rotation_takes_effect_at_once_despite_the_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(ADMIN_TOKEN_VAR, ENV_ADMIN)
+    store = _CountingStore(tmp_path / "admin")
+    console = AdminConsole(_single_settings(tmp_path), store=store, monotonic=lambda: 1000.0)
+    console.rotate(kind="dashboard", current=ENV_ADMIN, new=LONG, by="Dana")
+    assert console.dashboard_credential() is not None  # now cached
+
+    console.rotate(kind="dashboard", current=ENV_ADMIN, new=LONG + "-next", by="Ravi")
+
+    after = console.dashboard_credential()
+    assert after is not None and after.verify(LONG + "-next")
+    assert not after.verify(LONG), "the old password stops working immediately"
+
+
+def test_an_unreadable_or_absent_password_is_never_cached(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A blip reads as nothing stored; it must not stick for the TTL, and the
+    first good read is used at once."""
+    monkeypatch.setenv(ADMIN_TOKEN_VAR, ENV_ADMIN)
+    store = _CountingStore(tmp_path / "admin")
+    console = AdminConsole(_single_settings(tmp_path), store=store, monotonic=lambda: 1000.0)
+    console.rotate(kind="dashboard", current=ENV_ADMIN, new=LONG, by="Dana")
+    console._dashboard_cache = None  # as after the TTL
+    store.down = True
+    assert console.dashboard_credential() is None
+    store.down = False
+    credential = console.dashboard_credential()
+    assert credential is not None and credential.verify(LONG)
 
 
 def test_state_reports_each_secrets_source_and_the_audit_without_values(

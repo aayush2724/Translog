@@ -24,7 +24,9 @@ from translog_quote.interface.jobs.queue import (
 
 
 def _settings(lock_key: str = "translog:rate-search:browser-worker") -> Any:
-    return SimpleNamespace(queue=SimpleNamespace(worker_lock_key=lock_key))
+    return SimpleNamespace(
+        queue=SimpleNamespace(worker_lock_key=lock_key, redis_url="redis://fake:6379/0")
+    )
 
 
 def _session_lost() -> Exception:
@@ -130,6 +132,21 @@ def test_worker_liveness_unknown_on_a_redis_error(monkeypatch: pytest.MonkeyPatc
     # Never "offline" and never raises — a broker blip must not mislabel a live
     # worker nor block the page.
     assert worker_liveness(_settings()) == "unknown"
+
+
+def test_worker_liveness_reuses_one_client_across_polls(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A fresh client per poll opens a fresh connection, and its handshake is
+    # billed per command on Upstash; the liveness read must reuse one.
+    built: list[_FakeConn] = []
+
+    def build(_settings: Any) -> _FakeConn:
+        built.append(_FakeConn(exists=1))
+        return built[-1]
+
+    monkeypatch.setattr(queue, "build_redis", build)
+    for _ in range(3):
+        assert worker_liveness(_settings()) == "online"
+    assert len(built) == 1
 
 
 def test_publish_and_clear_worker_status_are_best_effort(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -28,7 +28,7 @@ import datetime
 from typing import TYPE_CHECKING, Any
 
 from translog_quote.domain.email import OutboundMessage
-from translog_quote.interface.jobs import build_redis
+from translog_quote.interface.jobs import shared_redis
 from translog_quote.interface.jobs.queue import (
     WORKER_NEEDS_LOGIN,
     WORKER_OFFLINE,
@@ -93,7 +93,7 @@ class WorkerAlert:
         settings: Settings,
         sink: EmailSink,
         approver_address: str,
-        redis_factory: Callable[[Settings], Any] = build_redis,
+        redis_factory: Callable[[Settings], Any] = shared_redis,
     ) -> None:
         self._settings = settings
         self._sink = sink
