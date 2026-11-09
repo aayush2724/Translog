@@ -59,6 +59,36 @@ def build_redis(settings: Settings) -> Any:
     return bootstrap.build_redis_client(settings)
 
 
+_shared_clients: dict[str, Any] = {}
+_shared_clients_lock = threading.Lock()
+
+
+def shared_redis(settings: Settings) -> Any:
+    """The process-wide client for the web side's frequent calls — liveness,
+    enqueue, job status, the worker alert — reused rather than rebuilt.
+
+    A fresh client opens a fresh TLS connection, and each one sends a handshake
+    (HELLO, CLIENT SETINFO ...) before the real command; Upstash bills every one
+    of them. One client per URL keeps its pooled connection open across polls.
+    The client is thread-safe; a dropped connection reconnects on next use.
+
+    NOT for the RQ worker's own connection: RQ raises ``socket_timeout`` on the
+    pool it is given (rq/worker/base.py), which would unbound every other user
+    of a shared pool. The worker keeps ``build_redis``."""
+    url = settings.queue.redis_url
+    with _shared_clients_lock:
+        client = _shared_clients.get(url)
+        if client is None:
+            client = _shared_clients[url] = build_redis(settings)
+        return client
+
+
+def reset_shared_redis() -> None:
+    """Forget the cached clients (tests swap the factory between cases)."""
+    with _shared_clients_lock:
+        _shared_clients.clear()
+
+
 def _connection(settings: Settings) -> Any:
     return build_redis(settings)
 
@@ -93,7 +123,7 @@ def enqueue_rate_search(request: RateSearchJobRequest, settings: Settings) -> tu
     job_id = request.idempotency_key()
 
     def _enqueue() -> tuple[str, bool]:
-        connection = build_redis(settings)
+        connection = shared_redis(settings)
         status = RedisAutomationControl(connection).status()
         if not status.allows_automation:
             raise AutomationPaused(f"no rate search can be queued: {status.describe()}")
@@ -127,7 +157,7 @@ def fetch_job_status(job_id: str, settings: Settings) -> JobStatus | None:
     never a traceback.
     """
     def _fetch() -> JobStatus | None:
-        job = _fetch_rq_job(job_id, build_redis(settings))
+        job = _fetch_rq_job(job_id, shared_redis(settings))
         if job is None:
             return None
 
@@ -184,7 +214,7 @@ def worker_liveness(settings: Settings) -> str:
     worker nor raise into the caller. No acquire, no refresh, no write.
     """
     try:
-        connection = build_redis(settings)
+        connection = shared_redis(settings)
         if connection.exists(settings.queue.worker_lock_key):
             return WORKER_ONLINE
         status = connection.get(WORKER_STATUS_KEY)
