@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -51,6 +52,12 @@ ADMIN_TOKEN_VAR = "TRANSLOG_ADMIN_TOKEN"  # noqa: S105 - env var name, not a sec
 #: How many audit entries the page shows (newest last; the page reverses).
 PAGE_AUDIT_ENTRIES = 20
 
+#: How long the desk password's stored hash is reused before the store is read
+#: again. Every desk request (the page refreshes every few seconds) checks it,
+#: and each store read is a billed Redis command. A rotation here drops it at
+#: once; this bound only matters for a change made outside this process.
+DASHBOARD_CREDENTIAL_TTL_SECONDS = 30.0
+
 
 def _env(name: str) -> str | None:
     return os.environ.get(name, "").strip() or None
@@ -69,7 +76,11 @@ class Credential:
 def _credential(kind: SecretKind, store: AdminStore | None) -> Credential | None:
     """The current credential of a kind: the rotated hash when one is stored,
     else the environment value, else ``None`` (nothing configured)."""
-    record = store.secret(kind) if store is not None else None
+    return _credential_from(kind, store.secret(kind) if store is not None else None)
+
+
+def _credential_from(kind: SecretKind, record: SecretRecord | None) -> Credential | None:
+    """``_credential`` once the store has been read."""
     if record is not None:
         stored = record.hash
         return Credential(
@@ -92,15 +103,32 @@ def _credential(kind: SecretKind, store: AdminStore | None) -> Credential | None
 class AdminConsole:
     """Everything the admin routes do, with the store behind it."""
 
-    def __init__(self, settings: Settings, *, store: AdminStore | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        store: AdminStore | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._store: AdminStore = store if store is not None else build_admin_store(settings)
+        self._monotonic = monotonic
+        #: (read at, stored record) for the desk password. Only a record that
+        #: was found is kept: the store reads an unreachable Redis as ``None``,
+        #: and a blip must not stick for the whole TTL.
+        self._dashboard_cache: tuple[float, SecretRecord] | None = None
 
     @property
     def store(self) -> AdminStore:
         return self._store
 
     def dashboard_credential(self) -> Credential | None:
-        return _credential("dashboard", self._store)
+        now = self._monotonic()
+        cached = self._dashboard_cache
+        if cached is not None and now - cached[0] < DASHBOARD_CREDENTIAL_TTL_SECONDS:
+            return _credential_from("dashboard", cached[1])
+        record = self._store.secret("dashboard")
+        self._dashboard_cache = (now, record) if record is not None else None
+        return _credential_from("dashboard", record)
 
     def admin_credential(self) -> Credential | None:
         return _credential("admin", self._store)
@@ -126,9 +154,12 @@ class AdminConsole:
         ):
             raise AdminRefused("The new secret must differ from the secrets in use.")
         now = datetime.now(UTC)
-        self._store.set_secret(
-            kind, SecretRecord(hash=hash_secret(value), rotated_by=who, rotated_at=now)
-        )
+        try:
+            self._store.set_secret(
+                kind, SecretRecord(hash=hash_secret(value), rotated_by=who, rotated_at=now)
+            )
+        finally:
+            self._dashboard_cache = None  # the next request reads the new one
         self._store.record(
             AuditEvent(
                 request_id=SYSTEM_REQUEST_ID,

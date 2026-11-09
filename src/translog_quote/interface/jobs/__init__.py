@@ -40,6 +40,8 @@ from translog_quote.interface.jobs.queue import (
     publish_worker_needs_login,
     read_pending_requeue,
     record_pending_requeue,
+    reset_shared_redis,
+    shared_redis,
     worker_liveness,
 )
 
@@ -74,5 +76,7 @@ __all__ = [
     "publish_worker_needs_login",
     "read_pending_requeue",
     "record_pending_requeue",
+    "reset_shared_redis",
+    "shared_redis",
     "worker_liveness",
 ]

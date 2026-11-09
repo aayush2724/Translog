@@ -56,6 +56,7 @@ def _queue_settings() -> Any:
             failure_ttl_seconds=60,
             worker_lock_key="lock",
             worker_lock_ttl_seconds=120,
+            redis_url="redis://fake:6379/0",
         ),
         webcargo=SimpleNamespace(
             startup_unreachable_max_wait_seconds=120.0,
