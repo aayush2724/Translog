@@ -3,7 +3,8 @@
     python -m translog_quote.ops.healthcheck [--url https://<dashboard>] [--env-file .env.worker]
 
 Performs checks 2-10 of the manual audit and prints a PASS/WARN/FAIL table.
-STRICTLY read-only: HTTP GETs, Redis PING/INFO/GET/TTL/ZCARD/ZRANGE/LLEN, and
+STRICTLY read-only: HTTP GETs, Redis PING/INFO/GET/TTL/ZCARD/ZRANGE/LLEN/
+LINDEX/HGET/SMEMBERS/EXISTS, and
 `systemctl`/`journalctl`/`timedatectl` reads. No SCAN, no registry cleanup, no
 writes, no live actions. Anything that would need a write or a credential we do
 not have prints NEEDS_APPROVAL rather than acting. Exit code is non-zero if any
@@ -101,7 +102,21 @@ def check_redis(conn: Any) -> list[Finding]:
     return findings
 
 
-def check_queue(conn: Any, queue_name: str, job_timeout: int) -> list[Finding]:
+def _rq_age(raw: object) -> float | None:
+    """Seconds since an RQ timestamp (``2026-11-11T11:41:51.447164Z``, UTC), or
+    ``None`` when absent or unparseable."""
+    if raw is None:
+        return None
+    try:
+        stamp = datetime.fromisoformat(_text(raw).rstrip("Z")).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return time.time() - stamp.timestamp()
+
+
+def check_queue(
+    conn: Any, queue_name: str, job_timeout: int, stall_after: float | None = None
+) -> list[Finding]:
     from rq.job import Job
     from rq.registry import (
         DeferredJobRegistry,
@@ -123,6 +138,29 @@ def check_queue(conn: Any, queue_name: str, job_timeout: int) -> list[Finding]:
         counts[name] = conn.zcard(reg.key)
     summary = ", ".join(f"{k}={v}" for k, v in counts.items())
     findings = [Finding("4 queue counts", PASS, summary)]
+
+    # The job at the head is the next to run. Waiting longer than a healthy
+    # loop can be busy (one job + one dequeue window) means nothing is
+    # consuming the queue — keep-alives included: on 2026-11-09 a keep-alive
+    # sat here for 43 hours while every other check passed.
+    # A desk-wide automation pause holds client searches here on purpose, so a
+    # long wait under it is a WARN, not a wedge.
+    head = conn.lindex(f"rq:queue:{queue_name}", 0) if counts["queued"] else None
+    if head is not None and stall_after is not None:
+        waited = _rq_age(conn.hget(f"rq:job:{_text(head)}", "enqueued_at"))
+        if waited is None:
+            findings.append(Finding("4 oldest queued", WARN, f"{_text(head)}: no enqueued_at"))
+        else:
+            paused = conn.get(AUTOMATION_PAUSE_KEY) is not None
+            late = FAIL if not paused else WARN
+            findings.append(
+                Finding(
+                    "4 oldest queued",
+                    late if waited > stall_after else PASS,
+                    f"{_text(head)} waiting {waited / 60:.0f} min (limit {stall_after / 60:.0f})"
+                    + (" — automation paused" if paused else ""),
+                )
+            )
 
     workers = {_text(x) for x in conn.smembers("rq:workers")}
     stale_started = 0
@@ -170,11 +208,41 @@ def check_keys(conn: Any, lock_key: str) -> list[Finding]:
         Finding("5 requeue-pending", PASS, "absent" if requeue is None else _text(requeue)),
     ]
     if lock is not None and status is not None and _text(status) == "needs_login":
-        findings.append(
-            Finding("5 consistency", FAIL, "needs_login is set while the lock is held")
-        )
+        findings.append(Finding("5 consistency", FAIL, "needs_login is set while the lock is held"))
     findings.append(_automation_finding(conn.get(AUTOMATION_PAUSE_KEY), conn))
     return findings
+
+
+def check_rq_workers(conn: Any, lock_key: str) -> list[Finding]:
+    """Whether a worker's job LOOP is alive, not only its process.
+
+    The single-worker lease is renewed by a daemon thread, so "5 lock" stays
+    PASS while the loop that consumes the queue is wedged (2026-11-09: 43 h).
+    RQ registers each worker under ``rq:worker:<name>`` with a TTL that only
+    the loop's own heartbeat renews; ``rq:workers`` keeps dead names, so each
+    member is checked with EXISTS. A held lease with no live registration is
+    a wedged loop — or, briefly, a worker still starting up or waiting in
+    login mode, which is not serving jobs either."""
+    live = [
+        key for key in sorted(_text(x) for x in conn.smembers("rq:workers")) if conn.exists(key)
+    ]
+    if live:
+        parts = []
+        for key in live:
+            age = _rq_age(conn.hget(key, "last_heartbeat"))
+            beat = "?" if age is None else f"{age:.0f}s ago"
+            parts.append(f"{key.removeprefix('rq:worker:')} (heartbeat {beat})")
+        return [Finding("5 rq worker", PASS, ", ".join(parts))]
+    if conn.get(lock_key) is None:
+        return [Finding("5 rq worker", WARN, "none registered and no lock: no worker running")]
+    return [
+        Finding(
+            "5 rq worker",
+            FAIL,
+            "lock held but no live RQ worker: the job loop is wedged "
+            "(or a worker is still starting / in login mode)",
+        )
+    ]
 
 
 def _automation_finding(raw: object, conn: Any) -> Finding:
@@ -223,6 +291,18 @@ def _cmd(args: list[str]) -> str | None:
 
 
 def check_worker_process() -> list[Finding]:
+    enabled = _cmd(["systemctl", "--user", "is-enabled", _UNIT])
+    if enabled is None:
+        return [Finding("6 worker process", SKIP, "systemctl --user not available on this host")]
+    if enabled.strip() != "enabled":
+        # The worker runs on Railway; a disabled local unit says nothing about
+        # it, and reading it as "not running" made every run FAIL (5 rq worker
+        # is the check that speaks for the hosted worker).
+        return [
+            Finding(
+                "6 worker process", SKIP, f"systemd unit {enabled.strip() or 'absent'} on this host"
+            )
+        ]
     status = _cmd(["systemctl", "--user", "status", _UNIT, "--no-pager"])
     if status is None:
         return [Finding("6 worker process", SKIP, "systemctl --user not available on this host")]
@@ -419,10 +499,16 @@ def collect(*, url: str, env_file: str | None, token: str | None = None) -> list
         conn = build_redis(settings)
         conn.ping()
         findings += check_redis(conn)
+        from translog_quote.interface.worker.main import stall_after_seconds
+
         findings += check_queue(
-            conn, settings.queue.rate_search_queue, settings.queue.job_timeout_seconds
+            conn,
+            settings.queue.rate_search_queue,
+            settings.queue.job_timeout_seconds,
+            stall_after_seconds(settings),
         )
         findings += check_keys(conn, settings.queue.worker_lock_key)
+        findings += check_rq_workers(conn, settings.queue.worker_lock_key)
     except Exception as exc:  # noqa: BLE001
         findings.append(Finding("3-5 redis", FAIL, f"could not reach Redis: {exc}"))
     findings += check_worker_process()

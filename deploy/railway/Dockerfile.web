@@ -27,17 +27,19 @@ RUN useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin translo
     && chmod 700 /etc/secrets
 
 WORKDIR /app
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md deploy/railway/constraints.txt ./
 COPY src ./src
 # The api extra brings redis/rq for enqueueing and polling rate searches; a
 # plain `pip install .` would break enqueue at runtime (see the operator doc).
+# constraints.txt pins rq/redis to the versions the worker image runs, so the
+# two ends of the queue cannot drift apart on a rebuild.
 # Retried as a whole, like the worker's: pip's own retries do not cover a
 # download that arrives cut short (see Dockerfile.worker). Bounded: three
 # attempts, then the build fails as before.
 ENV PIP_RETRIES=10 \
     PIP_DEFAULT_TIMEOUT=60
 RUN for attempt in 1 2 3; do \
-        pip install '.[api]' && exit 0; \
+        pip install -c constraints.txt '.[api]' && exit 0; \
         echo "pip install failed (attempt ${attempt} of 3); retrying in 15s" >&2; \
         sleep 15; \
     done; \
