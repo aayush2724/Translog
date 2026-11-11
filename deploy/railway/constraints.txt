@@ -4,3 +4,10 @@
 # would look for a different browser build and fail at launch. pyproject keeps
 # the open range (>=1.47) for local installs; this file freezes it for the image.
 playwright==1.62.0
+# The queue pair, for BOTH images (web enqueues, worker dequeues). Unpinned, a
+# same-commit rebuild on 2026-11-09 pulled rq 3.0.0 into production while the
+# tests and the worker's RQ hooks (dequeue window, heartbeat, job monitoring)
+# are written against 2.12; found 2026-11-11. Move these only together with
+# the venv and the tests.
+rq==2.12.0
+redis==8.1.0
