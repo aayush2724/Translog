@@ -18,6 +18,11 @@
 #   75  WebCargo unreachable / other -> wait out the single-worker lock TTL
 #                                      (systemd: RestartSec=130 > 120 s lease),
 #                                      then exit non-zero so Railway restarts.
+#   70  job loop ended unasked       -> same as 75.
+#   69  job loop stalled (watchdog:  -> same as 75. The process ended itself
+#       no progress past job timeout     because its lease outlived its loop;
+#       + one dequeue window)            the restart's startup probe parks at 78
+#                                        if the WebCargo session is gone.
 #
 # Signals: Railway stops a deployment with SIGTERM. RQ treats SIGTERM like
 # SIGINT (warm shutdown: finish/requeue, close Chromium, RELEASE THE LOCK), so
