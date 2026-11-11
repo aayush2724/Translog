@@ -299,6 +299,17 @@ session established before the fix was discarded at the previous restart.
 **Chromium left a stale lock** (`SingletonLock` after a hard kill): the
 entrypoint removes it on every start.
 
+**Job loop stalled (exit 69).** The worker's watchdog ends the process when
+RQ's job loop has made no progress for about 13 minutes: one job's timeout,
+plus one dequeue window, plus slack. Until 2026-11-09, a wedged loop kept its
+lease alive through the heartbeat thread for 43 hours, and the desk read online
+the whole time. Now the lease lapses, the desk reads offline, and the approver
+gets the offline email after the grace period. The entrypoint handles 69 like
+75 below. If the WebCargo session died along with the loop, the restart parks
+at 78. The healthcheck's "5 rq worker" (lock held with no live RQ worker) and
+"4 oldest queued" catch the same state from outside. rq and redis are pinned
+in `deploy/railway/constraints.txt` for both images; never let them float.
+
 **Upstash blip / WebCargo unreachable at start.** The worker exits 75 (or 1);
 the entrypoint waits 130 s so the lease lapses, exits, and Railway restarts the
 service (`restartPolicyMaxRetries` 50 ≈ two hours of continuous failure).

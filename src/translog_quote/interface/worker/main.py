@@ -18,8 +18,10 @@ that are easy to reason about.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
+import sys
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -88,6 +90,18 @@ EXIT_UNREACHABLE = 75
 #: systemd's Restart=on-failure) restart the worker. The WebCargo session
 #: survives that restart.
 EXIT_UNEXPECTED_STOP = 70
+
+#: The worker uses this when its own watchdog finds that RQ's job loop has made
+#: no progress for longer than any job may run (`stall_after_seconds`). On
+#: 2026-11-09 the loop wedged during a keep-alive while the lock heartbeat — a
+#: daemon thread — kept renewing the lease, so the desk, the healthcheck and the
+#: approver alert all read "online" for 43 hours. A daemon thread cannot
+#: interrupt the wedged main thread, so the watchdog ends the process: the lease
+#: then lapses on its own TTL, the desk reads offline (and the alert fires), and
+#: the entrypoint restarts the worker — whose startup probe parks it at 78 if the
+#: session is gone. It is `EX_UNAVAILABLE` from sysexits.h; 70, 75 and 78 are
+#: taken.
+EXIT_STALLED = 69
 
 #: The worker refuses to start on a SIMULATED WebCargo mode (mock/demo) unless the
 #: operator explicitly opts in with ``TRANSLOG_ALLOW_SIMULATED_WORKER=1``. This
@@ -244,6 +258,9 @@ class _LockRefreshingWorker(SimpleWorker):
         self._automation = automation
         self._pause_poll = pause_poll_seconds
         self._sleep = sleep
+        #: When the job loop last made progress (`time.monotonic()`), stamped by
+        #: `heartbeat` and read by `LoopWatchdog`.
+        self.last_progress = time.monotonic()
         #: Whether a stop was asked for (Railway's SIGTERM, our own SIGINT on a
         #: lost lock or session). RQ's own flag is not set on every path — an
         #: idle worker stops by raising StopRequested instead — so it is
@@ -253,6 +270,19 @@ class _LockRefreshingWorker(SimpleWorker):
     def request_stop(self, signum: Any, frame: Any) -> None:
         self.stop_was_requested = True
         super().request_stop(signum, frame)  # type: ignore[no-untyped-call]
+
+    def heartbeat(self, timeout: int | None = None, pipeline: Any = None) -> None:
+        """RQ's own heartbeat, then a note that the job loop is alive.
+
+        RQ calls this before every blocking dequeue (at most a dequeue window
+        apart), at the start of every job, and the automation hold calls it on
+        every tick, so between them a healthy loop stamps `last_progress` at
+        least once per job plus one window. The stamp follows a heartbeat that
+        succeeded: a loop that cannot reach the broker is not making progress
+        either. `LoopWatchdog` reads it from another thread; a float assignment
+        needs no lock."""
+        super().heartbeat(timeout, pipeline)
+        self.last_progress = time.monotonic()
 
     def execute_job(self, job: Any, queue: Any) -> None:
         if self._worker_lock is not None:
@@ -388,8 +418,7 @@ def _authenticate_with_retry(
         except WebCargoUnreachable as exc:
             if monotonic() >= deadline:
                 _log.error(
-                    "worker: WebCargo still unreachable after ~%.0fs; exiting for a "
-                    "later restart",
+                    "worker: WebCargo still unreachable after ~%.0fs; exiting for a later restart",
                     unreachable_max_wait,
                 )
                 raise
@@ -478,6 +507,103 @@ class SessionKeepAlive:
                     _log.info("worker: idle; queued a WebCargo keep-alive")
             except Exception as exc:  # noqa: BLE001 - a broker blip skips one tick
                 _log.warning("worker: could not queue a keep-alive: %s", exc)
+
+
+#: Slack on top of the longest a healthy job loop can go without a heartbeat (one
+#: job of up to `job_timeout`, then one dequeue window) before it counts as stalled.
+_STALL_SLACK_SECONDS = 60.0
+
+#: How often the loop watchdog looks. Coarse on purpose: the limit it enforces is
+#: ~13 minutes.
+_WATCHDOG_CHECK_SECONDS = 30.0
+
+
+def stall_after_seconds(settings: Settings) -> float:
+    """How long RQ's job loop may go without a heartbeat before it is stalled.
+
+    A SimpleWorker runs each job in the loop's own thread, so a healthy loop is
+    silent for as long as one job may run (`job_timeout`), and then for up to
+    one blocking dequeue before its next heartbeat — plus slack."""
+    return settings.queue.job_timeout_seconds + _WORKER_TTL_SECONDS + _STALL_SLACK_SECONDS
+
+
+class LoopWatchdog:
+    """Ends the process when RQ's job loop stops making progress.
+
+    The single-worker lease is renewed by `LockHeartbeat`, a daemon thread, so
+    a lease that is held proves only that the *process* lives — not that the
+    loop consuming the queue does. On 2026-11-09 the loop wedged during a
+    keep-alive and the lease stayed fresh for 43 hours: the desk said online,
+    the approver alert never fired, a queued job never ran. This watchdog
+    reads the loop's own progress stamp (`_LockRefreshingWorker.last_progress`)
+    and, once it is older than `stall_after`, calls `on_stalled` — in
+    production a hard exit, since nothing else stops a wedged main thread.
+
+    Armed only around `worker.work()`: the operator login and the startup
+    probes run before it starts, so a slow sign-in is never taken for a stall.
+    It fires at most once.
+    """
+
+    def __init__(
+        self,
+        *,
+        last_progress: Callable[[], float],
+        stall_after: float,
+        on_stalled: Callable[[], None],
+        check_seconds: float = _WATCHDOG_CHECK_SECONDS,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._last_progress = last_progress
+        self._stall_after = stall_after
+        self._on_stalled = on_stalled
+        self._check = check_seconds
+        self._monotonic = monotonic
+        self._fired = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="worker-loop-watchdog", daemon=True)
+
+    def check(self) -> bool:
+        """Call `on_stalled` if the loop has been silent too long. Returns whether it did."""
+        if self._fired:
+            return False
+        silent = self._monotonic() - self._last_progress()
+        if silent <= self._stall_after:
+            return False
+        self._fired = True
+        _log.error(
+            "worker: RQ's job loop made no progress for %.0fs (limit %.0fs); "
+            "exiting %d so the worker is restarted",
+            silent,
+            self._stall_after,
+            EXIT_STALLED,
+        )
+        self._on_stalled()
+        return True
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=self._check + 5.0)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._check):
+            try:
+                self.check()
+            except Exception as exc:  # noqa: BLE001 - a watchdog must not die quietly
+                _log.warning("worker: loop watchdog check failed: %s", exc)
+
+
+def _exit_stalled() -> None:
+    """End the whole process with `EXIT_STALLED`. `sys.exit` here would end only
+    the watchdog's thread; the wedged main thread would carry on, and with it
+    the lease. Output is flushed first so the reason reaches the log."""
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):  # best effort; the exit matters more
+            stream.flush()
+    os._exit(EXIT_STALLED)
 
 
 def _is_keepalive(job_id: Any) -> bool:
@@ -608,6 +734,7 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
     lock = acquire_worker_lock(settings)
     heartbeat: LockHeartbeat | None = None
     keepalive: SessionKeepAlive | None = None
+    watchdog: LoopWatchdog | None = None
     provider: RateSearchPort | None = None
     # Written by the exception handler (a callback) and read here after work().
     session_lost: dict[str, Any] = {"needs_login": False, "requeue": None}
@@ -705,6 +832,14 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
                 last_activity=jobs.last_activity,
             )
             keepalive.start()
+        # Armed only now, past the login and the startup probes: from here on a
+        # held lease must also mean a loop that consumes the queue.
+        watchdog = LoopWatchdog(
+            last_progress=lambda: worker.last_progress,
+            stall_after=stall_after_seconds(settings),
+            on_stalled=_exit_stalled,
+        )
+        watchdog.start()
         worker.work(with_scheduler=False)
 
         if session_lost["needs_login"]:
@@ -731,3 +866,6 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
         if callable(close):
             close()
         lock.release()
+        # Last, so a shutdown that hangs (closing the browser) is still ended.
+        if watchdog is not None:
+            watchdog.stop()
