@@ -122,6 +122,7 @@ class MultiAccountSession:
                 )
             except Exception as exc:  # noqa: BLE001 - one hosted slot must not stop the service
                 _log.warning("Hosted mailbox %s was not started: %s", account.account_id, exc)
+        _log.info("Sessions ready: %s", sorted(sessions))
         return cls(settings, sessions, disabled=disabled)
 
     # ----------------------------------------------------- hosted mailboxes --
