@@ -111,7 +111,13 @@ def test_launch_sets_the_preference_before_chromium_starts(
             seen["timeout_ms"] = ms
 
     class _Chromium:
-        def launch_persistent_context(self, *, user_data_dir: str, headless: bool) -> _Context:
+        def launch_persistent_context(
+            self,
+            *,
+            user_data_dir: str,
+            headless: bool,
+            args: list[str] | None = None,
+        ) -> _Context:
             prefs = Path(user_data_dir) / PREFERENCES_RELATIVE_PATH
             seen["preference_at_launch"] = (
                 json.loads(prefs.read_text(encoding="utf-8"))["session"]["restore_on_startup"]
