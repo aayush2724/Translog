@@ -12,6 +12,7 @@
 
 from translog_quote.adapters.webcargo.browser.adapter import WebCargoBrowserAdapter
 from translog_quote.adapters.webcargo.browser.driver import (
+    CHROMIUM_MEMORY_FLAGS,
     PlaywrightHandle,
     PlaywrightWebCargoDriver,
     launch_persistent_chromium,
@@ -33,6 +34,7 @@ from translog_quote.adapters.webcargo.browser.records import (
 from translog_quote.errors import WebCargoSessionLost
 
 __all__ = [
+    "CHROMIUM_MEMORY_FLAGS",
     "BrowserDriver",
     "BrowserHandle",
     "FlightLegRecord",

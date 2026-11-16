@@ -142,7 +142,27 @@ class PlaywrightHandle:
             self._playwright.stop()
 
 
-#: Chromium's "On startup" preference value for "Continue where you left off".
+#: Chromium launch flags that reduce memory footprint on a headless server.
+#:
+#: ``--disk-cache-dir`` moves the page cache off the persistent volume into
+#: ``/tmp`` so Railway does not meter it as container RAM; ``--disk-cache-size``
+#: caps it at 32 MB so ``/tmp`` stays bounded during long sessions.
+#: ``--disable-gpu`` is safe because Xvfb is software-rendered and WebCargo
+#: does not need GPU compositing.  ``--renderer-process-limit`` prevents
+#: runaway tab spawning on a constrained container.
+CHROMIUM_MEMORY_FLAGS: list[str] = [
+    "--disk-cache-dir=/tmp/chromium-cache",
+    "--disk-cache-size=33554432",  # 32 MB
+    "--media-cache-size=1",
+    "--renderer-process-limit=2",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-background-networking",
+    "--disable-background-timer-throttling",
+]
+
+
+
 #: It is the only setting under which Chromium RESTORES session cookies — the
 #: ones without an expiry — at a launch that follows a clean shutdown; without
 #: it they are discarded, and only a crash-recovery start brings them back.
@@ -231,6 +251,7 @@ def launch_persistent_chromium(settings: Settings, *, headless: bool | None = No
         context = playwright.chromium.launch_persistent_context(
             user_data_dir=str(webcargo.user_data_dir),
             headless=webcargo.headless if headless is None else headless,
+            args=CHROMIUM_MEMORY_FLAGS,
         )
         context.set_default_navigation_timeout(webcargo.navigation_timeout_seconds * 1000)
         context.set_default_timeout(webcargo.navigation_timeout_seconds * 1000)
