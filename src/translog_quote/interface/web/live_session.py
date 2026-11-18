@@ -453,6 +453,7 @@ class LiveSession:
         audit: CollectingAudit | None = None,
         resolver: LocationResolverPort | None = None,
         automation: AutomationControl | None = None,
+        extra_seen: Callable[[str], bool] | None = None,
     ) -> None:
         self._settings = settings
         # The mailbox this session speaks for, or None in the single-account
@@ -585,6 +586,7 @@ class LiveSession:
             automation if automation is not None else build_automation_control(settings)
         )
         self.automation_status: AutomationStatus = self._automation.status()
+        self._extra_seen: Callable[[str], bool] = extra_seen or (lambda _: False)
         self._restore()
 
     # ------------------------------------------------------------- actions --
@@ -633,6 +635,7 @@ class LiveSession:
             for email in conversation
             if email.message_id not in self._routed
             and not self._router.already_processed(email.message_id)
+            and not self._extra_seen(email.message_id)
         ]
         self.last_poll_new = len(fresh)
 
@@ -1771,7 +1774,20 @@ class LiveSession:
         an unresolved draft is still pinned by ``_advance_watermark`` — the
         message stops being *re-fetched*, not stops being *waited for*.
         """
-        return message_id in self._routed or self._router.already_processed(message_id)
+        return (
+            message_id in self._routed
+            or self._router.already_processed(message_id)
+            or self._extra_seen(message_id)
+        )
+
+    def message_seen(self, message_id: str) -> bool:
+        """Whether this session's durable store has already recorded a message.
+
+        Used by cross-account dedup in MultiAccountSession so another session
+        can check whether this one already processed a given message_id before
+        routing it again from a different mailbox.
+        """
+        return self._router.already_processed(message_id)
 
     def _extraction_held(self, message_id: str) -> bool:
         """Whether this message is inside its hold after a permanent refusal."""

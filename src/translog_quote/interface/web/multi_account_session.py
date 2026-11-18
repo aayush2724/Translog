@@ -109,16 +109,38 @@ class MultiAccountSession:
         """
         automation = build_automation_control(settings)
         file_accounts = resolve_gmail_accounts(settings)
-        sessions = {
-            account.account_id: LiveSession(settings, account=account, automation=automation)
-            for account in file_accounts
-            if account.enabled
-        }
+        sessions: dict[str, LiveSession] = {}
+
+        def _cross_seen(message_id: str, own_id: str) -> bool:
+            return any(
+                sess.message_seen(message_id)
+                for acc_id, sess in sessions.items()
+                if acc_id != own_id
+            )
+
+        def _make_extra_seen(own_id: str) -> Callable[[str], bool]:
+            def check(message_id: str) -> bool:
+                return _cross_seen(message_id, own_id)
+            return check
+
+        for account in file_accounts:
+            if account.enabled:
+                acc_id = account.account_id
+                sessions[acc_id] = LiveSession(
+                    settings,
+                    account=account,
+                    automation=automation,
+                    extra_seen=_make_extra_seen(acc_id),
+                )
         taken = {account.account_id for account in file_accounts}
         for account in bootstrap.resolve_hosted_accounts(settings, SLOT_IDS, taken=taken):
             try:
-                sessions[account.account_id] = LiveSession(
-                    settings, account=account, automation=automation
+                acc_id = account.account_id
+                sessions[acc_id] = LiveSession(
+                    settings,
+                    account=account,
+                    automation=automation,
+                    extra_seen=_make_extra_seen(acc_id),
                 )
             except Exception as exc:  # noqa: BLE001 - one hosted slot must not stop the service
                 _log.warning("Hosted mailbox %s was not started: %s", account.account_id, exc)

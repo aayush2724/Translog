@@ -351,6 +351,37 @@ function wireRotationForm(formId, kind) {
   });
 }
 
+function renderHandlers(requests) {
+  const tbody = document.getElementById("handlers-body");
+  const empty = document.getElementById("handlers-empty");
+  if (!requests || requests.length === 0) {
+    tbody.replaceChildren();
+    empty.hidden = false;
+    return;
+  }
+  empty.hidden = true;
+  tbody.replaceChildren(...requests.map((r) =>
+    el("tr", null,
+      el("td", { class: "handlers-id" }, r.request_id || "—"),
+      el("td", null, r.account || "—"),
+      el("td", { class: "handlers-subject" }, r.subject || "(no subject)"),
+      el("td", null, r.status || "—"),
+      el("td", null, r.handled_by || el("span", { class: "muted" }, "—"))
+    )
+  ));
+}
+
+async function loadHandlers() {
+  const response = await fetch("/api/admin/handlers");
+  if (response.status === 401 || response.status === 503) {
+    window.location.assign("/admin/login");
+    return;
+  }
+  if (!response.ok) return;
+  const payload = await response.json();
+  renderHandlers(payload.requests || []);
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   wireRotationForm("dashboard-secret-form", "dashboard");
   wireRotationForm("admin-secret-form", "admin");
@@ -362,4 +393,5 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("mailbox-link-hide").addEventListener("click", hideLink);
   load();
   loadMailboxes().catch(() => {});
+  loadHandlers().catch(() => {});
 });

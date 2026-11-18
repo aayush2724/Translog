@@ -18,7 +18,7 @@ import json
 import os
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as time_of_day
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,7 +29,7 @@ from translog_quote.domain.quotation import NotADecision
 from translog_quote.errors import AutomationStateUnavailable, TranslogError
 from translog_quote.interface.web import live_serialize, serialize
 from translog_quote.interface.web.admin import AdminConsole, AdminRefused, Credential
-from translog_quote.interface.web.admin_store import checked_operator
+from translog_quote.interface.web.admin_store import checked_operator, hash_secret, verify_secret
 from translog_quote.interface.web.live_poller import LivePoller
 from translog_quote.interface.web.live_session import (
     LiveSequenceError,
@@ -39,6 +39,11 @@ from translog_quote.interface.web.live_session import (
 from translog_quote.interface.web.onboarding import PENDING_TTL_SECONDS, Outcome, slots_payload
 from translog_quote.interface.web.onboarding_store import OnboardingRefused
 from translog_quote.interface.web.session import DemoSequenceError, DemoSession
+from translog_quote.interface.web.user_store import (
+    MIN_PASSWORD_CHARS,
+    UserRecord,
+    build_user_store,
+)
 from translog_quote.observability import get_logger
 
 if TYPE_CHECKING:
@@ -47,6 +52,7 @@ if TYPE_CHECKING:
     from translog_quote.config import Settings
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
     from translog_quote.interface.web.onboarding import OnboardingService
+    from translog_quote.interface.web.user_store import UserStore
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -90,6 +96,9 @@ _LIVE_FILES: dict[str, tuple[str, str]] = {
 _PUBLIC_FILES: dict[str, tuple[str, str]] = {
     "/login": ("login.html", "text/html; charset=utf-8"),
     "/login.html": ("login.html", "text/html; charset=utf-8"),
+    "/signup": ("signup.html", "text/html; charset=utf-8"),
+    "/signup.html": ("signup.html", "text/html; charset=utf-8"),
+    "/signup.js": ("signup.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/login.css": ("login.css", "text/css; charset=utf-8"),
     "/login.js": ("login.js", "text/javascript; charset=utf-8"),
@@ -504,6 +513,12 @@ class DemoServer(ThreadingHTTPServer):
         # its store; the scripted POC without settings has no console (its
         # routes answer 404 there).
         self.admin: AdminConsole | None = AdminConsole(settings) if settings is not None else None
+        # Operator passwords: each named operator sets their own on the signup
+        # page, stored here as a salted hash. None in the scripted POC (no
+        # settings, no store) — only live mode has per-operator sign-in.
+        self.user_store: UserStore | None = (
+            build_user_store(settings) if settings is not None else None
+        )
         # The live view has no "check mail": the mailbox is read here, on a
         # timer, under the same lock the request handlers take. Started only
         # when an interval is given, so a test that wants to drive `poll()`
@@ -583,10 +598,50 @@ _SESSION_TTL_SECONDS = 12 * 3600
 _ADMIN_COOKIE = "translog_admin"  # noqa: S105 - cookie name, not a secret
 _ADMIN_SESSION_TTL_SECONDS = 2 * 3600
 
+#: The slot a per-user session falls back to when its roster entry has lost its
+#: slot — a config typo, or the operator removed from TRANSLOG_USERS while a 12 h
+#: cookie is still live. It matches no real account, so the desk shows an empty
+#: view rather than silently falling through to the all-accounts one (which is
+#: what ``None`` means). Contains a NUL, which no account id ever does.
+_UNRESOLVED_SLOT = "\x00unresolved-slot"
+
 
 def _dashboard_token() -> str | None:
     """The configured dashboard password, or None when auth is disabled."""
     return os.environ.get(DASHBOARD_TOKEN_VAR, "").strip() or None
+
+
+#: The operator roster: who may sign in, and which mailbox slot each one sees.
+#: JSON map ``{"alice@acme.com": {"slot": "account-a"}, ...}``. The *password* is
+#: NOT here — each operator sets their own on the signup page, stored hashed in
+#: the user store. This variable only decides eligibility and scope. Usernames
+#: are lower-cased so a login matches however the email was typed. The dashboard
+#: token (``TRANSLOG_DASHBOARD_TOKEN``) is no longer a password anyone types; it
+#: stays set only as the key that signs session cookies (see `_mint_session`).
+USERS_VAR = "TRANSLOG_USERS"  # noqa: S105 - env var name, not a secret
+
+
+def _load_users() -> dict[str, dict[str, str]]:
+    """The operator roster from TRANSLOG_USERS, or {} when not configured.
+
+    Keys are lower-cased emails; each value carries the mailbox ``slot``. A
+    legacy ``password`` field, if present, is ignored — passwords live in the
+    user store now, never in the environment.
+    """
+    raw = os.environ.get(USERS_VAR, "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {}
+        return {
+            str(k).strip().lower(): {"slot": str(v.get("slot", ""))}
+            for k, v in data.items()
+            if isinstance(v, dict)
+        }
+    except (json.JSONDecodeError, KeyError, AttributeError):
+        return {}
 
 
 #: A token shorter than this is warned about at startup (a long random token is
@@ -689,6 +744,34 @@ def _mint_session(
     return f"{payload}.{_sign(payload, token)}"
 
 
+def _mint_user_session(
+    token: str,
+    username: str,
+    *,
+    now: float | None = None,
+    ttl_seconds: int = _SESSION_TTL_SECONDS,
+) -> str:
+    """A per-user session: ``"<expiry>.<username>.<hmac>"`` where the HMAC
+    signs ``"<expiry>.<username>"``.  The username is embedded in the payload
+    so it survives a restart without a server-side store."""
+    issued = int(now if now is not None else time.time())
+    payload = f"{issued + ttl_seconds}.{username}"
+    return f"{payload}.{_sign(payload, token)}"
+
+
+def _session_username(value: str | None, token: str, *, now: float | None = None) -> str | None:
+    """The username embedded in a valid per-user session, or None.
+
+    Returns None for the all-accounts (dashboard-token) session format and for
+    any invalid or expired cookie.
+    """
+    if not _session_is_valid(value, token, now=now) or value is None:
+        return None
+    payload = value.rpartition(".")[0]  # strip the HMAC
+    parts = payload.split(".", 1)
+    return parts[1] if len(parts) == 2 else None
+
+
 def _session_is_valid(value: str | None, token: str, *, now: float | None = None) -> bool:
     """Whether a session cookie value is authentic and unexpired.
 
@@ -696,6 +779,12 @@ def _session_is_valid(value: str | None, token: str, *, now: float | None = None
     token, a tampered payload, or a forged signature all fail `compare_digest`).
     Unexpired: the signed expiry is still in the future. Nothing is trusted from
     the cookie until the signature has been verified.
+
+    Handles two formats:
+    - ``"<expiry>.<hmac>"`` — all-accounts operator session
+    - ``"<expiry>.<username>.<hmac>"`` — per-user session (username embedded)
+    In both cases the HMAC signs the full payload (everything before the last
+    ``.``), so the expiry is extracted from the first ``.``-delimited segment.
     """
     if not value:
         return False
@@ -703,7 +792,7 @@ def _session_is_valid(value: str | None, token: str, *, now: float | None = None
     if not separator or not hmac.compare_digest(signature, _sign(payload, token)):
         return False
     try:
-        expiry = int(payload)
+        expiry = int(payload.split(".", 1)[0])
     except ValueError:
         return False
     return (now if now is not None else time.time()) < expiry
@@ -808,6 +897,27 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             _cookie_value(self.headers.get("Cookie"), _ADMIN_COOKIE), credential.key
         )
 
+    def _session_slot(self) -> str | None:
+        """The mailbox slot this session is scoped to, or None for the all-accounts operator.
+
+        Returns None in two cases that both MEAN all-accounts: auth is off
+        (loopback dev), or the cookie is the all-accounts dashboard-token
+        session (no username embedded). A per-user session, by contrast, must
+        always resolve to one mailbox: if its roster entry has lost its slot (a
+        typo, or the operator dropped from TRANSLOG_USERS mid-session), it falls
+        to ``_UNRESOLVED_SLOT`` — which matches no account — NOT to None. A
+        per-user session must never widen to every mailbox on a missing slot;
+        that is the exact leak this scoping exists to prevent.
+        """
+        credential = self._dashboard_credential()
+        if credential is None:
+            return None
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        username = _session_username(cookie, credential.key)
+        if username is None:
+            return None
+        return _load_users().get(username, {}).get("slot") or _UNRESOLVED_SLOT
+
     def _readiness(self) -> tuple[dict[str, object], int]:
         """Readiness: the dependencies this process needs are reachable.
 
@@ -896,7 +1006,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
 
         # The admin console: its own gate, its own cookie. An operator session
         # does not open it; a console with no admin secret is not served at all.
-        if path in _ADMIN_FILES or path in {"/api/admin/state", "/api/admin/mailboxes"}:
+        _admin_api = {"/api/admin/state", "/api/admin/mailboxes", "/api/admin/handlers"}
+        if path in _ADMIN_FILES or path in _admin_api:
             self._do_admin_get(path)
             return
 
@@ -914,10 +1025,15 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             if live is None:
                 self._send_json({"error": "not found"}, status=404)
                 return
+            slot = self._session_slot()
             with self._demo.lock:
                 self._send_json(
                     live_serialize.snapshot(
-                        live, selected=_selected(query), include_archived=_archived(query)
+                        live,
+                        selected=_selected(query),
+                        include_archived=_archived(query),
+                        show_handler=False,
+                        account_filter=slot,
                     )
                 )
             return
@@ -935,8 +1051,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=400)
                 return
+            slot = self._session_slot()
             with self._demo.lock:
-                self._send_json(live_serialize.archive(live, asked))
+                self._send_json(
+                    live_serialize.archive(live, asked, show_handler=False, account_filter=slot)
+                )
             return
 
         table = _LIVE_FILES if self._demo.is_live else _STATIC_FILES
@@ -980,6 +1099,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         # other POST does, so neither can be driven from a foreign origin.
         if path == "/login":
             self._do_login()
+            return
+        if path == "/signup":
+            self._do_signup()
             return
         if path == "/logout":
             self._do_logout()
@@ -1047,16 +1169,18 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
     # --------------------------------------------------------------- sign-in --
 
     def _do_login(self) -> None:
-        """Establish a session from a submitted password, or refuse it.
+        """Establish a session from a submitted email + password, or refuse it.
 
-        Same-origin only (the cross-site guard), JSON body only. When no token
-        is configured auth is off (loopback dev), so any sign-in succeeds
-        without a cookie — there is nothing to protect. When a token is set, the
-        password is compared in constant time and a match mints a signed
-        session cookie; a mismatch is a plain 401 carrying NO `WWW-Authenticate`
-        header, so the browser never shows its native popup. The username is
-        read but cosmetic — the token is the whole secret — and neither field is
-        ever logged.
+        Same-origin only (the cross-site guard), JSON body only. When no signing
+        credential is configured auth is off (loopback dev), so any sign-in
+        succeeds without a cookie. Otherwise the email is matched against the
+        operator roster (TRANSLOG_USERS) and the password against the scrypt
+        hash that operator set at signup; a match mints a per-user session
+        scoped to their one mailbox. The shared dashboard token, if still set,
+        is accepted only as an all-accounts recovery password — it is never
+        shown on the page. A mismatch is a plain 401 carrying NO
+        `WWW-Authenticate` header, so the browser never shows its native popup.
+        Neither field is ever logged.
         """
         if self._rejects_cross_site():
             self._send_json({"error": "forbidden"}, status=403)
@@ -1078,12 +1202,133 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "too many attempts", "retry_after_seconds": wait}, status=429)
             return
         password = body.get("password")
-        if not isinstance(password, str) or not credential.verify(password):
+        username = body.get("username")
+        if not isinstance(password, str):
             _LOGIN_LIMITER.failed(client)
             self._send_json({"error": "invalid credentials"}, status=401)
             return
+        # A named operator: email on the roster, password matching the stored
+        # hash. Verified only against the hash they set — never the environment.
+        if isinstance(username, str):
+            session = self._verify_operator(username, password)
+            if session is not None:
+                _LOGIN_LIMITER.succeeded(client)
+                self._send_json({"ok": True}, set_cookie=_set_session_header(session))
+                return
+        # Recovery: the dashboard token, if still set, as an all-accounts
+        # password. Not offered on the login page; here for an administrator.
+        if credential.verify(password):
+            _LOGIN_LIMITER.succeeded(client)
+            self._send_json(
+                {"ok": True}, set_cookie=_set_session_header(_mint_session(credential.key))
+            )
+            return
+        _LOGIN_LIMITER.failed(client)
+        self._send_json({"error": "invalid credentials"}, status=401)
+
+    def _verify_operator(self, username: str, password: str) -> str | None:
+        """A minted per-user session when ``username`` is on the roster and
+        ``password`` matches the hash that operator set at signup; else None.
+
+        Fails closed: an email off the roster, a roster entry with no mailbox
+        slot, no store, or no stored password all yield None, so a roster entry
+        alone never signs anyone in and no operator is admitted unscoped.
+        """
+        email = username.strip().lower()
+        if not _load_users().get(email, {}).get("slot"):
+            return None
+        store = self._demo.user_store
+        if store is None:
+            return None
+        record = store.password(email)
+        if record is None or not verify_secret(password.strip(), record.hash):
+            return None
+        credential = self._dashboard_credential()
+        if credential is None:
+            return None
+        return _mint_user_session(credential.key, email)
+
+    def _do_signup(self) -> None:
+        """Set an operator's password for the first time, from the signup page.
+
+        Same-origin only, JSON body only. The email must be on the roster
+        (TRANSLOG_USERS); an email that already carries a password is refused —
+        a reset is an administrator action — so the first person to claim a
+        roster email keeps it. The password must clear the length floor. On
+        success the hash is stored and a per-user session is minted, so signup
+        signs the operator straight in. Rate-limited on its own counter so a
+        guesser at /signup cannot lock an operator out of /login.
+        """
+        if self._rejects_cross_site():
+            self._send_json({"error": "forbidden"}, status=403)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+
+        credential = self._dashboard_credential()
+        store = self._demo.user_store
+        if credential is None or store is None:
+            # Auth off (loopback dev) or no store: nothing to protect and
+            # nowhere to persist. A no-op success keeps local dev frictionless.
+            self._send_json({"ok": True})
+            return
+
+        client = "signup:" + self._client_key()
+        wait = _LOGIN_LIMITER.retry_after(client)
+        if wait:
+            self._send_json({"error": "too many attempts", "retry_after_seconds": wait}, status=429)
+            return
+
+        username = body.get("username")
+        password = body.get("password")
+        if not isinstance(username, str) or not isinstance(password, str):
+            _LOGIN_LIMITER.failed(client)
+            self._send_json({"error": "invalid request"}, status=400)
+            return
+        email = username.strip().lower()
+        if not _load_users().get(email, {}).get("slot"):
+            # The same refusal whether the email is off the roster or on it with
+            # no mailbox slot: both are "not set up", and this never confirms
+            # which addresses exist nor admits anyone unscoped.
+            _LOGIN_LIMITER.failed(client)
+            self._send_json(
+                {"error": "This email is not set up for the desk. Ask your administrator."},
+                status=403,
+            )
+            return
+        if store.password(email) is not None:
+            self._send_json(
+                {
+                    "error": "A password is already set for this email. "
+                    "Ask your administrator to reset it."
+                },
+                status=409,
+            )
+            return
+        if len(password.strip()) < MIN_PASSWORD_CHARS:
+            self._send_json(
+                {"error": f"Choose a password of at least {MIN_PASSWORD_CHARS} characters."},
+                status=400,
+            )
+            return
+        try:
+            store.set_password(
+                email, UserRecord(hash=hash_secret(password.strip()), created_at=datetime.now(UTC))
+            )
+        except RuntimeError as exc:
+            _log.warning("A signup could not be saved: %s", exc)
+            self._send_json(
+                {"error": "The password could not be saved. Please try again."}, status=503
+            )
+            return
         _LOGIN_LIMITER.succeeded(client)
-        self._send_json({"ok": True}, set_cookie=_set_session_header(_mint_session(credential.key)))
+        self._send_json(
+            {"ok": True},
+            set_cookie=_set_session_header(_mint_user_session(credential.key, email)),
+        )
 
     def _client_key(self) -> str:
         """The address a sign-in attempt is counted against. Behind Railway's
@@ -1176,6 +1421,14 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/admin/mailboxes":
             self._send_json(self._mailboxes_state())
             return
+        if path == "/api/admin/handlers":
+            live = self._demo.live
+            if live is None:
+                self._send_json({"error": "not found"}, status=404)
+                return
+            with self._demo.lock:
+                self._send_json(live_serialize.handlers_report(live))
+            return
         with self._demo.lock:
             self._send_json(console.state())
 
@@ -1192,6 +1445,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         console = self._demo.admin
         if name.startswith("mailboxes/"):
             self._do_mailbox_post(name.removeprefix("mailboxes/"))
+            return
+        if name == "users/reset":
+            self._do_user_reset()
             return
         if console is None or name not in _ADMIN_ACTIONS:
             self._send_json({"error": "not found"}, status=404)
@@ -1225,6 +1481,42 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001 - the boundary of the process
             _log.exception("Unhandled failure in admin action %s", name)
             self._send_json({"error": type(exc).__name__}, status=500)
+
+    def _do_user_reset(self) -> None:
+        """Clear one operator's stored password so they can set a new one on the
+        signup page. Admin-gated, same-origin. The roster and the mailbox scope
+        (TRANSLOG_USERS) are untouched — only the password hash is removed, which
+        is the counterpart to signup's refusal to overwrite an existing one."""
+        if not self._admin_authenticated():
+            self._send_json({"error": "unauthorized"}, status=401)
+            return
+        if self._rejects_cross_site():
+            self._send_json({"error": "forbidden"}, status=403)
+            return
+        store = self._demo.user_store
+        if store is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        username = body.get("username")
+        if not isinstance(username, str) or not username.strip():
+            self._send_json({"error": "Name the operator email to reset."}, status=400)
+            return
+        email = username.strip().lower()
+        try:
+            store.clear(email)
+        except RuntimeError as exc:
+            _log.warning("A user reset could not be saved: %s", exc)
+            self._send_json(
+                {"error": "The reset could not be saved. Please try again."}, status=503
+            )
+            return
+        _log.warning("Admin console: the password for %s was cleared.", email)
+        self._send_json({"ok": True})
 
     def _do_mailbox_post(self, action: str) -> None:
         """One mailbox-slot action by a named admin. The service validates and
@@ -1396,14 +1688,22 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "request body must be a JSON object"}, status=400)
             return
 
+        slot = self._session_slot()
+        request_id = _str_or_none(body.get("request_id"))
+        if slot is not None and request_id is not None and not request_id.startswith(slot + ":"):
+            self._send_json({"error": "unauthorized"}, status=403)
+            return
+
         try:
             with self._demo.lock:
                 _LIVE_ACTIONS[name](live, body)
                 self._send_json(
                     live_serialize.snapshot(
                         live,
-                        selected=_str_or_none(body.get("request_id")),
+                        selected=request_id,
                         include_archived=body.get("archived") is True,
+                        show_handler=False,
+                        account_filter=slot,
                     )
                 )
         except (LiveSequenceError, NotADecision) as exc:
@@ -1455,6 +1755,10 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         request_id = _str_or_none(body.get("request_id"))
         if request_id is None:
             self._send_json({"error": "A preview must name the request it is for."}, status=409)
+            return
+        slot = self._session_slot()
+        if slot is not None and not request_id.startswith(slot + ":"):
+            self._send_json({"error": "unauthorized"}, status=403)
             return
         try:
             with self._demo.lock:
@@ -1557,14 +1861,19 @@ def run(
     the bind is not loopback and no ``TRANSLOG_DASHBOARD_TOKEN`` is set, the
     process refuses to start rather than serve real client data and a working
     "approve and send" button to anyone who knows the URL — the Host allowlist
-    stops a cross-origin browser, not a direct request. A loopback bind stays
-    open, so local development is unchanged.
+    stops a cross-origin browser, not a direct request. The token is no longer a
+    key anyone types — operators sign in with their own email and password — but
+    it remains the key that signs every session cookie (``_mint_session``), so
+    removing it does not "turn off the key", it turns off authentication: the
+    refusal here keeps that from happening silently. A loopback bind stays open,
+    so local development is unchanged.
     """
     if live and _binds_publicly(host) and _dashboard_token() is None:
         print(
             f"Refusing to serve the live dashboard on a non-loopback address ({host}) "
-            f"without a password. Set {DASHBOARD_TOKEN_VAR} to require one, or bind to "
-            "127.0.0.1 for local use."
+            f"without a session-signing secret. Keep {DASHBOARD_TOKEN_VAR} set (operators "
+            "sign in with their own email and password; this only signs the cookie), or "
+            "bind to 127.0.0.1 for local use."
         )
         return 2
     token = _dashboard_token()

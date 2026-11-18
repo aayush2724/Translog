@@ -2366,6 +2366,11 @@ document.addEventListener("DOMContentLoaded", () => {
     refresh(true);
   });
 
+  document.getElementById("sign-out").addEventListener("click", async () => {
+    await fetch("/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    window.location.assign("/login");
+  });
+
   /* Draw whatever the server already knows, then keep watching. Reading the
      mailbox is not this page's job and never was a person's: the server polls
      it on its own timer, so an enquiry sent while nobody was looking is

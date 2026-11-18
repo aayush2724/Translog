@@ -332,6 +332,48 @@ def test_unified_snapshot_renders_both_accounts_tagged(tmp_path: Path) -> None:
     assert snap["mode"]["approver_address"] == "ops@example.com"  # type: ignore[index]
 
 
+def _snapshot_accounts(ms: MultiAccountSession, account_filter: str | None) -> set[str]:
+    """The set of account tags on every row the snapshot renders for a filter."""
+    snap = live_serialize.snapshot(ms, account_filter=account_filter)
+    rows = list(snap["requests"]) + list(snap["history"])  # type: ignore[operator]
+    return {row["account"] for row in rows}  # type: ignore[index]
+
+
+def test_the_account_filter_scopes_a_session_to_its_own_mailbox(tmp_path: Path) -> None:
+    """A per-operator session sees only its own mailbox, never a sibling's — the
+    isolation the per-operator login promises (``account_filter`` is the session's
+    slot). The server resolves the slot; this proves the slot actually filters.
+
+    The ``None`` case (the all-accounts operator) is asserted too, so the
+    scoped cases are a genuine contrast and not green because the data is absent.
+    """
+    settings = _multi_settings(tmp_path, ("account-a", True), ("account-b", True))
+    ms = MultiAccountSession.build(settings)
+    ms.sessions["account-a"].requests["account-a:R-1"] = _live_request("account-a:R-1")
+    ms.sessions["account-b"].requests["account-b:R-1"] = _live_request("account-b:R-1")
+
+    # Unfiltered: both mailboxes are present, so the data really is there.
+    assert _snapshot_accounts(ms, None) == {"account-a", "account-b"}
+    # Scoped: each operator sees only their own.
+    assert _snapshot_accounts(ms, "account-a") == {"account-a"}
+    assert _snapshot_accounts(ms, "account-b") == {"account-b"}
+
+
+def test_an_unresolved_slot_sees_nothing_rather_than_every_mailbox(tmp_path: Path) -> None:
+    """Fail-closed: a session whose slot could not be resolved (a roster typo, or
+    an operator dropped from the roster mid-session) must match no account and so
+    render an empty desk — never widen to the all-accounts view. The server maps
+    that case to ``_UNRESOLVED_SLOT``; here it filters down to nothing."""
+    from translog_quote.interface.web.server import _UNRESOLVED_SLOT
+
+    settings = _multi_settings(tmp_path, ("account-a", True), ("account-b", True))
+    ms = MultiAccountSession.build(settings)
+    ms.sessions["account-a"].requests["account-a:R-1"] = _live_request("account-a:R-1")
+    ms.sessions["account-b"].requests["account-b:R-1"] = _live_request("account-b:R-1")
+
+    assert _snapshot_accounts(ms, _UNRESOLVED_SLOT) == set()
+
+
 def test_unified_snapshot_totals_sum_across_accounts_and_rows_carry_a_profile(
     tmp_path: Path,
 ) -> None:

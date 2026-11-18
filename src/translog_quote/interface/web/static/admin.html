@@ -103,6 +103,16 @@
       <ul id="mailbox-list" class="mailbox-list"></ul>
     </section>
 
+    <section class="admin-card" aria-labelledby="handlers-title">
+      <h2 id="handlers-title">Who handled what</h2>
+      <p class="card-lead">Every enquiry on the desk and the last operator to act on it. Visible here only.</p>
+      <table id="handlers-table" class="handlers-table">
+        <thead><tr><th>Request</th><th>Account</th><th>Subject</th><th>Status</th><th>Handled by</th></tr></thead>
+        <tbody id="handlers-body"></tbody>
+      </table>
+      <p id="handlers-empty" hidden>No requests yet.</p>
+    </section>
+
     <section class="admin-card audit-card" aria-labelledby="audit-title">
       <h2 id="audit-title">Recent changes</h2>
       <p class="card-lead">Every change made here, newest first, with who made it. Values are never recorded.</p>

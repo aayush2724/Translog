@@ -985,7 +985,13 @@ def _haystack(request: LiveRequest, account: str | None, handled_by: str | None)
     return " ".join(str(part) for part in parts if part).casefold()
 
 
-def archive(session: LiveSession | MultiAccountSession, query: ArchiveQuery) -> Json:
+def archive(
+    session: LiveSession | MultiAccountSession,
+    query: ArchiveQuery,
+    *,
+    show_handler: bool = True,
+    account_filter: str | None = None,
+) -> Json:
     """Every enquiry the desk holds, however old, filtered and paged.
 
     Reads the same requests the snapshot reads: in operations mode that is the
@@ -1000,7 +1006,11 @@ def archive(session: LiveSession | MultiAccountSession, query: ArchiveQuery) -> 
 
     owners: list[tuple[str | None, LiveSession]]
     if isinstance(session, MultiAccountSession):
-        owners = list(session.sessions.items())
+        owners = [
+            (acc_id, sess)
+            for acc_id, sess in session.sessions.items()
+            if account_filter is None or acc_id == account_filter
+        ]
     else:
         owners = [(None, session)]
     text = query.text.casefold().strip()
@@ -1035,7 +1045,8 @@ def archive(session: LiveSession | MultiAccountSession, query: ArchiveQuery) -> 
     rows: list[Json] = []
     for _, account, sess, request in page:
         row = request_summary(
-            sess, request, markers[account], first_seen_of[account], handled_of[account]
+            sess, request, markers[account], first_seen_of[account], handled_of[account],
+            show_handler=show_handler,
         )
         if account is not None:
             row["account"] = account
@@ -1066,6 +1077,37 @@ def archive(session: LiveSession | MultiAccountSession, query: ArchiveQuery) -> 
         ],
         "items": rows,
     }
+
+
+def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
+    """All requests with their handled_by info, for the admin console.
+
+    Returns every enquiry across all accounts, with the person who last acted
+    on it. Used by /api/admin/handlers — not part of the per-user snapshot.
+    """
+    from translog_quote.interface.web.multi_account_session import MultiAccountSession
+
+    owners: list[tuple[str | None, LiveSession]]
+    if isinstance(session, MultiAccountSession):
+        owners = list(session.sessions.items())
+    else:
+        owners = [(None, session)]
+    rows = []
+    for account_id, sess in owners:
+        handled = handled_by_request(sess.audit.events)
+        for request in sess.requests.values():
+            if not request.looks_like_an_enquiry:
+                continue
+            rows.append({
+                "request_id": request.request_id,
+                "account": account_id,
+                "subject": request.subject,
+                "client": request.client_address,
+                "status": status_json(request)["label"],
+                "handled_by": handled.get(request.request_id),
+            })
+    rows.sort(key=lambda r: str(r.get("request_id") or ""))
+    return {"requests": rows}
 
 
 def _paused_notice(session: LiveSession, request: LiveRequest) -> str | None:
@@ -1269,6 +1311,8 @@ def request_summary(
     sea_markers: Mapping[str, tuple[str, ...]] | None = None,
     first_seen: Mapping[str, datetime] | None = None,
     handled: Mapping[str, str] | None = None,
+    *,
+    show_handler: bool = True,
 ) -> Json:
     """One dashboard row.
 
@@ -1322,7 +1366,7 @@ def request_summary(
         "status": status_json(request),
         "stage": stage_of(request),
         "outcome": dict(zip(("key", "label"), outcome_of(request), strict=True)),
-        "handled_by": _handled_by(session, request, handled),
+        "handled_by": _handled_by(session, request, handled) if show_handler else None,
         "awaiting_clarification": request.awaiting_clarification_approval,
         # Why this request has no rates, when it has none. Reported rather
         # than hidden: a request stuck before pricing looks idle otherwise.
@@ -1535,6 +1579,8 @@ def snapshot(
     selected: str | None = None,
     now: datetime | None = None,
     include_archived: bool = False,
+    show_handler: bool = True,
+    account_filter: str | None = None,
 ) -> Json:
     """Everything the browser may know, in one shape.
 
@@ -1571,7 +1617,12 @@ def snapshot(
 
     if isinstance(session, MultiAccountSession):
         return _multi_snapshot(
-            session, selected=selected, now=now, include_archived=include_archived
+            session,
+            selected=selected,
+            now=now,
+            include_archived=include_archived,
+            show_handler=show_handler,
+            account_filter=account_filter,
         )
     at = now or session.now()
 
@@ -1607,6 +1658,8 @@ def snapshot(
     counts = empty_desk_counts()
     for request in followed:
         add_to_desk_counts(counts, request, sea_markers, handled)
+    if not show_handler:
+        counts["handler"] = {}
     return {
         "counts": counts,
         "demonstration": {
@@ -1639,14 +1692,18 @@ def snapshot(
         # last pause/resume) — the render path never reads shared state.
         "automation": automation_json(session.automation_status),
         "requests": [
-            request_summary(session, request, sea_markers, first_seen, handled)
+            request_summary(
+                session, request, sea_markers, first_seen, handled, show_handler=show_handler
+            )
             for request in active
         ],
         # Terminal requests, restored from the store. Sent to the browser but
         # hidden behind a filter by default, so the desk leads with live work
         # while a settled request stays inspectable rather than gone.
         "history": [
-            request_summary(session, request, sea_markers, first_seen, handled)
+            request_summary(
+                session, request, sea_markers, first_seen, handled, show_handler=show_handler
+            )
             for request in history
         ],
         "selected": None if chosen is None else request_detail(session, chosen),
@@ -1697,6 +1754,8 @@ def _multi_snapshot(
     selected: str | None = None,
     now: datetime | None = None,
     include_archived: bool = False,
+    show_handler: bool = True,
+    account_filter: str | None = None,
 ) -> Json:
     """The unified snapshot across every account's session.
 
@@ -1710,6 +1769,8 @@ def _multi_snapshot(
     history_rows: list[Json] = []
     counts = empty_desk_counts()
     for account_id, sess in session.sessions.items():
+        if account_filter is not None and account_id != account_filter:
+            continue
         at = now or sess.now()
         sea_markers = sea_markers_by_request(sess.audit.events)
         first_seen = first_seen_by_request(sess.audit.events)
@@ -1728,19 +1789,27 @@ def _multi_snapshot(
             if request.history or request.is_settled:
                 if not _in_history_window(request, at):
                     continue
-                row = request_summary(sess, request, sea_markers, first_seen, handled)
+                row = request_summary(
+                    sess, request, sea_markers, first_seen, handled, show_handler=show_handler
+                )
                 row["account"] = account_id
                 history_rows.append(row)
             else:
-                row = request_summary(sess, request, sea_markers, first_seen, handled)
+                row = request_summary(
+                    sess, request, sea_markers, first_seen, handled, show_handler=show_handler
+                )
                 row["account"] = account_id
                 active_pairs.append((_activity_at(request), row))
     # Newest activity first, across all accounts.
     active_rows = [row for _, row in sorted(active_pairs, key=lambda pair: pair[0], reverse=True)]
+    if not show_handler:
+        counts["handler"] = {}
 
     chosen_detail: Json | None = None
     if selected:
         for account_id, sess in session.sessions.items():
+            if account_filter is not None and account_id != account_filter:
+                continue
             chosen = sess.requests.get(selected)
             if chosen is not None:
                 # Same rule as the single-account path: past its History window a
@@ -1756,27 +1825,32 @@ def _multi_snapshot(
                 chosen_detail["account"] = account_id
                 break
 
+    _visible_sessions = [
+        s
+        for acc_id, s in session.sessions.items()
+        if account_filter is None or acc_id == account_filter
+    ]
     started_ats = [
         s.demonstration.started_at
-        for s in session.sessions.values()
+        for s in _visible_sessions
         if s.demonstration.started_at is not None
     ]
     watermarks = [
         s.demonstration.last_poll_watermark
-        for s in session.sessions.values()
+        for s in _visible_sessions
         if s.demonstration.last_poll_watermark is not None
     ]
     started_at = min(started_ats) if started_ats else None
     watermark = min(watermarks) if watermarks else None
     poll_error = next(
-        (s.last_poll_error for s in session.sessions.values() if s.last_poll_error),
+        (s.last_poll_error for s in _visible_sessions if s.last_poll_error),
         session.last_poll_error,
     )
 
     return {
         "counts": counts,
         "demonstration": {
-            "active": any(s.demonstration.is_active for s in session.sessions.values()),
+            "active": any(s.demonstration.is_active for s in _visible_sessions),
             "startup_mode": "operations" if session.operations_mode else "demonstration",
             "started_at": started_at.isoformat() if started_at else None,
             "last_poll_watermark": watermark.isoformat() if watermark else None,
@@ -1815,7 +1889,8 @@ def _multi_snapshot(
             "mailbox_problems": [
                 _mailbox_problem(account_id, sess)
                 for account_id, sess in session.sessions.items()
-                if _has_mailbox_problem(sess)
+                if (account_filter is None or account_id == account_filter)
+                and _has_mailbox_problem(sess)
             ],
         },
     }
