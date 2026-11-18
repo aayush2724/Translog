@@ -73,18 +73,21 @@
 .login-submit {
   width: 100%;
   margin-top: 0.4rem;
-  padding: 0.68rem 1rem;
+  padding: 0.52rem 1.05rem;
   font: inherit;
-  font-weight: 600;
+  font-size: 0.88rem;
+  font-weight: 620;
   color: #fff;
   background: var(--teal);
-  border: 1px solid var(--teal-deep);
-  border-radius: 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
   cursor: pointer;
-  transition: background 0.15s var(--ease-out);
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease,
+    box-shadow 140ms ease;
 }
-.login-submit:hover { background: var(--teal-deep); }
-.login-submit:disabled { opacity: 0.6; cursor: progress; }
+.login-submit:hover { background: var(--teal-deep); transform: translateY(-1px); box-shadow: 0 3px 10px rgba(27, 37, 35, 0.12); }
+.login-submit:active { transform: translateY(0); box-shadow: none; }
+.login-submit:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .login-error {
   margin: 0 0 1rem;

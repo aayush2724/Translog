@@ -696,9 +696,7 @@ function filterBar(counts) {
   const handlers = Object.keys(counts.handler || {}).sort().map((name) => [name, name]);
   const handlerGroup = handlers.length
     ? facetGroup("Handled by", "handler", handlers, counts.handler)
-    : el("div", { class: "facet-group", role: "group", "aria-label": "Handled by" },
-        el("h3", { class: "facet-title" }, "Handled by"),
-        el("p", { class: "muted small" }, "Nobody yet"));
+    : null;
   return el("section", { class: "filter-bar", "aria-label": "Filters" },
     el("div", { class: "archive-controls" }, search, period, go, clear),
     el("div", { class: "facets" },
