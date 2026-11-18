@@ -351,16 +351,58 @@ function wireRotationForm(formId, kind) {
   });
 }
 
-function renderHandlers(requests) {
+const handlers = { all: [], activeFilter: null };
+
+function renderHandlerPills() {
+  const container = document.getElementById("handler-pills");
+  const counts = {};
+  for (const r of handlers.all) {
+    const key = r.handled_by || null;
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  const keys = Object.keys(counts).sort((a, b) => {
+    if (a === null) return 1;
+    if (b === null) return -1;
+    return a.localeCompare(b);
+  });
+
+  const pills = [];
+  const allActive = handlers.activeFilter === null;
+  const allPill = el("button", {
+    class: `handler-pill${allActive ? " handler-pill-active" : ""}`,
+    type: "button",
+    "aria-pressed": String(allActive),
+  }, "All · ", el("span", { class: "handler-pill-count" }, String(handlers.all.length)));
+  allPill.addEventListener("click", () => { handlers.activeFilter = null; renderHandlerPills(); renderHandlerRows(); });
+  pills.push(allPill);
+
+  for (const key of keys) {
+    const label = key === null ? "Unassigned" : key;
+    const active = handlers.activeFilter === key;
+    const pill = el("button", {
+      class: `handler-pill${active ? " handler-pill-active" : ""}`,
+      type: "button",
+      "aria-pressed": String(active),
+    }, label, " · ", el("span", { class: "handler-pill-count" }, String(counts[key])));
+    pill.addEventListener("click", () => { handlers.activeFilter = key; renderHandlerPills(); renderHandlerRows(); });
+    pills.push(pill);
+  }
+  container.replaceChildren(...pills);
+}
+
+function renderHandlerRows() {
   const tbody = document.getElementById("handlers-body");
   const empty = document.getElementById("handlers-empty");
-  if (!requests || requests.length === 0) {
+  const visible = handlers.activeFilter === null
+    ? handlers.all
+    : handlers.all.filter((r) => (r.handled_by || null) === handlers.activeFilter);
+  if (visible.length === 0) {
     tbody.replaceChildren();
     empty.hidden = false;
     return;
   }
   empty.hidden = true;
-  tbody.replaceChildren(...requests.map((r) =>
+  tbody.replaceChildren(...visible.map((r) =>
     el("tr", null,
       el("td", { class: "handlers-id" }, r.request_id || "—"),
       el("td", null, r.account || "—"),
@@ -369,6 +411,20 @@ function renderHandlers(requests) {
       el("td", null, r.handled_by || el("span", { class: "muted" }, "—"))
     )
   ));
+}
+
+function renderHandlers(requests) {
+  handlers.all = requests || [];
+  handlers.activeFilter = null;
+  if (handlers.all.length === 0) {
+    document.getElementById("handler-pills").replaceChildren();
+    document.getElementById("handlers-body").replaceChildren();
+    document.getElementById("handlers-empty").hidden = false;
+    return;
+  }
+  document.getElementById("handlers-empty").hidden = true;
+  renderHandlerPills();
+  renderHandlerRows();
 }
 
 async function loadHandlers() {
