@@ -85,12 +85,14 @@ class ManagedBrowser[PageT]:
         launch: Callable[[], BrowserHandle[PageT]],
         *,
         idle_timeout_seconds: float | None = 900.0,
+        on_idle_exit: Callable[[], None] | None = None,
     ) -> None:
         self._launch = launch
         self._handle: BrowserHandle[PageT] | None = None
         self._state = SessionState.STARTING
         self._expired_reason: str | None = None
         self._idle_timeout = idle_timeout_seconds
+        self._on_idle_exit = on_idle_exit
         self._idle_timer: threading.Timer | None = None
         self._lock = threading.Lock()
 
@@ -180,18 +182,24 @@ class ManagedBrowser[PageT]:
 
     def _on_idle_timeout(self) -> None:
         """Fired from the daemon timer thread after the idle window expires."""
+        exit_callback: Callable[[], None] | None = None
         with self._lock:
             if self._state is not SessionState.READY:
                 # A job is in progress, or the browser is already closed/failed
                 # or expired — do nothing.
                 return
             _log.info(
-                "worker: browser idle for %.0fs — shutting down Chromium to free RAM "
-                "(will relaunch on next job)",
+                "worker: browser idle for %.0fs — shutting down Chromium to free RAM",
                 self._idle_timeout,
             )
             self._close_handle()
             self._state = SessionState.IDLE
+            exit_callback = self._on_idle_exit
+        # Called outside the lock: the callback may send a signal whose handler
+        # calls close(), which also acquires _lock. Releasing first avoids a
+        # deadlock between this timer thread and the main thread.
+        if exit_callback is not None:
+            exit_callback()
 
     # --- internals ----------------------------------------------------------
 

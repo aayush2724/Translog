@@ -895,7 +895,10 @@ def build_browser_rate_provider(settings: Settings) -> RateSearchPort:
         )
 
     return WebCargoBrowserAdapter(
-        manager=ManagedBrowser(lambda: launch_persistent_chromium(settings)),
+        manager=ManagedBrowser(
+            lambda: launch_persistent_chromium(settings),
+            idle_timeout_seconds=None,
+        ),
         base_url=base_url,
         wrap_page=PlaywrightWebCargoDriver,
         search_timeout_seconds=settings.webcargo.search_timeout_seconds,

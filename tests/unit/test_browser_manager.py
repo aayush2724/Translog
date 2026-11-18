@@ -355,3 +355,32 @@ def test_idle_timer_is_daemon_thread() -> None:
     assert browser._idle_timer is not None
     assert browser._idle_timer.daemon is True
     browser.close()  # clean up
+
+
+def test_on_idle_exit_called_after_lock_released() -> None:
+    """on_idle_exit fires after _lock is released so a signal handler that
+    calls close() — which also acquires _lock — cannot deadlock."""
+    callback_called: list[bool] = []
+    lock_free_during_callback: list[bool] = []
+
+    handle = FakeHandle(1)
+    browser = ManagedBrowser(Launcher(handle), idle_timeout_seconds=900.0)
+
+    def exit_callback() -> None:
+        acquired = browser._lock.acquire(blocking=False)
+        lock_free_during_callback.append(acquired)
+        if acquired:
+            browser._lock.release()
+        callback_called.append(True)
+
+    browser._on_idle_exit = exit_callback
+
+    with browser.job_page():
+        pass
+
+    _fire_idle(browser)
+
+    assert callback_called == [True]
+    assert lock_free_during_callback == [True], "lock was still held when callback ran"
+    assert handle.closed
+    assert browser.state is SessionState.IDLE
