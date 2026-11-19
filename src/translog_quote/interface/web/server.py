@@ -36,6 +36,7 @@ from translog_quote.interface.web.live_session import (
     LiveSession,
     build_live_session,
 )
+from translog_quote.interface.web.multi_account_session import MultiAccountSession
 from translog_quote.interface.web.onboarding import PENDING_TTL_SECONDS, Outcome, slots_payload
 from translog_quote.interface.web.onboarding_store import OnboardingRefused
 from translog_quote.interface.web.roster_store import build_roster_store
@@ -51,7 +52,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from translog_quote.config import Settings
-    from translog_quote.interface.web.multi_account_session import MultiAccountSession
     from translog_quote.interface.web.onboarding import OnboardingService
     from translog_quote.interface.web.roster_store import RosterStore
     from translog_quote.interface.web.user_store import UserStore
@@ -953,7 +953,17 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         username = _session_username(cookie, credential.key)
         if username is None:
             return None
-        return self._demo.full_roster().get(username, {}).get("slot") or _UNRESOLVED_SLOT
+        slot = self._demo.full_roster().get(username, {}).get("slot") or _UNRESOLVED_SLOT
+        if slot is _UNRESOLVED_SLOT:
+            return slot
+        # Roster uses "account-x" format; hosted accounts are keyed by bare letter "x".
+        # If the slot doesn't match any session directly, try the bare form.
+        live = self._demo.live
+        if isinstance(live, MultiAccountSession) and slot not in live.sessions:
+            bare = slot.removeprefix("account-")
+            if bare in live.sessions:
+                return bare
+        return slot
 
     def _readiness(self) -> tuple[dict[str, object], int]:
         """Readiness: the dependencies this process needs are reachable.
