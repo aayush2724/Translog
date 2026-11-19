@@ -103,6 +103,26 @@
       <ul id="mailbox-list" class="mailbox-list"></ul>
     </section>
 
+    <section id="roster-section" class="admin-card" aria-labelledby="roster-title">
+      <h2 id="roster-title">Operator access</h2>
+      <p class="card-lead">Who can sign in to the quotation desk and which mailbox they see. Static entries come from Railway environment variables; dynamic entries are added here. Adding an operator only grants permission to sign up — they still choose their own password at <code>/signup</code>.</p>
+      <table class="handlers-table">
+        <thead><tr><th>Email</th><th>Mailbox slot</th><th>Source</th></tr></thead>
+        <tbody id="roster-body"></tbody>
+      </table>
+      <p id="roster-empty" hidden>No operators configured.</p>
+      <h3 style="margin-top:1.5rem">Add an operator</h3>
+      <form id="roster-add-form" class="admin-form" novalidate>
+        <label>Operator email
+          <input name="email" type="email" autocomplete="off" required placeholder="operator@example.com">
+        </label>
+        <label>Your name, for the record
+          <input name="by" type="text" autocomplete="name" required>
+        </label>
+        <button class="btn btn-primary" type="submit">Add operator</button>
+      </form>
+    </section>
+
     <section class="admin-card" aria-labelledby="handlers-title">
       <h2 id="handlers-title">Who handled what</h2>
       <p class="card-lead">Every enquiry on the desk and the last operator to act on it. Visible here only.</p>

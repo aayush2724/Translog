@@ -38,6 +38,7 @@ from translog_quote.interface.web.live_session import (
 )
 from translog_quote.interface.web.onboarding import PENDING_TTL_SECONDS, Outcome, slots_payload
 from translog_quote.interface.web.onboarding_store import OnboardingRefused
+from translog_quote.interface.web.roster_store import build_roster_store
 from translog_quote.interface.web.session import DemoSequenceError, DemoSession
 from translog_quote.interface.web.user_store import (
     MIN_PASSWORD_CHARS,
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from translog_quote.config import Settings
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
     from translog_quote.interface.web.onboarding import OnboardingService
+    from translog_quote.interface.web.roster_store import RosterStore
     from translog_quote.interface.web.user_store import UserStore
 
 DEFAULT_HOST = "127.0.0.1"
@@ -519,6 +521,14 @@ class DemoServer(ThreadingHTTPServer):
         self.user_store: UserStore | None = (
             build_user_store(settings) if settings is not None else None
         )
+        # Dynamic operator roster (email → slot), writable from the admin
+        # console. Merged with TRANSLOG_USERS at sign-in time; env var wins.
+        self.roster_store: RosterStore | None = (
+            build_roster_store(settings) if settings is not None else None
+        )
+        self._roster_cache: dict[str, str] | None = None
+        self._roster_cache_at: float = 0.0
+        self._roster_lock = threading.Lock()
         # The live view has no "check mail": the mailbox is read here, on a
         # timer, under the same lock the request handlers take. Started only
         # when an interval is given, so a test that wants to drive `poll()`
@@ -533,6 +543,33 @@ class DemoServer(ThreadingHTTPServer):
     @property
     def is_live(self) -> bool:
         return self.live is not None
+
+    def full_roster(self) -> dict[str, dict[str, str]]:
+        """Merged operator roster: TRANSLOG_USERS (static) + roster store (dynamic).
+
+        Dynamic entries are cached for 30 s to avoid a Redis call on every
+        /api/live/state poll.  The env-var wins on a conflict so bootstrap
+        accounts cannot be displaced by a dynamic write.
+        """
+        env = _load_users()
+        store = self.roster_store
+        if store is None:
+            return env
+        now = time.monotonic()
+        with self._roster_lock:
+            if self._roster_cache is None or now - self._roster_cache_at > 30.0:
+                self._roster_cache = store.all()
+                self._roster_cache_at = now
+            dynamic = dict(self._roster_cache)
+        merged: dict[str, dict[str, str]] = {
+            email: {"slot": slot} for email, slot in dynamic.items() if email not in env
+        }
+        merged.update(env)
+        return merged
+
+    def invalidate_roster_cache(self) -> None:
+        with self._roster_lock:
+            self._roster_cache = None
 
     def reset_session(self) -> None:
         self.session = DemoSession(self._settings)
@@ -916,7 +953,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         username = _session_username(cookie, credential.key)
         if username is None:
             return None
-        return _load_users().get(username, {}).get("slot") or _UNRESOLVED_SLOT
+        return self._demo.full_roster().get(username, {}).get("slot") or _UNRESOLVED_SLOT
 
     def _readiness(self) -> tuple[dict[str, object], int]:
         """Readiness: the dependencies this process needs are reachable.
@@ -1006,7 +1043,10 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
 
         # The admin console: its own gate, its own cookie. An operator session
         # does not open it; a console with no admin secret is not served at all.
-        _admin_api = {"/api/admin/state", "/api/admin/mailboxes", "/api/admin/handlers"}
+        _admin_api = {
+            "/api/admin/state", "/api/admin/mailboxes",
+            "/api/admin/handlers", "/api/admin/users",
+        }
         if path in _ADMIN_FILES or path in _admin_api:
             self._do_admin_get(path)
             return
@@ -1235,7 +1275,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         alone never signs anyone in and no operator is admitted unscoped.
         """
         email = username.strip().lower()
-        if not _load_users().get(email, {}).get("slot"):
+        if not self._demo.full_roster().get(email, {}).get("slot"):
             return None
         store = self._demo.user_store
         if store is None:
@@ -1289,7 +1329,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "invalid request"}, status=400)
             return
         email = username.strip().lower()
-        if not _load_users().get(email, {}).get("slot"):
+        if not self._demo.full_roster().get(email, {}).get("slot"):
             # The same refusal whether the email is off the roster or on it with
             # no mailbox slot: both are "not set up", and this never confirms
             # which addresses exist nor admits anyone unscoped.
@@ -1421,6 +1461,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/admin/mailboxes":
             self._send_json(self._mailboxes_state())
             return
+        if path == "/api/admin/users":
+            self._do_roster_list()
+            return
         if path == "/api/admin/handlers":
             live = self._demo.live
             if live is None:
@@ -1448,6 +1491,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if name == "users/reset":
             self._do_user_reset()
+            return
+        if name == "users/add":
+            self._do_roster_add()
             return
         if console is None or name not in _ADMIN_ACTIONS:
             self._send_json({"error": "not found"}, status=404)
@@ -1517,6 +1563,79 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         _log.warning("Admin console: the password for %s was cleared.", email)
         self._send_json({"ok": True})
+
+    def _do_roster_add(self) -> None:
+        """Add an email to the dynamic operator roster (admin-gated).
+
+        The slot is auto-assigned as the next unused one in account-a … account-p
+        order. Security: an email must be on the roster before anyone can /signup
+        with it. The env-var roster is never modified and wins on a conflict."""
+        if not self._admin_authenticated():
+            self._send_json({"error": "unauthorized"}, status=401)
+            return
+        if self._rejects_cross_site():
+            self._send_json({"error": "forbidden"}, status=403)
+            return
+        store = self._demo.roster_store
+        if store is None:
+            self._send_json({"error": "Roster store not configured."}, status=503)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        raw_email = body.get("email")
+        raw_by = body.get("by")
+        if not isinstance(raw_email, str) or not isinstance(raw_by, str):
+            self._send_json({"error": "email and by are required"}, status=400)
+            return
+        email = raw_email.strip().lower()
+        by = raw_by.strip()
+        if not email or not by:
+            self._send_json({"error": "email and by must not be empty"}, status=400)
+            return
+        if email in _load_users():
+            self._send_json(
+                {"error": "This email is already on the static roster (TRANSLOG_USERS)."},
+                status=409,
+            )
+            return
+        # Auto-assign: first slot in a-p order not already taken in the full roster.
+        all_slots = [f"account-{c}" for c in "abcdefghijklmnop"]
+        used_slots = {v.get("slot", "") for v in self._demo.full_roster().values()}
+        available = [s for s in all_slots if s not in used_slots]
+        if not available:
+            self._send_json(
+                {"error": "All 16 slots are taken. Remove an operator first."},
+                status=409,
+            )
+            return
+        slot = available[0]
+        try:
+            with self._demo.lock:
+                store.set_slot(email, slot)
+                self._demo.invalidate_roster_cache()
+        except RuntimeError as exc:
+            _log.warning("Roster add failed: %s", exc)
+            self._send_json({"error": str(exc)}, status=503)
+            return
+        _log.warning("Admin console: %s added %s → %s to the dynamic roster.", by, email, slot)
+        self._send_json({"ok": True, "email": email, "slot": slot})
+
+    def _do_roster_list(self) -> None:
+        """Return the full operator roster (static + dynamic) for the admin console."""
+        store = self._demo.roster_store
+        entries: list[dict[str, str]] = []
+        for em, info in _load_users().items():
+            entries.append({"email": em, "slot": info.get("slot", ""), "source": "static"})
+        if store is not None:
+            static_emails = {e["email"] for e in entries}
+            for em, sl in store.all().items():
+                if em not in static_emails:
+                    entries.append({"email": em, "slot": sl, "source": "dynamic"})
+        entries.sort(key=lambda x: x["email"])
+        self._send_json({"configured": True, "entries": entries})
 
     def _do_mailbox_post(self, action: str) -> None:
         """One mailbox-slot action by a named admin. The service validates and

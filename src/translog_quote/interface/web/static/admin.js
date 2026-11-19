@@ -228,11 +228,31 @@ function renderMailboxLink() {
     : "It works once, for the address you entered only.";
 }
 
+function connectRow() {
+  const available = admin.mailboxes.slots.filter((s) => s.state === "available");
+  if (available.length === 0) return null;
+  const input = el("input", { type: "email", placeholder: "employee@gmail.com", autocomplete: "off", "aria-label": "Gmail address for new slot" });
+  const select = el("select", { "aria-label": "Slot" },
+    ...available.map((s) => el("option", { value: s.slot }, s.slot.toUpperCase())));
+  const btn = actionButton("Connect", () => {
+    const slot = select.value;
+    mailboxAction("invite", slot, { address: input.value });
+  }, "btn-primary");
+  return el("li", { class: "mailbox-row mailbox-connect-row" },
+    el("span", { class: "mailbox-slot" }, "+"),
+    el("span", { class: "mailbox-main" }, el("span", { class: "mailbox-detail" }, "Connect a new mailbox")),
+    el("span", { class: "mailbox-actions" }, input, select, btn));
+}
+
 function renderMailboxes() {
   const section = document.getElementById("mailbox-section");
   section.hidden = !admin.mailboxes.configured;
   if (!admin.mailboxes.configured) return;
-  document.getElementById("mailbox-list").replaceChildren(...admin.mailboxes.slots.map(slotRow));
+  const active = admin.mailboxes.slots.filter((s) => s.state !== "available");
+  const rows = active.map(slotRow);
+  const addRow = connectRow();
+  if (addRow) rows.push(addRow);
+  document.getElementById("mailbox-list").replaceChildren(...rows);
   renderMailboxLink();
 }
 
@@ -438,6 +458,69 @@ async function loadHandlers() {
   renderHandlers(payload.requests || []);
 }
 
+/* ---- Operator access -------------------------------------------------------
+   Shows who can sign in and their mailbox scope. Admin can add a new operator
+   (email + slot) here; the person still has to visit /signup to set a password.
+   Static entries (from TRANSLOG_USERS) are shown read-only. */
+
+admin.roster = { configured: false, entries: [] };
+
+function rosterEntryRow(entry) {
+  const sourcePill = entry.source === "static"
+    ? el("span", { class: "secret-pill secret-env", title: "Set in TRANSLOG_USERS on Railway" }, "static")
+    : el("span", { class: "secret-pill secret-rotated" }, "added here");
+  return el("tr", null,
+    el("td", null, entry.email),
+    el("td", null, entry.slot),
+    el("td", null, sourcePill));
+}
+
+function renderRoster() {
+  const section = document.getElementById("roster-section");
+  if (!section) return;
+  const tbody = document.getElementById("roster-body");
+  const empty = document.getElementById("roster-empty");
+  const entries = admin.roster.entries || [];
+  if (entries.length === 0) {
+    tbody.replaceChildren();
+    empty.hidden = false;
+  } else {
+    empty.hidden = true;
+    tbody.replaceChildren(...entries.map(rosterEntryRow));
+  }
+}
+
+async function loadRoster() {
+  const response = await fetch("/api/admin/users");
+  if (response.status === 401 || response.status === 503) {
+    window.location.assign("/admin/login");
+    return;
+  }
+  if (!response.ok) return;
+  const payload = await response.json();
+  admin.roster = { configured: !!payload.configured, entries: payload.entries || [] };
+  renderRoster();
+}
+
+async function submitAddOperator(form) {
+  const values = formValues(form);
+  if (!values.by || !values.by.trim()) {
+    showError("Enter your name for the record.");
+    return;
+  }
+  if (!values.email || !values.email.trim()) {
+    showError("Enter the operator email address.");
+    return;
+  }
+  const email = values.email.trim().toLowerCase();
+  const payload = await post("users/add", { email, by: values.by.trim() }, null);
+  if (payload && payload.ok) {
+    showNotice(`${email} added (${payload.slot}) — they can now visit /signup.`);
+    form.reset();
+    await loadRoster();
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   wireRotationForm("dashboard-secret-form", "dashboard");
   wireRotationForm("admin-secret-form", "admin");
@@ -447,7 +530,21 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("mailbox-link-copy").addEventListener("click", copyLink);
   document.getElementById("mailbox-link-hide").addEventListener("click", hideLink);
+  const rosterForm = document.getElementById("roster-add-form");
+  if (rosterForm) {
+    rosterForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = rosterForm.querySelector("button[type=submit]");
+      if (button) button.disabled = true;
+      try {
+        await submitAddOperator(rosterForm);
+      } finally {
+        if (button) button.disabled = false;
+      }
+    });
+  }
   load();
   loadMailboxes().catch(() => {});
   loadHandlers().catch(() => {});
+  loadRoster().catch(() => {});
 });

@@ -208,7 +208,7 @@ check("the mailbox section stays hidden until onboarding is configured", () => {
   eq(t.holderFor("mailbox-list").children.length, 0, "no rows");
 });
 
-check("sixteen rows, each with only the actions its state allows", () => {
+check("only active slots are shown; available slots collapse into a single connect row", () => {
   const t = mailboxPage(null, slots({
     a: { state: "connected", address: "emp@example.com", connected_at: "2026-11-01T09:00:00+00:00" },
     b: { state: "reauth_required", address: "b@example.com" },
@@ -217,16 +217,17 @@ check("sixteen rows, each with only the actions its state allows", () => {
     p: { state: "file" },
   }));
   const rows = t.holderFor("mailbox-list").children;
-  eq(rows.length, 16, "rows");
+  // 4 active + 1 file + 1 "Connect" row (11 available slots collapsed)
+  eq(rows.length, 6, "rows");
   eq(buttonLabels(rows[0]).join("|"), "Reconnect|Pause|Disconnect", "connected");
   eq(buttonLabels(rows[1]).join("|"), "Reconnect|Disconnect", "needs reconnecting");
   eq(buttonLabels(rows[2]).join("|"), "New link", "pending");
   eq(buttonLabels(rows[3]).join("|"), "Resume|Disconnect", "paused");
-  eq(buttonLabels(rows[4]).join("|"), "Create link", "available");
-  eq(buttonLabels(rows[15]).length, 0, "account-file slot is read-only");
+  eq(buttonLabels(rows[4]).length, 0, "account-file slot is read-only");
+  eq(buttonLabels(rows[5]).join("|"), "Connect", "connect row has one button");
   eq(/emp@example.com/.test(rows[0].textContent) && /Connected/.test(rows[0].textContent), true, "address and state");
   eq(/Needs reconnecting/.test(rows[1].textContent), true, "reauth label");
-  eq(/Set up from account files/.test(rows[15].textContent), true, "file label");
+  eq(/Set up from account files/.test(rows[4].textContent), true, "file label");
 });
 
 checkAsync("an action without a name never reaches the server", async () => {
