@@ -94,6 +94,28 @@ def test_env_var_wins_on_conflict(
     assert roster["alice@acme.com"] == {"slot": "account-a"}  # env var wins
 
 
+def test_admin_role_is_parsed_only_from_the_static_roster(
+    server: DemoServer,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # role=admin is carried through from TRANSLOG_USERS; a plain operator keeps
+    # the minimal {"slot": ...} shape; a dynamically added operator is never an
+    # admin (the dynamic store has no role to grant).
+    monkeypatch.setenv(
+        USERS_VAR,
+        '{"boss@acme.com": {"slot": "account-b", "role": "admin"}, '
+        '"alice@acme.com": {"slot": "account-a"}}',
+    )
+    assert server.roster_store is not None
+    server.roster_store.set_slot("carol@acme.com", "account-c")
+    server.invalidate_roster_cache()
+
+    roster = server.full_roster()
+    assert roster["boss@acme.com"] == {"slot": "account-b", "role": "admin"}
+    assert roster["alice@acme.com"] == {"slot": "account-a"}  # no role key
+    assert "role" not in roster["carol@acme.com"]  # dynamic entry is never admin
+
+
 # --- signup gate with dynamic roster -----------------------------------------------
 
 

@@ -659,12 +659,26 @@ def _dashboard_token() -> str | None:
 USERS_VAR = "TRANSLOG_USERS"  # noqa: S105 - env var name, not a secret
 
 
+def _roster_entry(value: dict[str, object]) -> dict[str, str]:
+    """One roster entry: always a ``slot``, and ``role`` only when it is set, so
+    an ordinary operator's entry keeps its minimal ``{"slot": ...}`` shape (what
+    the dynamic roster store also produces) and only an admin carries a role."""
+    entry = {"slot": str(value.get("slot", ""))}
+    role = str(value.get("role", "")).strip().lower()
+    if role:
+        entry["role"] = role
+    return entry
+
+
 def _load_users() -> dict[str, dict[str, str]]:
     """The operator roster from TRANSLOG_USERS, or {} when not configured.
 
-    Keys are lower-cased emails; each value carries the mailbox ``slot``. A
-    legacy ``password`` field, if present, is ignored — passwords live in the
-    user store now, never in the environment.
+    Keys are lower-cased emails; each value carries the mailbox ``slot`` and an
+    optional ``role``. ``role == "admin"`` grants the all-accounts view and the
+    handler column; anything else (the default) is a normal operator scoped to
+    one slot. Admin is granted here, in the static env roster, ONLY — never by a
+    dynamically added operator. A legacy ``password`` field, if present, is
+    ignored — passwords live in the user store now, never in the environment.
     """
     raw = os.environ.get(USERS_VAR, "").strip()
     if not raw:
@@ -674,9 +688,7 @@ def _load_users() -> dict[str, dict[str, str]]:
         if not isinstance(data, dict):
             return {}
         return {
-            str(k).strip().lower(): {"slot": str(v.get("slot", ""))}
-            for k, v in data.items()
-            if isinstance(v, dict)
+            str(k).strip().lower(): _roster_entry(v) for k, v in data.items() if isinstance(v, dict)
         }
     except (json.JSONDecodeError, KeyError, AttributeError):
         return {}
@@ -966,6 +978,25 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 return bare
         return slot
 
+    def _is_admin_session(self) -> bool:
+        """Whether the signed-in operator is an admin (``role == "admin"`` in
+        TRANSLOG_USERS). An admin reads every mailbox's requests and sees who
+        handled each; a normal operator reads only their own slot.
+
+        Granted by the static env roster alone: a dynamically added operator
+        never carries a role, and the all-accounts dashboard-token session (no
+        username embedded) is not an admin either — the handler column stays an
+        admin-only view, as it was when it was hidden from the public desk.
+        """
+        credential = self._dashboard_credential()
+        if credential is None:
+            return False
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        username = _session_username(cookie, credential.key)
+        if username is None:
+            return False
+        return self._demo.full_roster().get(username, {}).get("role") == "admin"
+
     def _readiness(self) -> tuple[dict[str, object], int]:
         """Readiness: the dependencies this process needs are reachable.
 
@@ -1078,17 +1109,20 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             if live is None:
                 self._send_json({"error": "not found"}, status=404)
                 return
+            is_admin = self._is_admin_session()
             slot = self._session_slot()
             with self._demo.lock:
-                self._send_json(
-                    live_serialize.snapshot(
-                        live,
-                        selected=_selected(query),
-                        include_archived=_archived(query),
-                        show_handler=False,
-                        account_filter=slot,
-                    )
+                snap = live_serialize.snapshot(
+                    live,
+                    selected=_selected(query),
+                    include_archived=_archived(query),
+                    # An admin reads every mailbox and sees who handled each; a
+                    # normal operator reads only their own slot.
+                    show_handler=is_admin,
+                    account_filter=None if is_admin else slot,
                 )
+            snap["is_admin"] = is_admin
+            self._send_json(snap)
             return
 
         if path == "/api/live/archive":
@@ -1104,10 +1138,16 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=400)
                 return
+            is_admin = self._is_admin_session()
             slot = self._session_slot()
             with self._demo.lock:
                 self._send_json(
-                    live_serialize.archive(live, asked, show_handler=False, account_filter=slot)
+                    live_serialize.archive(
+                        live,
+                        asked,
+                        show_handler=is_admin,
+                        account_filter=None if is_admin else slot,
+                    )
                 )
             return
 
