@@ -150,6 +150,44 @@ def test_requests_merge_with_namespaced_keys(tmp_path: Path) -> None:
     assert set(ms.requests) == {"alpha:R-1", "beta:R-1"}
 
 
+def _enquiry_request(request_id: str) -> LiveRequest:
+    """A request that looks like an enquiry (has shipment fields), so the desk
+    totals count it — unlike the bare ``_live_request``."""
+    return LiveRequest(
+        request_id=request_id,
+        client_address="client@example.com",
+        state=RequestState.EXTRACTED,
+        record=ShipmentRecord(
+            request_id=request_id, source=RequestSource.EMAIL, origin="BLR", destination="DXB"
+        ),
+        validation=ValidationResult(),
+    )
+
+
+def test_same_email_to_two_mailboxes_counts_once_but_shows_both(tmp_path: Path) -> None:
+    # One client email delivered to two mailboxes: each slot gets its own
+    # namespaced request sharing the SAME base id (the Message-ID derived
+    # R-GMAIL part). The all-accounts totals count the enquiry once; both slots
+    # still render their own card.
+    settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
+    ms = MultiAccountSession.build(settings)
+    ms.sessions["alpha"].requests["alpha:R-GMAIL-abc"] = _enquiry_request("alpha:R-GMAIL-abc")
+    ms.sessions["beta"].requests["beta:R-GMAIL-abc"] = _enquiry_request("beta:R-GMAIL-abc")
+
+    snap = live_serialize.snapshot(ms, account_filter=None)
+    assert snap["counts"]["received"] == 1  # the enquiry is counted once
+    assert snap["counts"]["pending"] == 1  # and in exactly one bucket
+    # Both slots keep their own card, so no operator loses the request.
+    shown = {row["request_id"] for row in snap["requests"]}
+    assert shown == {"alpha:R-GMAIL-abc", "beta:R-GMAIL-abc"}
+
+    # A single-account (slot-filtered) operator view is unchanged: one copy,
+    # counted once.
+    scoped = live_serialize.snapshot(ms, account_filter="alpha")
+    assert scoped["counts"]["received"] == 1
+    assert {row["request_id"] for row in scoped["requests"]} == {"alpha:R-GMAIL-abc"}
+
+
 # --- routing --------------------------------------------------------------------
 
 
@@ -379,8 +417,11 @@ def test_unified_snapshot_totals_sum_across_accounts_and_rows_carry_a_profile(
 ) -> None:
     settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
     ms = MultiAccountSession.build(settings)
-    for account in ("alpha", "beta"):
-        request = _live_request(f"{account}:R-1")
+    # Two DISTINCT client enquiries (distinct base ids), one per account, so the
+    # totals sum across accounts. A shared base id would be the same email to
+    # two mailboxes and count once — covered separately.
+    for account, base in (("alpha", "R-1"), ("beta", "R-2")):
+        request = _live_request(f"{account}:{base}")
         request.record = request.record.model_copy(
             update={"origin": "Delhi", "destination": "London"}
         )

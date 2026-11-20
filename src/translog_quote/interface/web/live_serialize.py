@@ -889,6 +889,18 @@ def bucket_of(request: LiveRequest) -> str:
     return "quoted" if request.state in _QUOTED else "closed"
 
 
+def base_request_id(request_id: str) -> str:
+    """A request's account-independent identity: the part after the ``account:``
+    prefix a multi-account session adds (``account-b:R-GMAIL-1a2b`` → ``R-GMAIL-1a2b``).
+
+    The same client email sent to several Translog mailboxes yields one request
+    per slot, each prefixed with its own account but all sharing this base id
+    (it is derived from the email's Message-ID). It lets the all-accounts desk
+    totals count that one enquiry once, even though every slot keeps its own
+    card. An id with no prefix is returned unchanged."""
+    return request_id.split(":", 1)[-1]
+
+
 #: The desk's operators read dates in IST, so a calendar day asked of the
 #: archive ("since 1 August") is an IST day. Display conversion is the page's
 #: (live.js); this is the one server-side place a day boundary is drawn.
@@ -1797,6 +1809,13 @@ def _multi_snapshot(
     active_pairs: list[tuple[datetime, Json]] = []
     history_rows: list[Json] = []
     counts = empty_desk_counts()
+    # The same client email delivered to several mailboxes is ONE enquiry for the
+    # totals, though every slot keeps its own card below. Count each base id once,
+    # the first owning session in iteration order winning — deterministic, and it
+    # keeps ``received = pending + quoted + closed`` (one representative, one
+    # bucket). On a single-account (slot-filtered) view base ids are already
+    # unique, so this never changes that view's totals.
+    counted_base_ids: set[str] = set()
     for account_id, sess in session.sessions.items():
         if account_filter is not None and account_id != account_filter:
             continue
@@ -1809,7 +1828,10 @@ def _multi_snapshot(
         else:
             followed = [r for r in sess.requests.values() if sess.in_demonstration(r.request_id)]
         for request in followed:
-            add_to_desk_counts(counts, request, sea_markers, handled)
+            base = base_request_id(request.request_id)
+            if base not in counted_base_ids:
+                counted_base_ids.add(base)
+                add_to_desk_counts(counts, request, sea_markers, handled)
             # Two groups only: History is terminal/completed (settled, or restored
             # already terminal) and only while inside its HISTORY_RETENTION
             # window; Active is everything else, any age. A live-settled request
