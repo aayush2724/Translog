@@ -68,7 +68,7 @@ const ui = {
   /* What the operator is filtering by: one value per group, or none. Shared
      by the Pending band and the Completed panel, so a click on Import shows
      the import requests in both, segregated as pending and completed. */
-  filter: { direction: null, mode: null, load: null, outcome: null, handler: null },
+  filter: { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null },
   /* Which facet columns show their zero rows too. */
   facetsOpen: {},
   archive: {
@@ -599,7 +599,7 @@ const LOAD_FACETS = [["lcl", "LCL"], ["fcl", "FCL"], ["undetermined", "Not state
 
 function isFiltering() {
   const f = ui.filter;
-  return Boolean(f.direction || f.mode || f.load || f.outcome || f.handler || ui.archive.query.trim());
+  return Boolean(f.bucket || f.direction || f.mode || f.load || f.outcome || f.handler || ui.archive.query.trim());
 }
 
 /* The same fields the server searches (live_serialize._haystack), so one word
@@ -614,6 +614,10 @@ function haystack(row) {
 function matchesFilter(row) {
   const f = ui.filter;
   const p = row.profile || {};
+  /* The totals tiles filter by bucket (pending/quoted/closed), the same
+     taxonomy the tile numbers are counted in (server bucket_of), so the list a
+     tile opens matches the number on it. */
+  if (f.bucket && row.bucket !== f.bucket) return false;
   if (f.direction && (p.direction || "undetermined") !== f.direction) return false;
   if (f.mode && p.mode !== f.mode) return false;
   /* Load is a sea question: an air request matches no load, "not stated"
@@ -683,7 +687,7 @@ function filterBar(counts) {
   const go = button("Search", "primary", () => { a.query = a.text; applyFilter(); });
   const clear = isFiltering()
     ? button("Clear filters", "secondary", () => {
-        ui.filter = { direction: null, mode: null, load: null, outcome: null, handler: null };
+        ui.filter = { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null };
         a.text = "";
         a.query = "";
         applyFilter();
@@ -781,7 +785,7 @@ async function loadArchive(page) {
   const params = [
     "stage=completed", `offset=${(wanted - 1) * ARCHIVE_PAGE_SIZE}`, `limit=${ARCHIVE_PAGE_SIZE}`,
   ];
-  for (const group of ["direction", "mode", "load", "outcome", "handler"]) {
+  for (const group of ["bucket", "direction", "mode", "load", "outcome", "handler"]) {
     if (f[group]) params.push(`${group}=${encodeURIComponent(f[group])}`);
   }
   const text = a.query.trim();
@@ -902,9 +906,22 @@ function archivePanel() {
    do not shrink when a settled request leaves the History list. */
 function deskCounts(counts) {
   if (!counts) return null;
-  const tile = (key, label, value) => el("div", { class: `count-tile count-${key}` },
-    el("span", { class: "count-num" }, String(value)),
-    el("span", { class: "count-label" }, label));
+  /* Each tile is a filter: "Received" is the whole desk (no bucket), the other
+     three select their bucket. Clicking the active bucket tile clears back to
+     Received. applyFilter re-runs the list and the Completed search together,
+     so the same click narrows both bands. */
+  const tile = (key, label, value) => {
+    const bucket = key === "received" ? null : key;
+    const on = (ui.filter.bucket || null) === bucket;
+    return el("button", {
+      type: "button",
+      class: `count-tile count-${key}${on ? " count-tile-on" : ""}`,
+      "aria-pressed": on ? "true" : "false",
+      onClick: () => { ui.filter.bucket = on && bucket ? null : bucket; applyFilter(); },
+    },
+      el("span", { class: "count-num" }, String(value)),
+      el("span", { class: "count-label" }, label));
+  };
   return el("section", { class: "totals-band", "aria-label": "Enquiry totals" },
     el("div", { class: "count-tiles" },
       tile("received", "Received", counts.received),
@@ -912,7 +929,8 @@ function deskCounts(counts) {
       tile("quoted", "Quotes sent", counts.quoted),
       tile("closed", "Closed without quotation", counts.closed)),
     el("p", { class: "muted small count-note" },
-      "Received = Pending + Quotes sent + Closed, over every enquiry the desk has ever held."));
+      "Received = Pending + Quotes sent + Closed, over every enquiry the desk has ever held. "
+      + "Select a tile to filter the lists."));
 }
 
 const DIRECTION_LABEL = { import: "Import", export: "Export", domestic: "Domestic" };

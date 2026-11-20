@@ -857,12 +857,7 @@ def add_to_desk_counts(
         return
     profile = shipment_profile(request, sea_markers)
     counts["received"] += 1  # type: ignore[operator]
-    if stage_of(request) == "pending":
-        counts["pending"] += 1  # type: ignore[operator]
-    elif request.state in _QUOTED:
-        counts["quoted"] += 1  # type: ignore[operator]
-    else:
-        counts["closed"] += 1  # type: ignore[operator]
+    counts[bucket_of(request)] += 1  # type: ignore[operator]  # pending | quoted | closed
     counts["outcome"][outcome_of(request)[0]] += 1  # type: ignore[index]
     counts["direction"][profile.direction or "undetermined"] += 1  # type: ignore[index]
     counts["mode"][profile.mode] += 1  # type: ignore[index]
@@ -881,6 +876,17 @@ def stage_of(request: LiveRequest) -> str:
     a request in manual review is pending (a person owes it a decision) and
     the same request never shows in both bands."""
     return "completed" if request.is_settled or request.history else "pending"
+
+
+def bucket_of(request: LiveRequest) -> str:
+    """The desk-totals bucket a request falls in: ``pending``, ``quoted`` or
+    ``closed``. The ONE rule the tiles count by (``add_to_desk_counts``) and the
+    tile filter matches on, so a tile's number and the list it opens can never
+    disagree. Pending takes precedence: a request still on the Pending band is
+    pending even if its state is otherwise a quoted one."""
+    if stage_of(request) == "pending":
+        return "pending"
+    return "quoted" if request.state in _QUOTED else "closed"
 
 
 #: The desk's operators read dates in IST, so a calendar day asked of the
@@ -916,6 +922,9 @@ OUTCOME_LABELS: dict[str, str] = {key: label for key, label, _ in OUTCOMES} | {
 #: for "completed", so it never repeats the Pending band), one outcome, and
 #: one value of each bifurcation — or all of any of them.
 ARCHIVE_STAGES: frozenset[str] = frozenset({"all", "pending", "completed"})
+#: The desk-totals buckets the archive can be filtered by — the taxonomy the
+#: totals tiles count in (``bucket_of``), distinct from ``ARCHIVE_STAGES``.
+ARCHIVE_BUCKETS: frozenset[str] = frozenset({"all", "pending", "quoted", "closed"})
 ARCHIVE_OUTCOMES: frozenset[str] = frozenset(OUTCOME_LABELS) | {"all"}
 ARCHIVE_DIRECTIONS: frozenset[str] = frozenset(_DIRECTIONS) | {"all"}
 ARCHIVE_MODES: frozenset[str] = frozenset({"all", "sea", "air"})
@@ -942,6 +951,7 @@ class ArchiveQuery:
     since: datetime | None = None
     until: datetime | None = None
     stage: str = "all"
+    bucket: str = "all"
     outcome: str = "all"
     direction: str = "all"
     mode: str = "all"
@@ -951,9 +961,16 @@ class ArchiveQuery:
     limit: int = ARCHIVE_PAGE
 
     def _wants(
-        self, stage: str, outcome: str, profile: ShipmentProfile, handled_by: str | None
+        self,
+        stage: str,
+        bucket: str,
+        outcome: str,
+        profile: ShipmentProfile,
+        handled_by: str | None,
     ) -> bool:
         if self.stage != "all" and stage != self.stage:
+            return False
+        if self.bucket != "all" and bucket != self.bucket:
             return False
         if self.handler and (handled_by or "").casefold() != self.handler.casefold():
             return False
@@ -1029,7 +1046,9 @@ def archive(
             outcome = outcome_of(request)[0]
             profile = shipment_profile(request, markers[account])
             handled_by = handled_of[account].get(request.request_id)
-            if not query._wants(stage_of(request), outcome, profile, handled_by):
+            if not query._wants(
+                stage_of(request), bucket_of(request), outcome, profile, handled_by
+            ):
                 continue
             seen = _first_seen(sess, request, first_seen)
             if query.since is not None and (seen is None or seen < query.since):
@@ -1045,7 +1064,11 @@ def archive(
     rows: list[Json] = []
     for _, account, sess, request in page:
         row = request_summary(
-            sess, request, markers[account], first_seen_of[account], handled_of[account],
+            sess,
+            request,
+            markers[account],
+            first_seen_of[account],
+            handled_of[account],
             show_handler=show_handler,
         )
         if account is not None:
@@ -1098,14 +1121,16 @@ def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
         for request in sess.requests.values():
             if not request.looks_like_an_enquiry:
                 continue
-            rows.append({
-                "request_id": request.request_id,
-                "account": account_id,
-                "subject": request.subject,
-                "client": request.client_address,
-                "status": status_json(request)["label"],
-                "handled_by": handled.get(request.request_id),
-            })
+            rows.append(
+                {
+                    "request_id": request.request_id,
+                    "account": account_id,
+                    "subject": request.subject,
+                    "client": request.client_address,
+                    "status": status_json(request)["label"],
+                    "handled_by": handled.get(request.request_id),
+                }
+            )
     rows.sort(key=lambda r: str(r.get("request_id") or ""))
     return {"requests": rows}
 
@@ -1365,6 +1390,10 @@ def request_summary(
         "first_seen_at": _first_seen_at(session, request, first_seen),
         "status": status_json(request),
         "stage": stage_of(request),
+        # The desk-totals bucket (pending/quoted/closed) this request counts in,
+        # so a click on a totals tile filters the list by exactly what the tile
+        # counted. See ``bucket_of``.
+        "bucket": bucket_of(request),
         "outcome": dict(zip(("key", "label"), outcome_of(request), strict=True)),
         "handled_by": _handled_by(session, request, handled) if show_handler else None,
         "awaiting_clarification": request.awaiting_clarification_approval,

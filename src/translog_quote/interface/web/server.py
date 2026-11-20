@@ -260,6 +260,7 @@ def _archive_query(query: str) -> live_serialize.ArchiveQuery:
         since=_desk_day(since, "since") if since else None,
         until=_desk_day(until, "until") + timedelta(days=1) if until else None,
         stage=choice("stage", live_serialize.ARCHIVE_STAGES),
+        bucket=choice("bucket", live_serialize.ARCHIVE_BUCKETS),
         outcome=choice("outcome", live_serialize.ARCHIVE_OUTCOMES),
         direction=choice("direction", live_serialize.ARCHIVE_DIRECTIONS),
         mode=choice("mode", live_serialize.ARCHIVE_MODES),
@@ -1054,8 +1055,10 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         # The admin console: its own gate, its own cookie. An operator session
         # does not open it; a console with no admin secret is not served at all.
         _admin_api = {
-            "/api/admin/state", "/api/admin/mailboxes",
-            "/api/admin/handlers", "/api/admin/users",
+            "/api/admin/state",
+            "/api/admin/mailboxes",
+            "/api/admin/handlers",
+            "/api/admin/users",
         }
         if path in _ADMIN_FILES or path in _admin_api:
             self._do_admin_get(path)
