@@ -89,15 +89,14 @@ function okReply(payload) {
   return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
 }
 
-check("each card says where its secret comes from", () => {
+check("the admin console secret card says where its secret comes from", () => {
   const t = load();
   t.admin.state = state();
   t.render();
-  eq(/Set from the environment/.test(t.holderFor("dashboard-secret-status").textContent), true, "dashboard");
   eq(/Changed in this console/.test(t.holderFor("admin-secret-status").textContent), true, "admin");
-  t.admin.state = state({ secrets: { dashboard: { configured: false, source: null }, admin: { configured: true, source: "env" } } });
+  t.admin.state = state({ secrets: { admin: { configured: false, source: null } } });
   t.render();
-  eq(/Not configured/.test(t.holderFor("dashboard-secret-status").textContent), true, "unset");
+  eq(/Not configured/.test(t.holderFor("admin-secret-status").textContent), true, "unset");
 });
 
 check("the record of changes reads as sentences, newest first, with the name", () => {

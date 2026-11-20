@@ -105,7 +105,10 @@ function describeSecret(record) {
 
 function renderSecrets() {
   const secrets = (admin.state && admin.state.secrets) || {};
-  for (const [kind, id] of [["dashboard", "dashboard-secret-status"], ["admin", "admin-secret-status"]]) {
+  // Only the admin console secret is rotated here now; the desk password is no
+  // longer a thing an operator types (each signs in with their own password),
+  // so its card was removed. The audit still names historical desk rotations.
+  for (const [kind, id] of [["admin", "admin-secret-status"]]) {
     const info = describeSecret(secrets[kind]);
     document.getElementById(id).replaceChildren(
       el("span", null, "Status"),
@@ -522,7 +525,6 @@ async function submitAddOperator(form) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  wireRotationForm("dashboard-secret-form", "dashboard");
   wireRotationForm("admin-secret-form", "admin");
   document.getElementById("admin-logout").addEventListener("click", async () => {
     await fetch("/admin/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });

@@ -31,34 +31,11 @@
 
     <section class="admin-intro">
       <h1>Access control</h1>
-      <p>Change the password operators use for the quotation desk, or the secret that opens this
-         console. Either change needs the current admin secret and your name for the record.</p>
+      <p>Change the secret that opens this console. The change needs the current admin secret and
+         your name for the record.</p>
     </section>
 
     <div class="admin-grid">
-      <section class="admin-card" aria-labelledby="dashboard-secret-title">
-        <h2 id="dashboard-secret-title">Quotation desk password</h2>
-        <p class="card-lead">Shared by every operator. Changing it signs everyone out of the desk at
-           once; they sign back in with the new password.</p>
-        <p id="dashboard-secret-status" class="secret-status"></p>
-        <form id="dashboard-secret-form" class="admin-form" novalidate>
-          <label>Current admin secret
-            <input name="current" type="password" autocomplete="current-password" required>
-          </label>
-          <label>New desk password
-            <input name="new" type="password" autocomplete="new-password" minlength="20" required>
-            <span class="hint">At least 20 characters. It must differ from the secrets in use.</span>
-          </label>
-          <label>Confirm new desk password
-            <input name="confirm" type="password" autocomplete="new-password" minlength="20" required>
-          </label>
-          <label>Your name, for the record
-            <input name="by" type="text" autocomplete="name" required>
-          </label>
-          <button class="btn btn-primary" type="submit">Change desk password</button>
-        </form>
-      </section>
-
       <section class="admin-card" aria-labelledby="admin-secret-title">
         <h2 id="admin-secret-title">Admin console secret</h2>
         <p class="card-lead">Opens this console only. Changing it renews your own session under the
