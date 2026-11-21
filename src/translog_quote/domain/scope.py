@@ -1,4 +1,4 @@
-"""Whether a first-contact enquiry is for a mode this desk does not quote.
+"""Deterministic first-contact scope checks for sea freight and non-RFQ mail.
 
 The desk quotes AIR freight: rates come from WebCargo's air search. An ocean
 enquiry used to go through the air pipeline unchanged (live, 2026-10-20: "1 x
@@ -97,4 +97,48 @@ def sea_freight_note(markers: tuple[str, ...]) -> str:
         f"Sea-freight enquiry ({', '.join(markers)}). This desk quotes air freight "
         "only: no clarification was drafted and no rate was searched. Reply to the "
         "client yourself."
+    )
+
+
+# Specific instructions only. Generic confirmation requests, AWB references,
+# buying/selling words and prospective booking-rate enquiries remain in scope.
+_BOOKING_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("please book", re.compile(r"\b(?:please|kindly)\s+book\b")),
+    ("book on", re.compile(r"\bbook\s+on\b")),
+    ("provide AWB", re.compile(r"\b(?:provide|issue)\s+(?:the\s+)?awb\b")),
+    ("proceed with shipment", re.compile(r"\bproceed\s+with\s+(?:the\s+)?shipment\b")),
+    ("booking confirmation", re.compile(r"\bbooking\s+(?:confirmation|confirmed)\b")),
+)
+_AWB_NUMBER = re.compile(r"\b\d{3}-\d{8}\b")
+_BOOKING_TITLE = re.compile(r"^(?:(?:re|fw|fwd):\s*)*booking\s*(?://|:)")
+
+
+def booking_markers(subject: str, body: str) -> tuple[str, ...]:
+    """Fixed audit labels for first-contact booking/confirmation instructions.
+
+    An AWB number alone can be a reference in a new RFQ. Require a booking
+    title with it. Similarly, rates-valid wording needs an explicit request
+    to confirm, and internal margin labels must appear together.
+    """
+    text = f"{subject}\n{body}".casefold()
+    labels = [label for label, pattern in _BOOKING_MARKERS if pattern.search(text)]
+    if _BOOKING_TITLE.search(subject.strip().casefold()) and _AWB_NUMBER.search(text):
+        labels.append("booking AWB number")
+    if re.search(r"\brates\s+are\s+valid\b", text) and re.search(
+        r"\b(?:kindly|please)\s+confirm\b", text
+    ):
+        labels.append("rate acceptance confirmation")
+    if all(
+        re.search(pattern, text) for pattern in (r"\blead\s+no\b", r"\bbuying\b", r"\bselling\b")
+    ):
+        labels.append("internal buying/selling margins")
+    return tuple(labels)
+
+
+def booking_note(markers: tuple[str, ...]) -> str:
+    """Operator handover reason, built from fixed detector labels."""
+    return (
+        f"Booking or confirmation ({', '.join(markers)}). This needs a person's "
+        "review: no clarification was drafted and no rate was searched. "
+        "Review the message and handle it yourself."
     )

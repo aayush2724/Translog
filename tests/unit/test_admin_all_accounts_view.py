@@ -1,10 +1,14 @@
-"""The admin all-accounts view over HTTP — the convergence of the admin-role work.
+"""The admin desk scope over HTTP — the convergence of the admin-role work.
 
-A ``role=admin`` operator (TRANSLOG_USERS) reads every mailbox's requests and
-the handler column; a normal operator reads only their own slot and no handler
-column. The roster-parse and snapshot-dedup unit tests do not exercise the live
-path from a signed-in cookie through ``_is_admin_session`` to the
-``show_handler`` / ``account_filter`` the snapshot is built with — this does.
+A ``role=admin`` operator (TRANSLOG_USERS) reads only their OWN mailbox on the
+live desk — its tiles, pending list and completed list — exactly like a normal
+operator, so an admin is never handed another mailbox's pending to action and
+``received = pending + quoted + closed`` holds per slot. The all-accounts
+oversight is not lost: the archive still spans every mailbox for an admin, and
+the handler column stays populated. A normal operator reads only their own slot
+and no handler column. The roster-parse and snapshot-dedup unit tests do not
+exercise the live path from a signed-in cookie through ``_is_admin_session`` to
+the ``show_handler`` / ``account_filter`` the snapshot is built with — this does.
 """
 
 from __future__ import annotations
@@ -77,7 +81,7 @@ def _signup_cookie(server: DemoServer, email: str) -> str:  # noqa: F811
     return _cookie(set_cookie)
 
 
-def test_admin_reads_every_mailbox_and_the_handler_column(
+def test_admin_desk_is_own_slot_while_the_archive_sees_every_mailbox(
     server: DemoServer,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -90,13 +94,22 @@ def test_admin_reads_every_mailbox_and_the_handler_column(
 
     assert status == 200
     assert payload["is_admin"] is True
-    # Both mailboxes' enquiries are seen (distinct base ids → counted 2): the
-    # admin reads the whole desk, not just its own slot.
-    assert payload["counts"]["received"] == 2
-    assert {row["account"] for row in payload["requests"]} == {"account-a", "account-b"}
-    # The handler column has data — this is what makes the "Handled by" facet
-    # appear in the filter bar for an admin.
-    assert payload["counts"]["handler"] == {"Operator A": 1, "Operator B": 1}
+    # The live desk is scoped to the admin's OWN slot (account-b): only its own
+    # enquiry is counted and listed, so the admin is never handed another
+    # mailbox's pending to action, and received = pending + quoted + closed holds
+    # per slot.
+    assert payload["counts"]["received"] == 1
+    assert {row["account"] for row in payload["requests"]} == {"account-b"}
+    # The handler column is still populated for an admin — but only for the
+    # mailbox the desk shows.
+    assert payload["counts"]["handler"] == {"Operator B": 1}
+
+    # The all-accounts oversight is not lost: the archive still spans every
+    # mailbox for an admin.
+    status, payload, _ = call(server, "GET", "/api/live/archive", cookie=cookie)
+    assert status == 200
+    assert payload["total"] == 2
+    assert {row["account"] for row in payload["items"]} == {"account-a", "account-b"}
 
 
 def test_a_normal_operator_reads_only_their_slot_and_no_handler_column(

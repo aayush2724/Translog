@@ -1116,10 +1116,16 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     live,
                     selected=_selected(query),
                     include_archived=_archived(query),
-                    # An admin reads every mailbox and sees who handled each; a
-                    # normal operator reads only their own slot.
+                    # The live desk — its tiles, pending list and completed list —
+                    # is scoped to the operator's OWN mailbox, admin included. This
+                    # keeps the per-slot `received = pending + quoted + closed` and
+                    # tile = list invariants intact, and never hands an admin
+                    # another mailbox's pending to action (which the 403 ownership
+                    # guard would refuse anyway). An admin still sees who handled
+                    # each of their own; the all-accounts oversight lives in the
+                    # archive below and the /admin console's handlers report.
                     show_handler=is_admin,
-                    account_filter=None if is_admin else slot,
+                    account_filter=slot,
                 )
             snap["is_admin"] = is_admin
             self._send_json(snap)

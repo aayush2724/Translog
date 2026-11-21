@@ -42,7 +42,12 @@ from translog_quote.domain.extraction import (
     to_extracted_fields,
 )
 from translog_quote.domain.quotation import Approved
-from translog_quote.domain.scope import sea_freight_markers, sea_freight_note
+from translog_quote.domain.scope import (
+    booking_markers,
+    booking_note,
+    sea_freight_markers,
+    sea_freight_note,
+)
 from translog_quote.domain.shipment import (
     FieldName,
     RequestSource,
@@ -543,12 +548,19 @@ class ClarificationWorkflow:
         # airports the client cannot give, and searching it prices nonsense
         # (live 2026-10-20: a 20ft FCL treated as air). Handed to a person with
         # nothing drafted or searched. First contact only — a reply belongs to a
-        # thread the desk already accepted.
+        # thread the desk already accepted. Bookings and confirmations use the
+        # same first-contact gate: they need a person, never an RFQ clarification.
         out_of_scope: tuple[str, ...] = ()
         if existing is None and not futile and not analysis.is_stuck:
             out_of_scope = sea_freight_markers(email.subject, email.body_text)
+            reason = "out_of_scope_sea_freight"
+            note = sea_freight_note(out_of_scope)
+            if not out_of_scope:
+                out_of_scope = booking_markers(email.subject, email.body_text)
+                reason = "booking_or_confirmation"
+                note = booking_note(out_of_scope)
             if out_of_scope:
-                notes = [sea_freight_note(out_of_scope)]
+                notes = [note]
                 state = self._advance(request_id, state, RequestState.MANUAL_REVIEW)
                 self._emit(
                     request_id,
@@ -556,7 +568,7 @@ class ClarificationWorkflow:
                     {
                         "fields": [],
                         "notes": notes,
-                        "reason": "out_of_scope_sea_freight",
+                        "reason": reason,
                         "markers": list(out_of_scope),
                     },
                 )

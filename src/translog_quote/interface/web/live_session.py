@@ -35,6 +35,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from typing import TYPE_CHECKING
 
 from translog_quote import bootstrap
@@ -456,6 +457,14 @@ class LiveSession:
         extra_seen: Callable[[str], bool] | None = None,
     ) -> None:
         self._settings = settings
+        self._is_internal = partial(
+            _is_internal,
+            company_domains=frozenset(
+                domain.strip().casefold()
+                for domain in settings.gmail.company_domains
+                if domain.strip()
+            ),
+        )
         # The mailbox this session speaks for, or None in the single-account
         # deployment. Kept so a later aggregator can tell which account owns a
         # request; nothing else here branches on it beyond choosing this
@@ -617,7 +626,7 @@ class LiveSession:
         self.last_poll_error = None
         self._extraction_failed_this_poll = False
         received = self._fetch(since=self._mail_cutoff())
-        client_mail = [email for email in received if not _is_internal(email)]
+        client_mail = [email for email in received if not self._is_internal(email)]
         self.skipped_internal = len(received) - len(client_mail)
 
         # Messages older than the demonstration are history, not this
@@ -1702,7 +1711,7 @@ class LiveSession:
                         self._settings,
                         max_results=self._settings.gmail.fetch_cap,
                         overlap_seconds=self._settings.demo.fetch_overlap_minutes * 60.0,
-                        is_internal=_is_internal,
+                        is_internal=self._is_internal,
                         sent_by_us=self._sent_provider_ids,
                         seen=self._seen_message,
                     )
@@ -1712,19 +1721,23 @@ class LiveSession:
                         account=self.account,
                         max_results=self._settings.gmail.fetch_cap,
                         overlap_seconds=self._settings.demo.fetch_overlap_minutes * 60.0,
-                        is_internal=_is_internal,
+                        is_internal=self._is_internal,
                         sent_by_us=self._sent_provider_ids,
                         seen=self._seen_message,
                     )
             elif self.account is None:
                 self._source = bootstrap.build_gmail_email_source(
-                    self._settings, max_results=MESSAGE_LIMIT, sent_by_us=self._sent_provider_ids
+                    self._settings,
+                    max_results=MESSAGE_LIMIT,
+                    is_internal=self._is_internal,
+                    sent_by_us=self._sent_provider_ids,
                 )
             else:
                 self._source = bootstrap.build_gmail_email_source(
                     self._settings,
                     account=self.account,
                     max_results=MESSAGE_LIMIT,
+                    is_internal=self._is_internal,
                     sent_by_us=self._sent_provider_ids,
                 )
         return self._source.fetch_new(since=since)
@@ -3114,15 +3127,16 @@ _RECORD_FIELDS: tuple[str, ...] = (
 )
 
 
-def _is_internal(email: RawEmail) -> bool:
-    """Approval requests we sent ourselves are not client enquiries.
+def _is_internal(email: RawEmail, *, company_domains: frozenset[str] = frozenset()) -> bool:
+    """Skip our approval mail and senders on explicitly configured company domains.
 
-    The approver mailbox is, in this demo, the mailbox Translog reads. Matching
-    on our own subject marker is safe here in a way subject matching is not
-    safe for correlation: this is a refusal, not a merge — the worst case is a
-    message skipped, never two conversations joined.
+    RawEmail carries a parsed sender address. Match the whole domain so a
+    lookalike or an unconfigured subdomain cannot silently hide client mail.
     """
-    return email.subject.strip().startswith(INTERNAL_SUBJECT_PREFIX)
+    domain = email.from_address.rpartition("@")[2].strip().casefold()
+    return email.subject.strip().startswith(INTERNAL_SUBJECT_PREFIX) or bool(
+        domain and domain in company_domains
+    )
 
 
 def build_live_session(settings: Settings) -> LiveSession | MultiAccountSession:

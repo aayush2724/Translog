@@ -240,6 +240,12 @@ class GmailSettings(BaseModel):
     ever: absent means the Gmail source refuses to build, and the adapter
     additionally refuses to run against any mailbox other than this one."""
 
+    company_domains: list[str] = Field(default_factory=list)
+    """Exact sender domains to skip entirely as internal mail (case-insensitive).
+    TRANSLOG_GMAIL__COMPANY_DOMAINS is a JSON list, e.g. ["company.example"].
+    Empty disables domain filtering. Never inferred from a mailbox address;
+    subdomains must be configured separately."""
+
     client_secret_path: Path = Path(".secrets/gmail_client_secret.json")
     """The OAuth client file downloaded from Google Cloud console (Desktop
     app). Read only by the one-time `gmail-auth` consent command."""
