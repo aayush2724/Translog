@@ -2353,6 +2353,7 @@ function renderDetail() {
 
 function render() {
   if (!ui.snap) return;
+  document.getElementById("loading-msg").hidden = true;
   const dashboard = document.getElementById("view-dashboard");
   const detail = document.getElementById("view-detail");
   dashboard.hidden = ui.view !== "dashboard";
