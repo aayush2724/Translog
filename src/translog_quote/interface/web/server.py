@@ -1111,22 +1111,41 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 return
             is_admin = self._is_admin_session()
             slot = self._session_slot()
-            with self._demo.lock:
+            poller = self._demo.poller
+            # Use the post-poll frozen copy when available so this read never
+            # blocks on the poll lock (which is held for ~30 s while Gmail I/O
+            # runs across all mailboxes).  The frozen copy is per-operator safe:
+            # account_filter and show_handler are applied fresh here, never
+            # cached.  For detail-view requests (selected != None) or before the
+            # first poll completes (frozen_session is None) fall back to the
+            # locked read.
+            selected = _selected(query)
+            frozen = poller.frozen_session if poller is not None else None
+            if frozen is not None:
                 snap = live_serialize.snapshot(
-                    live,
-                    selected=_selected(query),
+                    frozen,
+                    selected=selected,
                     include_archived=_archived(query),
-                    # The live desk — its tiles, pending list and completed list —
-                    # is scoped to the operator's OWN mailbox, admin included. This
-                    # keeps the per-slot `received = pending + quoted + closed` and
-                    # tile = list invariants intact, and never hands an admin
-                    # another mailbox's pending to action (which the 403 ownership
-                    # guard would refuse anyway). An admin still sees who handled
-                    # each of their own; the all-accounts oversight lives in the
-                    # archive below and the /admin console's handlers report.
                     show_handler=is_admin,
                     account_filter=slot,
                 )
+            else:
+                with self._demo.lock:
+                    snap = live_serialize.snapshot(
+                        live,
+                        selected=selected,
+                        include_archived=_archived(query),
+                        # The live desk — its tiles, pending list and completed list —
+                        # is scoped to the operator's OWN mailbox, admin included. This
+                        # keeps the per-slot `received = pending + quoted + closed` and
+                        # tile = list invariants intact, and never hands an admin
+                        # another mailbox's pending to action (which the 403 ownership
+                        # guard would refuse anyway). An admin still sees who handled
+                        # each of their own; the all-accounts oversight lives in the
+                        # archive below and the /admin console's handlers report.
+                        show_handler=is_admin,
+                        account_filter=slot,
+                    )
             snap["is_admin"] = is_admin
             self._send_json(snap)
             return
@@ -1872,18 +1891,24 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "unauthorized"}, status=403)
             return
 
+        poller = self._demo.poller
         try:
             with self._demo.lock:
                 _LIVE_ACTIONS[name](live, body)
-                self._send_json(
-                    live_serialize.snapshot(
-                        live,
-                        selected=request_id,
-                        include_archived=body.get("archived") is True,
-                        show_handler=False,
-                        account_filter=slot,
-                    )
+                snap = live_serialize.snapshot(
+                    live,
+                    selected=request_id,
+                    include_archived=body.get("archived") is True,
+                    show_handler=False,
+                    account_filter=slot,
                 )
+                # Refresh the frozen copy so this action is immediately visible
+                # to the lock-free state reads on subsequent polls.
+                if poller is not None:
+                    from translog_quote.interface.web.live_poller import _make_frozen
+
+                    poller.frozen_session = _make_frozen(live)
+            self._send_json(snap)
         except (LiveSequenceError, NotADecision) as exc:
             # A client error: the operator asked for something out of order, or
             # sent something that is not a decision. Its text is written for a

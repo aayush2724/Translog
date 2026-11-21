@@ -24,6 +24,7 @@ Two rules make it safe to leave running:
 
 from __future__ import annotations
 
+import copy
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -62,6 +63,51 @@ def resident_kb() -> int | None:
     return None
 
 
+def _make_frozen(
+    session: LiveSession | MultiAccountSession,
+) -> LiveSession | MultiAccountSession:
+    """Shallow-copy the session so the state endpoint can read it lock-free.
+
+    Called immediately after a poll drops the lock — the copy captures the
+    post-poll state before the next poll can mutate it.  Every field the
+    serialiser reads is either a scalar (safe to alias) or a container that
+    poll mutates in place (must be copied independently).
+
+    Containers that require an independent copy:
+    - ``session.requests``: the dict grows, and each ``LiveRequest`` has two
+      lists (``waiting_replies``, ``late_messages``) that are reset/appended
+      each poll.  A shallow copy of the dict + a shallow copy of each request
+      + copies of those two lists is sufficient; nested domain objects
+      (``record``, ``packet``, ``rates``, ``validation``) are replaced
+      wholesale by poll, never mutated internally, so shared references are
+      safe.
+    - ``session.audit.events``: the list is appended to by ``audit.record()``.
+    For ``MultiAccountSession`` the same applies to each sub-session.
+    """
+    from translog_quote.interface.web.multi_account_session import MultiAccountSession
+
+    def _freeze_one(sess: LiveSession) -> LiveSession:
+        frozen = copy.copy(sess)
+        frozen_requests = {}
+        for rid, req in sess.requests.items():
+            r = copy.copy(req)
+            r.waiting_replies = list(req.waiting_replies)
+            r.late_messages = list(req.late_messages)
+            frozen_requests[rid] = r
+        frozen.requests = frozen_requests
+        audit_copy = copy.copy(sess.audit)
+        audit_copy.events = list(sess.audit.events)
+        frozen.audit = audit_copy
+        return frozen
+
+    if isinstance(session, MultiAccountSession):
+        frozen_multi = copy.copy(session)
+        frozen_multi.sessions = {aid: _freeze_one(s) for aid, s in session.sessions.items()}
+        return frozen_multi
+
+    return _freeze_one(session)
+
+
 class LivePoller:
     """Reads the mailbox on a timer for as long as the server is up.
 
@@ -83,6 +129,12 @@ class LivePoller:
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._polls = 0
+        self.frozen_session: LiveSession | MultiAccountSession | None = None
+        """A post-poll snapshot of the session for lock-free reads.
+
+        Updated atomically after each successful poll and after each live
+        action completes.  ``None`` until the first poll finishes.
+        """
         """How many polls this process has run. Logged beside RSS so a memory
         curve can be read against poll count rather than against wall time,
         which varies with how slow the instance is that minute."""
@@ -126,6 +178,12 @@ class LivePoller:
         try:
             with self._lock:
                 self._session.poll()
+                # Snapshot while still holding the lock: _make_frozen iterates
+                # requests and audit.events, both of which action handlers
+                # mutate under this same lock.  The copy is cheap (O(n) shallow
+                # copies); extending the hold by it is negligible against the
+                # ~30 s poll.  The state endpoint reads frozen_session lock-free.
+                self.frozen_session = _make_frozen(self._session)
         except Exception as exc:  # noqa: BLE001 - the top of a thread
             # Deliberately every exception. There is nobody above this frame to
             # catch anything: letting one out ends polling for the life of the
