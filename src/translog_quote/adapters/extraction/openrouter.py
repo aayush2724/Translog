@@ -25,6 +25,7 @@ from translog_quote.domain.extraction import (
     ExtractionResult,
     FieldStatus,
     build_extraction_messages,
+    to_extracted_fields,
 )
 from translog_quote.domain.extraction.prompt import with_reply_context
 from translog_quote.domain.extraction.ship_date import (
@@ -250,6 +251,20 @@ class OpenRouterExtractionAdapter:
         _log.debug(
             "extraction complete: %d field(s) stated",
             len(result.fields_by_status(FieldStatus.STATED)),
+        )
+        _fields = to_extracted_fields(result)
+        _log.info(
+            "extraction fields: %s",
+            {
+                f: getattr(_fields, f)
+                for f in (
+                    "pcs", "weight_kg", "dimensions_in",
+                    "origin", "destination", "ship_date",
+                    "commodity", "cargo_type", "is_chemical",
+                    "delivery_type",
+                )
+                if getattr(_fields, f) is not None
+            },
         )
         return result
 
