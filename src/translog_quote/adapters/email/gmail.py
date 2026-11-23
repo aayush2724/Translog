@@ -34,7 +34,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from email.utils import parseaddr, parsedate_to_datetime
+from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
@@ -46,6 +46,7 @@ from translog_quote.adapters.extraction.transport import (
     MAX_RETRY_WAIT_SECONDS,
     _parse_retry_after,
 )
+from translog_quote.domain.conversation import HeaderChainCorrelation
 from translog_quote.domain.email import RawEmail
 from translog_quote.errors import (
     ContractViolation,
@@ -58,6 +59,8 @@ from translog_quote.observability import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
     from pathlib import Path
+
+    from translog_quote.domain.conversation import Thread
 
 _log = get_logger("adapters.email.gmail")
 
@@ -718,6 +721,7 @@ class GmailEmailSource:
         # spending the per-poll client budget, so an old unresolved draft that
         # pins the watermark cannot indefinitely starve newer mail behind it.
         self._seen = seen
+        self.mailbox_revision: str | None = None
         self._metadata: dict[str, GmailMessageMetadata] = {}
         # Gmail ids whose full message could not be parsed into a RawEmail this
         # session (a ContractViolation from parse_gmail_message — e.g. a message
@@ -757,6 +761,72 @@ class GmailEmailSource:
     def provider_metadata(self, message_id: str) -> GmailMessageMetadata | None:
         """Gmail's own ids for a message this source returned, if any."""
         return self._metadata.get(message_id)
+
+    def enquiry_thread(self, message_id: str) -> str | None:
+        metadata = self.provider_metadata(message_id)
+        if metadata and metadata.thread_id:
+            return metadata.thread_id
+        # Restored requests have the original RFC Message-ID but no Gmail ID.
+        if not re.fullmatch(r"<[^<>\s]+>", message_id):
+            return None
+        result = self._transport.get_json(
+            "messages", {"q": f"rfc822msgid:{message_id[1:-1]}", "maxResults": "2"}
+        )
+        matches = result.get("messages", [])
+        if len(matches) != 1 or result.get("nextPageToken"):
+            return None
+        thread_id = matches[0].get("threadId")
+        if not isinstance(thread_id, str) or not _GMAIL_ID.fullmatch(thread_id):
+            return None
+        self._metadata[message_id] = GmailMessageMetadata(_ref_id(matches[0]), thread_id)
+        return thread_id
+
+    def find_sent_reply_in_thread(
+        self,
+        thread_id: str,
+        after_timestamp: float,
+        *,
+        original: str,
+        client: str,
+        request_id: str,
+        threads: tuple[Thread, ...],
+    ) -> bool:
+        """Read headers only. Confirm the original and compare Gmail arrival times."""
+        if not _GMAIL_ID.fullmatch(thread_id):
+            return False
+        try:
+            data = self._transport.get_json(f"threads/{thread_id}", {"format": "metadata"})
+        except _NotFound:
+            return False
+        messages = data.get("messages", [])
+        origin_times = []
+        candidates = []
+        for msg in messages:
+            stamp = msg.get("internalDate", "")
+            if not isinstance(stamp, str) or not stamp.isdecimal():
+                continue
+            headers = _header_map(msg.get("payload", {}))
+            labels = msg.get("labelIds", [])
+            if headers.get("message-id") == original and "SENT" not in labels:
+                origin_times.append(int(stamp))
+            if (
+                "SENT" not in labels
+                or "DRAFT" in labels
+                or "x-translog-request-id" in headers
+                or self._sent_by_us(msg.get("id", ""))
+            ):
+                continue
+            recipients = getaddresses([headers.get("to", ""), headers.get("cc", "")])
+            if client.casefold() not in {addr.casefold() for _, addr in recipients}:
+                continue
+            owner = HeaderChainCorrelation().correlate_headers(
+                headers.get("in-reply-to"), tuple(headers.get("references", "").split()), threads
+            )
+            if owner == request_id:
+                candidates.append(int(stamp))
+        return len(origin_times) == 1 and any(
+            stamp > max(origin_times[0], after_timestamp * 1000) for stamp in candidates
+        )
 
     def fetch_new(self, *, since: datetime | None = None) -> tuple[RawEmail, ...]:
         """Inbound client messages to consider.
@@ -939,6 +1009,7 @@ class GmailEmailSource:
         structural: even a valid token for the wrong mailbox stops here.
         """
         profile = self._transport.get_json("profile")
+        self.mailbox_revision = profile.get("historyId")
         actual = profile.get("emailAddress")
         if not isinstance(actual, str) or actual.strip().lower() != self._mailbox_address.lower():
             # The authorized account's address is deliberately not echoed.

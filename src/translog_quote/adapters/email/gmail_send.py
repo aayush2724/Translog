@@ -304,6 +304,7 @@ def build_mime(message: OutboundMessage, *, sender_address: str) -> str:
     thread rather than starting a new conversation beside it.
     """
     mime = EmailMessage()
+    mime["X-Translog-Request-Id"] = _header_safe("Request ID", message.request_id or "desk")
     mime["To"] = _header_safe("To", message.to_address)
     mime["From"] = _header_safe("From", sender_address)
     mime["Subject"] = _header_safe("Subject", message.subject)

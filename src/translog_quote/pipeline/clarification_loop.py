@@ -1039,6 +1039,7 @@ class ClarificationWorkflow:
         edited = body_text.replace("\r\n", "\n").strip()
         self._sink.send(
             OutboundMessage(
+                request_id=request_id,
                 to_address=held.to_address,
                 subject=held.subject,
                 body_text=edited or held.message.body_text,
@@ -1202,6 +1203,7 @@ class ClarificationWorkflow:
             self._send_unattended(
                 request_id,
                 OutboundMessage(
+                    request_id=request_id,
                     to_address=email.from_address,
                     subject=_reply_subject(email.subject, FAILURE_NOTICE_SUBJECT),
                     body_text=FAILURE_NOTICE_BODY,
@@ -1273,6 +1275,7 @@ class ClarificationWorkflow:
         self._send_unattended(
             request_id,
             OutboundMessage(
+                request_id=request_id,
                 to_address=email.from_address,
                 subject=_reply_subject(email.subject, FOLLOWUP_SUBJECT),
                 body_text=FOLLOWUP_BODY,

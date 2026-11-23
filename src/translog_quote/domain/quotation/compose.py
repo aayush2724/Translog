@@ -357,6 +357,7 @@ def compose_review_request(
     goes.
     """
     return OutboundMessage(
+        request_id=packet.request_id,
         to_address=approver_address,
         subject=compose_review_subject(packet),
         body_text=compose_review_body(packet, is_simulated=is_simulated),
@@ -733,6 +734,7 @@ def quotation_message(
     quotation" unrepresentable rather than merely untested.
     """
     return OutboundMessage(
+        request_id=quotation.request_id,
         to_address=to_address,
         subject=compose_quotation_subject(quotation.record, reference=quotation.request_id),
         body_text=quotation.body_text,
@@ -789,6 +791,7 @@ def no_rates_message(
     record the client already stated.
     """
     return OutboundMessage(
+        request_id=reference,
         to_address=to_address,
         subject=compose_no_rates_subject(record, reference=reference),
         body_text=compose_no_rates_body(record, reference=reference),

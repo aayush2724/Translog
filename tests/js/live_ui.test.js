@@ -1156,8 +1156,8 @@ check("B3: the detail hand-over card lists the notes and drops the old assumptio
   eq(noNotes !== null, true, "a restored hand-over still gets its card");
   eq(/not available in this view/.test(noNotes.textContent), true, "and says the reason is not here");
 
-  eq(t.sectionManualReview({ status: { state: "validated" }, manual_review_notes: [] }), null,
-    "no card for a request that was never handed over");
+  eq(t.sectionManualReview({ status: { state: "validated" }, manual_review_notes: [] })
+    .textContent.includes("Mark as resolved"), true, "a validated request can be resolved");
 });
 
 /* The one way out of manual review: a named person marks it resolved. */

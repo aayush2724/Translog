@@ -65,6 +65,7 @@ TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
     RequestState.RECEIVED: frozenset(
         {
             RequestState.EXTRACTED,
+            RequestState.RESOLVED,
             RequestState.FAILED,
             # A first-contact enquiry whose extraction cannot be read into the
             # contract at all (malformed model output, or an impossible value the
@@ -77,6 +78,7 @@ TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
     RequestState.EXTRACTED: frozenset(
         {
             RequestState.VALIDATED,
+            RequestState.RESOLVED,
             RequestState.NEEDS_INFO,
             RequestState.FAILED,
             # A required field the client has explicitly *denied* leaves nothing
@@ -93,11 +95,12 @@ TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
     # The one loop in scope. A request may traverse it any number of times while
     # information is still missing.
     RequestState.CLARIFICATION_SENT: frozenset(
-        {RequestState.EXTRACTED, RequestState.MANUAL_REVIEW}
+        {RequestState.EXTRACTED, RequestState.MANUAL_REVIEW, RequestState.RESOLVED}
     ),
     RequestState.VALIDATED: frozenset(
         {
             RequestState.RATE_SELECTED,
+            RequestState.RESOLVED,
             RequestState.NO_ELIGIBLE_RATE,
             RequestState.FAILED,
             # A stated place that cannot be resolved to an airport without
@@ -111,21 +114,26 @@ TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
             RequestState.MANUAL_REVIEW,
         }
     ),
-    RequestState.RATE_SELECTED: frozenset({RequestState.PENDING_APPROVAL}),
+    RequestState.RATE_SELECTED: frozenset({RequestState.PENDING_APPROVAL, RequestState.RESOLVED}),
     # No automatic exit. No timer, no default, no retry escalation. Both
     # transitions out require an explicit ApprovalDecision (BR-11).
     RequestState.PENDING_APPROVAL: frozenset(
         {RequestState.QUOTATION_SENT, RequestState.MAKER_REJECTED}
     ),
     RequestState.QUOTATION_SENT: frozenset(
-        {RequestState.ACCEPTED, RequestState.DECLINED, RequestState.MANUAL_REVIEW}
+        {
+            RequestState.ACCEPTED,
+            RequestState.DECLINED,
+            RequestState.MANUAL_REVIEW,
+            RequestState.RESOLVED,
+        }
     ),
     # DECLINED is terminal pending AMB-4. If the specification's next-best loop is
     # confirmed, it becomes one edge DECLINED -> RATE_SELECTED with an exclusion
     # set and a repeat cap. Nothing else changes.
     # A search that found nothing usable is not a dead end: the client is sent a
     # "no rates" notice and the request closes at CLOSED_NO_RATES. The only exit.
-    RequestState.NO_ELIGIBLE_RATE: frozenset({RequestState.CLOSED_NO_RATES}),
+    RequestState.NO_ELIGIBLE_RATE: frozenset({RequestState.CLOSED_NO_RATES, RequestState.RESOLVED}),
     RequestState.ACCEPTED: frozenset(),
     RequestState.DECLINED: frozenset(),
     RequestState.CLOSED_NO_RATES: frozenset(),

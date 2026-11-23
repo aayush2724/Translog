@@ -90,6 +90,12 @@ def test_the_mime_message_carries_the_configured_sender() -> None:
     assert mime["Subject"] == MESSAGE.subject
 
 
+def test_system_mail_carries_the_request_reference() -> None:
+    message = MESSAGE.model_copy(update={"request_id": "account-g:R-42"})
+    mime = decoded({"raw": build_mime(message, sender_address=SENDER)})
+    assert mime["X-Translog-Request-Id"] == "account-g:R-42"
+
+
 def test_the_body_survives_the_round_trip_unchanged() -> None:
     mime = decoded({"raw": build_mime(MESSAGE, sender_address=SENDER)})
 

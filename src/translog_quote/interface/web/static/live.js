@@ -370,7 +370,7 @@ function watchForChanges() {
   }, REFRESH_MS);
 }
 
-async function post(action, body, label) {
+async function post(action, body, label, requestId = ui.selected) {
   if (ui.busy) return;
   /* The click took the name; nobody is typing any more. Cleared here as well
      as on blur, because this view is about to be rebuilt — the field the blur
@@ -388,7 +388,7 @@ async function post(action, body, label) {
     const response = await fetch(`/api/live/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...body, request_id: ui.selected, ...(ui.archived ? { archived: true } : {}) }),
+      body: JSON.stringify({ ...body, request_id: requestId, ...(ui.archived ? { archived: true } : {}) }),
       signal: abort.signal,
     });
     if (response.status === 401) {
@@ -1089,6 +1089,7 @@ function requestCard(request, archived) {
         el("div", { class: "request-side" },
           mailboxTag(request.account),
           pill(request.status.label, request.status.tone),
+          canMarkResolved(request) ? resolveButton(request.request_id) : null,
           button("Open request", "primary", () => {
             ui.selected = request.request_id;
             ui.archived = Boolean(archived);
@@ -1623,6 +1624,23 @@ function excludedRateFacts(row) {
   ].filter(Boolean).join(" · ");
 }
 
+function resolveButton(requestId) {
+  return button("Mark as resolved", "secondary", () => {
+    const by = (ui.approver.trim() || window.prompt("Your name, for the record") || "").trim();
+    if (by) {
+      ui.approver = by;
+      post("manual-review/resolve", { by }, "Marking as resolved…", requestId);
+    }
+  }, ui.busy);
+}
+
+function canMarkResolved(request) {
+  return !request.awaiting_decision && request.status && [
+    "received", "extracted", "needs_info", "clarification_sent", "validated",
+    "rate_selected", "quotation_sent", "no_eligible_rate", "manual_review",
+  ].includes(request.status.state);
+}
+
 function sectionManualReview(detail) {
   /* Why a person has to take over, in the model's own words. Rendered only
      for a request that was actually escalated; an empty card would imply a
@@ -1644,6 +1662,9 @@ function sectionManualReview(detail) {
         (resolution.at ? ` at ${fmtStamp(resolution.at)}` : "") + "."),
       resolution.note ? el("p", { class: "resolution-note" }, resolution.note) : null,
       reasons);
+  }
+  if (!handedOver && canMarkResolved(detail)) {
+    return card([el("h2", null, "Finish the case")], resolveButton(detail.request_id));
   }
   if (!notes.length && !handedOver) return null;
   const body = [

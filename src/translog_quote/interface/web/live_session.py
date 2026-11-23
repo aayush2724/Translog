@@ -507,6 +507,7 @@ class LiveSession:
             self._sink = bootstrap.build_gmail_email_sink(settings)
         else:
             self._sink = bootstrap.build_gmail_email_sink(settings, account=account)
+        self._reply_checks: dict[str, str] = {}
         self._source = source
         # Built here rather than left to the router so shutdown can reach it.
         # `build_inbound_router` would otherwise construct the real adapter
@@ -598,8 +599,8 @@ class LiveSession:
         )
         self.automation_status: AutomationStatus = self._automation.status()
         self._extra_seen: Callable[[str], bool] = extra_seen or (lambda _: False)
-        self._message_guard: Callable[[str], AbstractContextManager[object]] = (
-            lambda _message_id: nullcontext()
+        self._message_guard: Callable[[str], AbstractContextManager[object]] = lambda _message_id: (
+            nullcontext()
         )
         self._restore()
 
@@ -755,6 +756,7 @@ class LiveSession:
         # applies results and may send the automatic no-rates notice — none of
         # which may happen under a pause.
         if self._automation_allows():
+            self._detect_manual_replies()
             self._escalate_expired_followups()
             self._search_rates_for_validated()
         self._refresh_worker_status()
@@ -1341,18 +1343,89 @@ class LiveSession:
             self._working.save_request(stored.model_copy(update={"settled_at": now}))
         request.settled_at = now
 
+    def _detect_manual_replies(self) -> None:
+        from translog_quote.pipeline.audit import AuditEventType
+        from translog_quote.ports.email import SentReplySource
+
+        source = self._source
+        if not isinstance(source, SentReplySource):
+            return
+        revision = source.mailbox_revision
+        threads = self._working.all_threads()
+        originals = {t.request_id: t.message_ids[0] for t in threads if t.message_ids}
+        forbidden = {"needs_info", "clarification_sent", "pending_approval"}
+        seen_origin = set()
+        ambiguous = set()
+        for event in self.audit.events:
+            if event.event == AuditEventType.EMAIL_RECEIVED and event.detail.get(
+                "message_id"
+            ) == originals.get(event.request_id):
+                seen_origin.add(event.request_id)
+            if (
+                event.detail.get("from") in forbidden
+                or event.detail.get("to") in forbidden
+                or event.event
+                in {
+                    AuditEventType.CLARIFICATION_DRAFTED,
+                    AuditEventType.CLARIFICATION_SENT,
+                    AuditEventType.APPROVAL_REQUESTED,
+                    AuditEventType.FAILURE_NOTICE_SENT,
+                    AuditEventType.MANUAL_EMAIL_SENT,
+                }
+            ):
+                ambiguous.add(event.request_id)
+        eligible = {
+            RequestState.RECEIVED,
+            RequestState.EXTRACTED,
+            RequestState.VALIDATED,
+            RequestState.MANUAL_REVIEW,
+        }
+        for rid, request in self.requests.items():
+            if (
+                request.state not in eligible
+                or request.awaiting_quotation_decision
+                or rid in ambiguous
+                or rid not in seen_origin
+                or rid not in originals
+                or (revision and self._reply_checks.get(rid) == revision)
+            ):
+                continue
+            stored = self._working.get_request(rid)
+            if stored is None or stored.state not in eligible or stored.failure_notice_sent_at:
+                continue
+            try:
+                thread_id = source.enquiry_thread(originals[rid])
+                matched = thread_id and source.find_sent_reply_in_thread(
+                    thread_id,
+                    0.0,
+                    original=originals[rid],
+                    client=request.client_address,
+                    request_id=rid,
+                    threads=threads,
+                )
+            except TranslogError as exc:
+                self.last_poll_error = type(exc).__name__
+                return
+            if matched:
+                self._resolve(
+                    rid,
+                    by="Gmail",
+                    note="Resolved: manual reply detected in Gmail",
+                    thread_id=thread_id,
+                )
+            elif revision:
+                self._reply_checks[rid] = revision
+
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
-        """An operator has settled a request that was handed to a person.
+        """An operator marked an eligible request complete."""
+        return self._resolve(request_id, by=by, note=note)
 
-        The one exit from MANUAL_REVIEW (MANUAL_REVIEW -> RESOLVED): the request
-        moves to History, automation never touches it again, and a later client
-        reply is recorded without a model call (RESOLVED cannot take a reply).
-        Who, when and the optional note are persisted with the request and
-        audited. Nothing is sent to anyone.
+    def _resolve(
+        self, request_id: str, *, by: str, note: str, thread_id: str | None = None
+    ) -> LiveRequest:
+        from translog_quote.pipeline.audit import AuditEvent, AuditEventType
+        from translog_quote.pipeline.state_machine import StateMachine
 
-        Idempotent: resolving an already-resolved request changes nothing and
-        records nothing further. Any other state is refused as out of sequence.
-        """
         request = self.requests.get(request_id)
         if request is None:
             raise LiveSequenceError(f"There is no request {request_id}.")
@@ -1361,19 +1434,20 @@ class LiveSession:
             raise LiveSequenceError("A request can only be resolved by a named person.")
         if request.state is RequestState.RESOLVED:
             return request
-        if request.state is not RequestState.MANUAL_REVIEW:
-            raise LiveSequenceError(
-                f"{request_id} is not awaiting manual review; only a request handed "
-                "to a person can be marked resolved."
-            )
+        if request.awaiting_quotation_decision:
+            raise LiveSequenceError("A pending quotation requires an approval decision.")
+        if request.awaiting_clarification_approval:
+            return self.close_clarification(request_id, by=who, note=note)
+        previous = request.state
+        machine = StateMachine()
         stored = self._working.get_request(request_id)
-        if stored is None:
-            raise LiveSequenceError(f"There is no stored record for {request_id}.")
-
-        from translog_quote.pipeline.audit import AuditEvent, AuditEventType
-        from translog_quote.pipeline.state_machine import StateMachine
-
-        StateMachine().assert_transition(RequestState.MANUAL_REVIEW, RequestState.RESOLVED)
+        if stored is None or not all(
+            machine.can_transition(state, RequestState.RESOLVED)
+            for state in (previous, stored.state)
+        ):
+            raise LiveSequenceError(f"{request_id} cannot be resolved in its current state.")
+        machine.assert_transition(previous, RequestState.RESOLVED)
+        machine.assert_transition(stored.state, RequestState.RESOLVED)
         now = self._clock.now()
         text = note.strip() or None
         self._working.save_request(
@@ -1388,8 +1462,14 @@ class LiveSession:
                 }
             )
         )
-        bootstrap.commit_request(self._working, self._durable, request_id)
+        try:
+            bootstrap.commit_request(self._working, self._durable, request_id)
+        except Exception:
+            # Leave the working copy eligible for retry if the durable commit failed.
+            self._working.save_request(stored)
+            raise
         request.state = RequestState.RESOLVED
+        request.awaiting_goods_type = False
         request.resolved_by = who
         request.resolved_at = now
         request.resolution_note = text
@@ -1397,12 +1477,26 @@ class LiveSession:
         self.audit.record(
             AuditEvent(
                 request_id=request_id,
-                event=AuditEventType.MANUAL_REVIEW_RESOLVED,
+                event=(
+                    AuditEventType.MANUAL_REPLY_DETECTED
+                    if thread_id
+                    else AuditEventType.MANUAL_REVIEW_RESOLVED
+                ),
                 at=now,
                 detail={
                     "by": who,
                     "note": text or "",
-                    "from": RequestState.MANUAL_REVIEW.value,
+                    **(
+                        {
+                            "thread_id": thread_id,
+                            "mailbox_account": self.account.account_id
+                            if self.account
+                            else self._settings.gmail.test_address,
+                        }
+                        if thread_id
+                        else {}
+                    ),
+                    "from": previous.value,
                     "to": RequestState.RESOLVED.value,
                 },
             )
@@ -1457,6 +1551,7 @@ class LiveSession:
         # automated replies use, so the right mailbox sends and the thread holds.
         self._sink.send(
             OutboundMessage(
+                request_id=request_id,
                 to_address=recipient,
                 subject=subject_text,
                 body_text=body_text,

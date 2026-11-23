@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import threading
+import time
 from typing import TYPE_CHECKING
 
 from translog_quote import bootstrap
@@ -337,7 +338,11 @@ class MultiAccountSession:
                 _log.warning("Mailbox poll failed for account %s: %s", account_id, exc)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(eligible) or 1) as pool:
-            futures = {pool.submit(_poll_one, aid, sess): aid for aid, sess in eligible.items()}
+            futures = {}
+            for i, (aid, sess) in enumerate(eligible.items()):
+                if i > 0:
+                    time.sleep(1.0)
+                futures[pool.submit(_poll_one, aid, sess)] = aid
             concurrent.futures.wait(futures)
 
         for session in eligible.values():

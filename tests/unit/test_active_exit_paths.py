@@ -499,9 +499,8 @@ def test_only_a_named_person_can_resolve_and_only_a_hand_over(spy: QueueSpy) -> 
 
     _seed(durable, "R-GMAIL-quoted", RequestState.QUOTATION_SENT, message_id="<q@c.example>")
     quoted, _ = _live(_ops_browser(), durable)
-    with pytest.raises(LiveSequenceError, match="not awaiting manual review"):
-        quoted.resolve_manual_review("R-GMAIL-quoted", by="A. Operator")
-    assert quoted.requests["R-GMAIL-quoted"].state is RequestState.QUOTATION_SENT
+    quoted.resolve_manual_review("R-GMAIL-quoted", by="A. Operator")
+    assert quoted.requests["R-GMAIL-quoted"].state is RequestState.RESOLVED
     with pytest.raises(LiveSequenceError):
         quoted.resolve_manual_review("R-GMAIL-nope", by="A. Operator")
 
@@ -550,7 +549,12 @@ def test_other_terminal_states_are_unchanged() -> None:
         assert state in TERMINAL_STATES
         assert TRANSITIONS[state] == frozenset()
     assert TRANSITIONS[RequestState.QUOTATION_SENT] == frozenset(
-        {RequestState.ACCEPTED, RequestState.DECLINED, RequestState.MANUAL_REVIEW}
+        {
+            RequestState.ACCEPTED,
+            RequestState.DECLINED,
+            RequestState.MANUAL_REVIEW,
+            RequestState.RESOLVED,
+        }
     )
 
 
@@ -638,3 +642,102 @@ def test_the_resolve_endpoint_over_http(spy: QueueSpy) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("past", [None, "needs_info", "clarification_sent", "pending_approval"])
+def test_restored_manual_review_checks_again_only_when_mailbox_changes(
+    past: str | None, spy: QueueSpy
+) -> None:
+    from translog_quote.pipeline.audit import AuditEvent
+
+    class Mailbox(StubSource):
+        mailbox_revision = "1"
+        checks = 0
+
+        def enquiry_thread(self, mid: str) -> str:
+            assert mid == MR_ENQ
+            return "thread"
+
+        def find_sent_reply_in_thread(self, *args: object, **kwargs: object) -> bool:
+            self.checks += 1
+            return self.mailbox_revision == "2"
+
+    _, _, durable, settings = _handed_over()
+    mailbox = Mailbox()
+    session, sink = _live(settings, durable, source=mailbox)
+    for kind, detail in [
+        (AuditEventType.EMAIL_RECEIVED, {"message_id": MR_ENQ}),
+        (AuditEventType.STATE_CHANGED, {"from": past, "to": "manual_review"}),
+    ]:
+        session.audit.record(
+            AuditEvent(request_id=MR, event=kind, at=session._clock.now(), detail=detail)
+        )
+    session.poll()
+    session.poll()
+    assert mailbox.checks == (0 if past else 1)
+    mailbox.mailbox_revision = "2"
+    session.poll()
+    session.poll()
+    assert mailbox.checks == (0 if past else 2)
+    assert durable.get_request(MR).state == (
+        RequestState.MANUAL_REVIEW if past else RequestState.RESOLVED
+    )
+    assert _events(session, MR).count(AuditEventType.MANUAL_REPLY_DETECTED) == (0 if past else 1)
+    assert not sink.sent
+
+
+def test_restored_mailbox_resolves_from_gmail_metadata_in_first_poll(spy: QueueSpy) -> None:
+    from tests.unit.test_gmail_email_source import MAILBOX, FakeTransport, headers, message
+
+    from translog_quote.adapters.email.gmail import GmailEmailSource
+    from translog_quote.pipeline.audit import AuditEvent
+
+    class ReadMailbox(FakeTransport):
+        def get_json(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
+            if path == "messages" and params and params["q"].startswith("rfc822msgid:"):
+                assert params["q"] == f"rfc822msgid:{MR_ENQ[1:-1]}"
+                return {"messages": [{"id": "enquiry", "threadId": "thread"}]}
+            return super().get_json(path, params)
+
+    _, _, durable, settings = _handed_over()
+    transport = ReadMailbox(
+        {
+            "profile": {"emailAddress": MAILBOX, "historyId": "1"},
+            "messages": {},
+            "threads/thread": {
+                "messages": [
+                    message(
+                        internal_date="1000", payload={"headers": headers(**{"Message-ID": MR_ENQ})}
+                    ),
+                    message(
+                        internal_date="2000",
+                        labels=["SENT"],
+                        payload={
+                            "headers": headers(
+                                **{
+                                    "Message-ID": "<sent>",
+                                    "References": MR_ENQ,
+                                    "To": CLIENT,
+                                }
+                            )
+                        },
+                    ),
+                ]
+            },
+        }
+    )
+    session, sink = _live(
+        settings, durable, source=GmailEmailSource(transport, mailbox_address=MAILBOX)
+    )
+    session.audit.record(
+        AuditEvent(
+            request_id=MR,
+            at=session._clock.now(),
+            event=AuditEventType.EMAIL_RECEIVED,
+            detail={"message_id": MR_ENQ},
+        )
+    )
+    session.poll()
+    assert durable.get_request(MR).state is RequestState.RESOLVED
+    assert _events(session, MR).count(AuditEventType.MANUAL_REPLY_DETECTED) == 1
+    assert not sink.sent

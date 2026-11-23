@@ -360,11 +360,7 @@ def _live_decide_goods_type(
 def _live_resolve_manual_review(
     session: LiveSession | MultiAccountSession, body: dict[str, object]
 ) -> None:
-    """Mark a manual-review request resolved: MANUAL_REVIEW -> RESOLVED.
-
-    Names the request and the operator (`by`), with an optional `note`. The
-    session refuses an unnamed operator and any request not handed to a person;
-    it sends nothing. Resolving an already-resolved request is a no-op."""
+    """Record the named operator’s resolution of an eligible request."""
     request_id = _str_or_none(body.get("request_id"))
     if request_id is None:
         raise LiveSequenceError("A resolution must name the request it applies to.")
