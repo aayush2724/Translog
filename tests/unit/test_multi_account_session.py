@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import threading
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -268,6 +269,59 @@ def test_approve_without_request_id_is_refused(tmp_path: Path) -> None:
 
 
 # --- poll isolation -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_simultaneous_duplicate_is_routed_once_and_failed_claim_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_first: bool
+) -> None:
+    ms = MultiAccountSession.build(_multi_settings(tmp_path, ("alpha", True), ("beta", True)))
+    email = RawEmail(
+        message_id="<duplicate@example.com>",
+        from_address="client@example.com",
+        subject="Quote",
+        body_text="Cargo",
+        received_at=datetime.datetime.now(datetime.UTC),
+    )
+    both_fetching = threading.Barrier(2, timeout=5)
+    both_checked = threading.Barrier(2, timeout=5)
+    attempts: list[str] = []
+    routed: list[str] = []
+
+    for account_id, session in ms.sessions.items():
+        def fetch(*, since: object) -> list[RawEmail]:
+            both_fetching.wait()
+            return [email]
+
+        def make_seen(original: Any) -> Any:
+            checked = False
+
+            def seen(message_id: str) -> bool:
+                nonlocal checked
+                result = original(message_id)
+                if not checked:
+                    checked = True
+                    both_checked.wait()
+                return result
+
+            return seen
+
+        def route(message: RawEmail, owner=account_id) -> None:
+            attempts.append(owner)
+            if fail_first and len(attempts) == 1:
+                raise RuntimeError("temporary failure")
+            routed.append(owner)
+
+        monkeypatch.setattr(session, "_fetch", fetch)
+        monkeypatch.setattr(session, "_covers", lambda at: True)
+        monkeypatch.setattr(session, "_extra_seen", make_seen(session._extra_seen))
+        monkeypatch.setattr(session, "_route", route)
+
+    ms.poll()
+
+    assert len(routed) == 1
+    assert len(attempts) == (2 if fail_first else 1)
+    assert sum(email.message_id in session._routed for session in ms.sessions.values()) == 1
 
 
 def test_one_accounts_failed_poll_does_not_stop_the_others(
@@ -657,6 +711,7 @@ def test_a_committed_request_is_restored_once_to_its_owning_account(
     # restored under alpha, absent from beta
     assert "alpha:R-7" in ms.sessions["alpha"].requests
     assert "alpha:R-7" not in ms.sessions["beta"].requests
+    assert ms.sessions["beta"]._extra_seen("m7@x")
 
     snap = live_serialize.snapshot(ms)
     rows = list(snap["requests"]) + list(snap["history"])  # type: ignore[operator]

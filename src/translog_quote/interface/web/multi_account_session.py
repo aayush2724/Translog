@@ -17,6 +17,7 @@ nothing here touches either.
 
 from __future__ import annotations
 
+import concurrent.futures
 import threading
 from typing import TYPE_CHECKING
 
@@ -83,6 +84,9 @@ class MultiAccountSession:
         self._pending: dict[str, LiveSession] = {}
         self._reconnected: set[str] = set()
         self._pending_lock = threading.Lock()
+        self._message_locks = tuple(threading.Lock() for _ in range(64))
+        for account_id, session in sessions.items():
+            self._coordinate_session(account_id, session)
         self._disabled_source = disabled
         self._last_disabled: frozenset[str] = frozenset()
         self._disabled_known = False
@@ -111,18 +115,6 @@ class MultiAccountSession:
         file_accounts = resolve_gmail_accounts(settings)
         sessions: dict[str, LiveSession] = {}
 
-        def _cross_seen(message_id: str, own_id: str) -> bool:
-            return any(
-                sess.message_seen(message_id)
-                for acc_id, sess in sessions.items()
-                if acc_id != own_id
-            )
-
-        def _make_extra_seen(own_id: str) -> Callable[[str], bool]:
-            def check(message_id: str) -> bool:
-                return _cross_seen(message_id, own_id)
-            return check
-
         for account in file_accounts:
             if account.enabled:
                 acc_id = account.account_id
@@ -130,7 +122,6 @@ class MultiAccountSession:
                     settings,
                     account=account,
                     automation=automation,
-                    extra_seen=_make_extra_seen(acc_id),
                 )
         taken = {account.account_id for account in file_accounts}
         for account in bootstrap.resolve_hosted_accounts(settings, SLOT_IDS, taken=taken):
@@ -140,13 +131,27 @@ class MultiAccountSession:
                     settings,
                     account=account,
                     automation=automation,
-                    extra_seen=_make_extra_seen(acc_id),
                 )
             except Exception as exc:  # noqa: BLE001 - one hosted slot must not stop the service
                 _log.warning("Hosted mailbox %s was not started: %s", account.account_id, exc)
         return cls(settings, sessions, disabled=disabled)
 
     # ----------------------------------------------------- hosted mailboxes --
+
+    def _coordinate_session(self, account_id: str, session: LiveSession) -> None:
+        def cross_seen(message_id: str) -> bool:
+            return any(
+                other.message_seen(message_id)
+                for other_id, other in self.sessions.items()
+                if other_id != account_id
+            )
+
+        session.coordinate_messages(
+            extra_seen=cross_seen,
+            message_guard=lambda message_id: self._message_locks[
+                hash(message_id) % len(self._message_locks)
+            ],
+        )
 
     def connect_hosted(self, slot: str) -> None:
         """A credential was just stored for ``slot``.
@@ -205,6 +210,7 @@ class MultiAccountSession:
             reconnected, self._reconnected = self._reconnected, set()
         for slot, session in joining.items():
             replaced = self.sessions.get(slot)
+            self._coordinate_session(slot, session)
             self.sessions[slot] = session
             if replaced is not None and replaced is not session:
                 replaced.close()
@@ -313,15 +319,28 @@ class MultiAccountSession:
         worker = WORKER_UNKNOWN
         self._admit_connected()
         disabled = self._disabled_now()
-        for account_id, session in list(self.sessions.items()):
-            hosted = getattr(session.account, "credential_source", "file") == "hosted"
-            if hosted and (disabled is None or account_id in disabled):
-                continue
+
+        eligible = {
+            account_id: session
+            for account_id, session in list(self.sessions.items())
+            if not (
+                getattr(session.account, "credential_source", "file") == "hosted"
+                and (disabled is None or account_id in disabled)
+            )
+        }
+
+        def _poll_one(account_id: str, session: LiveSession) -> None:
             try:
                 session.poll()
             except Exception as exc:  # noqa: BLE001 - one account must not stop the rest
                 session.last_poll_error = type(exc).__name__
                 _log.warning("Mailbox poll failed for account %s: %s", account_id, exc)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(eligible) or 1) as pool:
+            futures = {pool.submit(_poll_one, aid, sess): aid for aid, sess in eligible.items()}
+            concurrent.futures.wait(futures)
+
+        for session in eligible.values():
             new += session.last_poll_new
             internal += session.skipped_internal
             blocked += session.blocked_messages
@@ -333,6 +352,7 @@ class MultiAccountSession:
             if first_error is None and session.last_poll_error is not None:
                 first_error = session.last_poll_error
             worker = session.worker_status  # shared worker; every session agrees
+
         self.last_poll_new = new
         self.skipped_internal = internal
         self.blocked_messages = blocked

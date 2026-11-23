@@ -33,6 +33,7 @@ demonstration exactly where it was.
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
@@ -101,6 +102,7 @@ from translog_quote.pipeline import RateSearchOutcome, RateSearchStage
 if TYPE_CHECKING:
     import datetime
     from collections.abc import Callable, Collection, Sequence
+    from contextlib import AbstractContextManager
 
     from translog_quote.config import GmailAccount, Settings
     from translog_quote.domain.clarification import ClarificationMessage
@@ -596,7 +598,20 @@ class LiveSession:
         )
         self.automation_status: AutomationStatus = self._automation.status()
         self._extra_seen: Callable[[str], bool] = extra_seen or (lambda _: False)
+        self._message_guard: Callable[[str], AbstractContextManager[object]] = (
+            lambda _message_id: nullcontext()
+        )
         self._restore()
+
+    def coordinate_messages(
+        self,
+        *,
+        extra_seen: Callable[[str], bool],
+        message_guard: Callable[[str], AbstractContextManager[object]],
+    ) -> None:
+        """Coordinate duplicate checks and routing with other mailbox sessions."""
+        self._extra_seen = extra_seen
+        self._message_guard = message_guard
 
     # ------------------------------------------------------------- actions --
 
@@ -662,58 +677,62 @@ class LiveSession:
             # picks it up — nothing is lost and nothing is done twice.
             if not self._automation_allows():
                 break
-            # Recomputed each time round: the enquiry processed a moment ago is
-            # exactly what blocks the reply behind it, so a map captured before
-            # the loop would still be empty when it mattered.
-            blocking = self._blocked_request_for(email, self._ids_awaiting_clarification())
-            if blocking is not None:
-                # Deferred without extracting. The costly version of this is
-                # letting it through and catching the refusal below: the
-                # clarification loop calls the model *before* it checks the
-                # transition, so every poll would pay a live call per waiting
-                # reply and every poll would get slower the longer a
-                # conversation stayed open.
-                self.blocked_messages += 1
-                waiting = self.requests[blocking].waiting_replies
-                if email.message_id not in waiting:
-                    waiting.append(email.message_id)
-                continue
-            if self._extraction_held(email.message_id) or self._outbound_held(email.message_id):
-                # Refused permanently a moment ago; asking again every poll would
-                # only spend the key (or fail identically) until someone fixes
-                # the provider side. Unrecorded, so the watermark still holds.
-                continue
-            try:
-                self._route(email)
-            except ExtractionUnavailable as exc:
-                # The model could not be called for *this* message. It is left
-                # unrecorded — not consumed, not a request — so the watermark
-                # holds at it and a later poll retries it; everything after it in
-                # this poll, the rate searches and the watermark still run.
-                self._hold_after_extraction_failure(email, exc)
-            except OutboundUnavailable as exc:
-                # The automatic client email for *this* message could not be
-                # sent. Isolated the same way: unrecorded (watermark holds), held
-                # so its paid extraction is not repeated every poll, and the rest
-                # of this poll still runs.
-                self._hold_after_outbound_failure(email, exc)
-            except IllegalTransition:
-                # This message belongs to a request that is holding a
-                # clarification draft. The table permits no way out of
-                # NEEDS_INFO except CLARIFICATION_SENT, so it cannot be
-                # processed until a person sends that clarification.
-                #
-                # Skipped rather than fatal, and skipped *individually*: this
-                # guard used to stop the whole loop, which meant one ordinary
-                # inbox message holding a draft blocked every other message
-                # behind it. Requests are independent, so the block is too.
-                #
-                # Nothing is recorded for it, so the next poll — after the
-                # clarification has gone out — picks it up normally.
-                self.blocked_messages += 1
-                _log.info("Message deferred: its request is awaiting a clarification send")
-            else:
-                self._routed.add(email.message_id)
+            with self._message_guard(email.message_id):
+                if self._extra_seen(email.message_id):
+                    self.last_poll_new -= 1
+                    continue
+                # Recomputed each time round: the enquiry processed a moment ago is
+                # exactly what blocks the reply behind it, so a map captured before
+                # the loop would still be empty when it mattered.
+                blocking = self._blocked_request_for(email, self._ids_awaiting_clarification())
+                if blocking is not None:
+                    # Deferred without extracting. The costly version of this is
+                    # letting it through and catching the refusal below: the
+                    # clarification loop calls the model *before* it checks the
+                    # transition, so every poll would pay a live call per waiting
+                    # reply and every poll would get slower the longer a
+                    # conversation stayed open.
+                    self.blocked_messages += 1
+                    waiting = self.requests[blocking].waiting_replies
+                    if email.message_id not in waiting:
+                        waiting.append(email.message_id)
+                    continue
+                if self._extraction_held(email.message_id) or self._outbound_held(email.message_id):
+                    # Refused permanently a moment ago; asking again every poll would
+                    # only spend the key (or fail identically) until someone fixes
+                    # the provider side. Unrecorded, so the watermark still holds.
+                    continue
+                try:
+                    self._route(email)
+                except ExtractionUnavailable as exc:
+                    # The model could not be called for *this* message. It is left
+                    # unrecorded — not consumed, not a request — so the watermark
+                    # holds at it and a later poll retries it; everything after it in
+                    # this poll, the rate searches and the watermark still run.
+                    self._hold_after_extraction_failure(email, exc)
+                except OutboundUnavailable as exc:
+                    # The automatic client email for *this* message could not be
+                    # sent. Isolated the same way: unrecorded (watermark holds), held
+                    # so its paid extraction is not repeated every poll, and the rest
+                    # of this poll still runs.
+                    self._hold_after_outbound_failure(email, exc)
+                except IllegalTransition:
+                    # This message belongs to a request that is holding a
+                    # clarification draft. The table permits no way out of
+                    # NEEDS_INFO except CLARIFICATION_SENT, so it cannot be
+                    # processed until a person sends that clarification.
+                    #
+                    # Skipped rather than fatal, and skipped *individually*: this
+                    # guard used to stop the whole loop, which meant one ordinary
+                    # inbox message holding a draft blocked every other message
+                    # behind it. Requests are independent, so the block is too.
+                    #
+                    # Nothing is recorded for it, so the next poll — after the
+                    # clarification has gone out — picks it up normally.
+                    self.blocked_messages += 1
+                    _log.info("Message deferred: its request is awaiting a clarification send")
+                else:
+                    self._routed.add(email.message_id)
 
         # An extraction the provider refused did not stop this poll, but it is
         # still an outage the desk must see: report it the way a failed poll was
@@ -1800,7 +1819,7 @@ class LiveSession:
         can check whether this one already processed a given message_id before
         routing it again from a different mailbox.
         """
-        return self._router.already_processed(message_id)
+        return message_id in self._routed or self._router.already_processed(message_id)
 
     def _extraction_held(self, message_id: str) -> bool:
         """Whether this message is inside its hold after a permanent refusal."""
