@@ -786,18 +786,19 @@ class GmailEmailSource:
         thread_id: str,
         after_timestamp: float,
         *,
+        before_timestamp: float | None = None,
         original: str,
         client: str,
         request_id: str,
         threads: tuple[Thread, ...],
-    ) -> bool:
-        """Read headers only. Confirm the original and compare Gmail arrival times."""
+    ) -> str | None:
+        """Return the newest matched reply text, or None when no reply qualifies."""
         if not _GMAIL_ID.fullmatch(thread_id):
-            return False
+            return None
         try:
             data = self._transport.get_json(f"threads/{thread_id}", {"format": "metadata"})
         except _NotFound:
-            return False
+            return None
         messages = data.get("messages", [])
         origin_times = []
         candidates = []
@@ -823,10 +824,26 @@ class GmailEmailSource:
                 headers.get("in-reply-to"), tuple(headers.get("references", "").split()), threads
             )
             if owner == request_id:
-                candidates.append(int(stamp))
-        return len(origin_times) == 1 and any(
-            stamp > max(origin_times[0], after_timestamp * 1000) for stamp in candidates
-        )
+                candidates.append((int(stamp), _ref_id(msg)))
+        if len(origin_times) != 1:
+            return None
+        cutoff = max(origin_times[0], after_timestamp * 1000)
+        matches = [
+            (ts, mid)
+            for ts, mid in candidates
+            if ts > cutoff and (before_timestamp is None or ts <= before_timestamp * 1000)
+        ]
+        if not matches:
+            return None
+        _, latest = max(matches)
+        try:
+            full = self._transport.get_json(f"messages/{latest}", {"format": "full"})
+        except _NotFound:
+            return None
+        try:
+            return _extract_body_text(full["payload"])
+        except ContractViolation:
+            return ""  # Confirmed sent mail, e.g. an attachment without a text part.
 
     def fetch_new(self, *, since: datetime | None = None) -> tuple[RawEmail, ...]:
         """Inbound client messages to consider.

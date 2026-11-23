@@ -658,9 +658,9 @@ def test_restored_manual_review_checks_again_only_when_mailbox_changes(
             assert mid == MR_ENQ
             return "thread"
 
-        def find_sent_reply_in_thread(self, *args: object, **kwargs: object) -> bool:
+        def find_sent_reply_in_thread(self, *args: object, **kwargs: object) -> str | None:
             self.checks += 1
-            return self.mailbox_revision == "2"
+            return "Delivered on Friday" if self.mailbox_revision == "2" else None
 
     _, _, durable, settings = _handed_over()
     mailbox = Mailbox()
@@ -704,6 +704,7 @@ def test_restored_mailbox_resolves_from_gmail_metadata_in_first_poll(spy: QueueS
         {
             "profile": {"emailAddress": MAILBOX, "historyId": "1"},
             "messages": {},
+            "messages/18f0a1b2c3d4e5f6": message(),
             "threads/thread": {
                 "messages": [
                     message(
@@ -741,3 +742,28 @@ def test_restored_mailbox_resolves_from_gmail_metadata_in_first_poll(spy: QueueS
     assert durable.get_request(MR).state is RequestState.RESOLVED
     assert _events(session, MR).count(AuditEventType.MANUAL_REPLY_DETECTED) == 1
     assert not sink.sent
+    assert durable.get_request(MR).final_reply_text == "500 kg general cargo, BOM to JFK, 2 pcs."
+    archive = live_serialize.archive(session, live_serialize.ArchiveQuery(stage="completed"))
+    assert archive["items"][0]["final_reply_text"] == durable.get_request(MR).final_reply_text
+
+    # A pre-upgrade resolution has an audit thread but no stored body. A reply
+    # later than the resolution must not replace the one that closed the case.
+    completed = durable.get_request(MR)
+    durable.save_request(completed.model_copy(update={"final_reply_text": None}))
+    later = message(
+        gmail_id="later",
+        labels=["SENT"],
+        internal_date=str(int(completed.resolved_at.timestamp() * 1000) + 5000),
+        payload={"headers": headers(**{"References": MR_ENQ, "To": CLIENT})},
+    )
+    transport.responses["threads/thread"]["messages"].append(later)
+    restored, _ = _live(
+        settings, durable, source=GmailEmailSource(transport, mailbox_address=MAILBOX)
+    )
+    if AuditEventType.MANUAL_REPLY_DETECTED not in _events(restored, MR):
+        restored.audit.record(
+            next(e for e in session.audit.events if e.event is AuditEventType.MANUAL_REPLY_DETECTED)
+        )
+    restored.poll()
+    assert durable.get_request(MR) == completed
+    assert _events(restored, MR).count(AuditEventType.MANUAL_REPLY_DETECTED) == 1

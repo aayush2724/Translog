@@ -1125,3 +1125,5 @@ h1 { font-size: 1.3rem; font-weight: 600; }
 .is-updating .pager,
 .is-updating .outcome-summary { opacity: 0.45; transition: opacity 0.2s; }
 .archive-updating { margin: 0 0 0.6rem; }
+
+.completed-reply p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow-y: auto; }

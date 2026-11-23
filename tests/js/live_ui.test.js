@@ -2450,10 +2450,12 @@ checkAsync("opening a past request carries archived=1 on every read and action w
     });
   }, { archive: true });
   t.ui.snap = empty;
-  t.ui.archive.items = [request({ request_id: "R-OLD", archived: true })];
+  t.ui.archive.items = [request({ request_id: "R-OLD", archived: true, final_reply_text: "Booked for Tuesday." })];
   t.ui.archive.groups = [{ key: "in_progress", label: "Still in progress", total: 1 }];
   t.ui.archive.total = 1;
   t.renderDashboard();
+  eq(t.holderFor("dashboard-list").textContent.includes("Final reply to clientBooked for Tuesday."),
+    true, "the completed card shows the sent reply before opening the request");
   const open = t.holderFor("dashboard-list").find((n) => isButton(n) && n.textContent === "Open request");
   open.fire("click");
   eq(t.ui.selected, "R-OLD", "the request is selected");

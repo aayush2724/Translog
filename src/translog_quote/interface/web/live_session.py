@@ -259,6 +259,7 @@ class LiveRequest:
     manual_review_notes: tuple[str, ...] = ()
     resolved_by: str | None = None
     resolved_at: datetime.datetime | None = None
+    final_reply_text: str | None = None
     resolution_note: str | None = None
 
     last_manual_email: tuple[str, str, str] | None = None
@@ -1151,7 +1152,8 @@ class LiveSession:
         request.decision = outcome.decision
         request.quotation_sent = outcome.sent
         request.state = outcome.state
-        if outcome.sent:
+        if outcome.sent and outcome.quotation is not None:
+            self._remember_final_reply(request, outcome.quotation.body_text)
             request.packet = packet
             request.quoted_option = chosen
         self._mark_settled(request)
@@ -1354,9 +1356,12 @@ class LiveSession:
         threads = self._working.all_threads()
         originals = {t.request_id: t.message_ids[0] for t in threads if t.message_ids}
         forbidden = {"needs_info", "clarification_sent", "pending_approval"}
+        detected = {}
         seen_origin = set()
         ambiguous = set()
         for event in self.audit.events:
+            if event.event == AuditEventType.MANUAL_REPLY_DETECTED:
+                detected[event.request_id] = event.detail.get("thread_id")
             if event.event == AuditEventType.EMAIL_RECEIVED and event.detail.get(
                 "message_id"
             ) == originals.get(event.request_id):
@@ -1381,23 +1386,35 @@ class LiveSession:
             RequestState.MANUAL_REVIEW,
         }
         for rid, request in self.requests.items():
+            # Older resolutions have the audited thread, but no saved reply body.
+            historical = (
+                request.state is RequestState.RESOLVED
+                and rid in detected
+                and request.final_reply_text is None
+                and request.resolved_at is not None
+            )
             if (
-                request.state not in eligible
+                (not historical and request.state not in eligible)
                 or request.awaiting_quotation_decision
-                or rid in ambiguous
-                or rid not in seen_origin
+                or (not historical and rid in ambiguous)
+                or (not historical and rid not in seen_origin)
                 or rid not in originals
                 or (revision and self._reply_checks.get(rid) == revision)
             ):
                 continue
             stored = self._working.get_request(rid)
-            if stored is None or stored.state not in eligible or stored.failure_notice_sent_at:
+            if stored is None or (
+                not historical and (stored.state not in eligible or stored.failure_notice_sent_at)
+            ):
                 continue
             try:
-                thread_id = source.enquiry_thread(originals[rid])
+                thread_id = detected[rid] if historical else source.enquiry_thread(originals[rid])
                 matched = thread_id and source.find_sent_reply_in_thread(
                     thread_id,
                     0.0,
+                    before_timestamp=request.resolved_at.timestamp()
+                    if historical and request.resolved_at
+                    else None,
                     original=originals[rid],
                     client=request.client_address,
                     request_id=rid,
@@ -1406,12 +1423,18 @@ class LiveSession:
             except TranslogError as exc:
                 self.last_poll_error = type(exc).__name__
                 return
-            if matched:
+            if historical and matched is not None and thread_id:
+                updated = stored.model_copy(update={"final_reply_text": matched})
+                self._durable.save_request(updated)
+                self._working.save_request(updated)
+                request.final_reply_text = matched
+            elif matched is not None and thread_id:
                 self._resolve(
                     rid,
                     by="Gmail",
                     note="Resolved: manual reply detected in Gmail",
                     thread_id=thread_id,
+                    reply_text=matched,
                 )
             elif revision:
                 self._reply_checks[rid] = revision
@@ -1421,7 +1444,13 @@ class LiveSession:
         return self._resolve(request_id, by=by, note=note)
 
     def _resolve(
-        self, request_id: str, *, by: str, note: str, thread_id: str | None = None
+        self,
+        request_id: str,
+        *,
+        by: str,
+        note: str,
+        thread_id: str | None = None,
+        reply_text: str | None = None,
     ) -> LiveRequest:
         from translog_quote.pipeline.audit import AuditEvent, AuditEventType
         from translog_quote.pipeline.state_machine import StateMachine
@@ -1457,6 +1486,7 @@ class LiveSession:
                     "resolved_by": who,
                     "resolved_at": now,
                     "resolution_note": text,
+                    "final_reply_text": reply_text if thread_id else stored.final_reply_text,
                     # Resolving IS settling: the same instant starts the History window.
                     "settled_at": now,
                 }
@@ -1472,6 +1502,7 @@ class LiveSession:
         request.awaiting_goods_type = False
         request.resolved_by = who
         request.resolved_at = now
+        request.final_reply_text = reply_text if thread_id else stored.final_reply_text
         request.resolution_note = text
         request.settled_at = now
         self.audit.record(
@@ -1559,6 +1590,8 @@ class LiveSession:
             )
         )
         request.last_manual_email = fingerprint
+        self._remember_final_reply(request, body_text)
+        bootstrap.commit_request(self._working, self._durable, request_id)
         self.audit.record(
             AuditEvent(
                 request_id=request_id,
@@ -2576,18 +2609,24 @@ class LiveSession:
                 request.request_id,
             )
             return
-        self._sink.send(
-            no_rates_message(
-                request.record,
-                reference=request.request_id,
-                to_address=request.client_address,
-                in_reply_to=request.last_message_id,
-            )
+        notice = no_rates_message(
+            request.record,
+            reference=request.request_id,
+            to_address=request.client_address,
+            in_reply_to=request.last_message_id,
         )
+        self._sink.send(notice)
+        self._remember_final_reply(request, notice.body_text)
         request.final_reply_sent = True
         request.state = RequestState.CLOSED_NO_RATES
         self._emit_no_rates_notice(request.request_id)
         self._persist_closed_no_rates(request.request_id)
+
+    def _remember_final_reply(self, request: LiveRequest, body: str) -> None:
+        request.final_reply_text = body
+        stored = self._working.get_request(request.request_id)
+        if stored is not None:
+            self._working.save_request(stored.model_copy(update={"final_reply_text": body}))
 
     def _emit_no_rates_notice(self, request_id: str) -> None:
         """Record that a "no eligible rate" notice was sent to the client."""
@@ -3153,6 +3192,7 @@ class LiveSession:
             manual_review_notes=stored.manual_review_notes,
             resolved_by=stored.resolved_by,
             resolved_at=stored.resolved_at,
+            final_reply_text=stored.final_reply_text,
             resolution_note=stored.resolution_note,
             # The client's speed-or-price wording survives the restart, so the
             # re-derived approval card recommends the same option as before.

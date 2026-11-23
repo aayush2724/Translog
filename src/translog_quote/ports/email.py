@@ -43,11 +43,12 @@ class SentReplySource(EmailSource, Protocol):
         thread_id: str,
         after_timestamp: float,
         *,
+        before_timestamp: float | None = None,
         original: str,
         client: str,
         request_id: str,
         threads: tuple[Thread, ...],
-    ) -> bool: ...
+    ) -> str | None: ...
 
 
 class EmailSink(Protocol):

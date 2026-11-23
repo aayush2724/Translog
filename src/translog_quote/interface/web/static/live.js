@@ -541,7 +541,8 @@ function renderDashboard() {
      when somebody asks about an old one. It searches itself the first time and
      again whenever the desk's totals move, which is when something ended. */
   const archive = archivePanel();
-  const countsKey = snap.counts ? JSON.stringify(snap.counts) : null;
+  const countsKey = snap.counts ? JSON.stringify([snap.counts,
+    (snap.history || []).map((r) => [r.request_id, r.has_final_reply])]) : null;
   const unanswered = ui.archive.total === null && !ui.archive.error;
   if (unanswered || countsKey !== ui.archive.countsKey) {
     ui.archive.countsKey = countsKey;
@@ -1097,6 +1098,10 @@ function requestCard(request, archived) {
             window.scrollTo(0, 0);
             refresh(true);
           }))),
+      request.final_reply_text === "" ? el("p", { class: "muted small" },
+        "Final reply has no readable message text.") : null,
+      request.final_reply_text ? el("div", { class: "completed-reply" },
+        el("h3", null, "Final reply to client"), el("p", null, request.final_reply_text)) : null,
       nextStepLine(request),
       request.waiting_replies
         ? el("p", { class: "waiting-note" },

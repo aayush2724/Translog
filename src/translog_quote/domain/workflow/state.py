@@ -210,6 +210,7 @@ class QuotationRequest(BaseModel):
     settled it, when, and why after a restart. ``None`` until resolved, so a
     request written before these fields existed loads unchanged."""
     resolved_at: datetime | None = None
+    final_reply_text: str | None = None
     resolution_note: str | None = None
 
     rate_preference: RatePreference | None = None

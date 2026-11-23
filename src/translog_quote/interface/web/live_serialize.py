@@ -853,7 +853,7 @@ def add_to_desk_counts(
     stages and every bifurcation add up to ``received``. Load is counted for sea
     only. Called for every request the desk holds, not just those still listed,
     so a settled request does not drop out of "quoted" when it leaves History."""
-    if not request.looks_like_an_enquiry:
+    if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
         return
     profile = shipment_profile(request, sea_markers)
     counts["received"] += 1  # type: ignore[operator]
@@ -1053,7 +1053,7 @@ def archive(
         for request in sess.requests.values():
             if not sess.operations_mode and not sess.in_demonstration(request.request_id):
                 continue
-            if not request.looks_like_an_enquiry:
+            if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
                 continue
             outcome = outcome_of(request)[0]
             profile = shipment_profile(request, markers[account])
@@ -1069,7 +1069,8 @@ def archive(
                 continue
             if text and text not in _haystack(request, account, handled_by):
                 continue
-            found.append((seen, account, sess, request))
+            sort_at = (_settled_at(request) or seen) if query.stage == "completed" else seen
+            found.append((sort_at, account, sess, request))
             per_outcome[outcome] += 1
     found.sort(key=lambda item: item[0] or _OLDEST_ACTIVITY, reverse=True)
     page = found[query.offset : query.offset + query.limit]
@@ -1088,6 +1089,8 @@ def archive(
         # Opening a settled row needs the archived flag: past its History
         # window the ordinary snapshot has no card for it.
         row["archived"] = request.is_settled or request.history
+        if row["archived"]:
+            row["final_reply_text"] = request.final_reply_text
         rows.append(row)
     return {
         "total": len(found),
@@ -1131,7 +1134,7 @@ def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
     for account_id, sess in owners:
         handled = handled_by_request(sess.audit.events)
         for request in sess.requests.values():
-            if not request.looks_like_an_enquiry:
+            if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
                 continue
             rows.append(
                 {
@@ -1401,6 +1404,7 @@ def request_summary(
         # age the operations healthcheck can measure staleness against.
         "first_seen_at": _first_seen_at(session, request, first_seen),
         "status": status_json(request),
+        "has_final_reply": request.is_settled and request.final_reply_text is not None,
         "stage": stage_of(request),
         # The desk-totals bucket (pending/quoted/closed) this request counts in,
         # so a click on a totals tile filters the list by exactly what the tile

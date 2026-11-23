@@ -871,6 +871,7 @@ def test_manual_sent_reply_requires_client_parent_and_later_arrival(
     reply = {"To": "client@example.com", "In-Reply-To": parent, "Message-ID": "<reply>", **extra}
     source, _ = source_over(
         {
+            "messages/18f0a1b2c3d4e5f6": message(),
             "threads/t": {
                 "messages": [
                     message(internal_date="1000"),
@@ -890,5 +891,5 @@ def test_manual_sent_reply_requires_client_parent_and_later_arrival(
             request_id="R",
             threads=(Thread(request_id="R", message_ids=(parent,)),),
         )
-        is expected
+        == ("500 kg general cargo, BOM to JFK, 2 pcs." if expected else None)
     )
