@@ -38,6 +38,7 @@ from translog_quote.interface.web.serialize import (
     validation_json,
 )
 from translog_quote.pipeline.audit import AuditEventType
+from translog_quote.pipeline.inbound import is_shipment_status
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -1051,6 +1052,8 @@ def archive(
     for account, sess in owners:
         first_seen = first_seen_of[account]
         for request in sess.requests.values():
+            if is_shipment_status(request.subject):
+                continue
             if not sess.operations_mode and not sess.in_demonstration(request.request_id):
                 continue
             if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
@@ -1678,6 +1681,7 @@ def snapshot(
         followed = list(session.requests.values())
     else:
         followed = [r for r in session.requests.values() if session.in_demonstration(r.request_id)]
+    followed = [r for r in followed if not is_shipment_status(r.subject)]
     # Two groups only: Active (anything still in play, any age) and History
     # (terminal/completed — a quotation sent, a decline, a no-rates close, or a
     # request restored from the store already terminal). A live-settled request
@@ -1832,6 +1836,8 @@ def _multi_snapshot(
         else:
             followed = [r for r in sess.requests.values() if sess.in_demonstration(r.request_id)]
         for request in followed:
+            if is_shipment_status(request.subject):
+                continue
             base = base_request_id(request.request_id)
             if base not in counted_base_ids:
                 counted_base_ids.add(base)

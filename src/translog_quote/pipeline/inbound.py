@@ -18,6 +18,7 @@ which a message the policy could not place reaches a shipment record.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -62,6 +63,11 @@ class RoutedMessage:
     @property
     def was_refused(self) -> bool:
         return self.outcome is None
+
+
+def is_shipment_status(subject: str) -> bool:
+    """Recognize the carrier's status alerts, not ordinary rate enquiries."""
+    return bool(re.match(r"^\s*status\s+notification\s+for\b", subject, re.IGNORECASE))
 
 
 class InboundRouter:
@@ -112,7 +118,7 @@ class InboundRouter:
         # a receipt — creates no request, runs no extraction, writes no audit; it
         # is only recorded as *seen* so it is never re-examined. Replies are
         # exempt: a reply always belongs to a known thread and must continue.
-        if not is_reply and _is_automated_sender(email):
+        if not is_reply and (_is_automated_sender(email) or is_shipment_status(email.subject)):
             request_id = self._new_request_id(email)
             self._record(request_id, email.message_id)
             return RoutedMessage(
@@ -120,7 +126,7 @@ class InboundRouter:
                 is_reply=False,
                 needs_manual_review=False,
                 ignored=True,
-                reason="Ignored: automated/bulk sender, not a quotation enquiry.",
+                reason="Ignored: automated mail or shipment status notification.",
             )
 
         request_id = self._new_request_id(email) if isinstance(decision, NewRequest) else decision
