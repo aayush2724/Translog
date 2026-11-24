@@ -910,11 +910,18 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   color: var(--wc-ink);
 }
 .archive-count { background: #5f6b7d; }
-.archive-controls {
+.request-search {
+  margin: 0 0 1rem;
+}
+.request-search-label {
+  display: block;
+  margin-bottom: 0.35rem;
+  font-weight: 650;
+}
+.request-search-controls {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1.2fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 0.6rem;
-  margin: 0 0 0.8rem;
 }
 .archive-search,
 .archive-select {
@@ -926,6 +933,7 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   min-width: 0;
 }
 .archive-results { display: grid; gap: 1rem; }
+.archive-select { max-width: 100%; margin-bottom: 0.5rem; }
 .outcome-count {
   display: inline-flex;
   align-items: center;
@@ -940,7 +948,8 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   letter-spacing: 0;
 }
 @media (max-width: 720px) {
-  .archive-controls { grid-template-columns: 1fr; }
+  .request-search-controls { grid-template-columns: 1fr 1fr; }
+  .request-search-controls .archive-search { grid-column: 1 / -1; }
 }
 
 /* --- the filter bar ------------------------------------------------------ */

@@ -531,9 +531,7 @@ function renderDashboard() {
   /* The desk's totals and their bifurcation, over every enquiry the desk holds
      (not only the ones listed below). Null on an older server or an empty desk. */
   const totals = deskCounts(snap.counts);
-  /* The bar every list below answers to: a search, a period for Completed, and
-     one row per bifurcation value, outcome and handler, each with its all-time
-     count. Null, like the totals, on an older server without counts. */
+  /* The filters apply to both lists, with a received period for Completed. */
   const bar = filterBar(snap.counts);
 
   /* Every request the desk has ever held, grouped by how it ended, filtered by
@@ -580,7 +578,9 @@ function renderDashboard() {
         : null),
     ...body);
 
-  holder.replaceChildren(...[automation, mailboxDown, totals, bar, pendingSection, archive].filter(Boolean));
+  holder.replaceChildren(...[
+    automation, mailboxDown, requestSearch(), totals, bar, pendingSection, archive,
+  ].filter(Boolean));
 }
 
 /* ------------------------------------------------------------- filter bar */
@@ -668,23 +668,17 @@ function facetGroup(title, group, pairs, counts) {
       : null);
 }
 
-function filterBar(counts) {
-  if (!counts) return null;
+function requestSearch() {
   const a = ui.archive;
   const search = el("input", {
-    class: "archive-search", type: "search", value: a.text,
-    placeholder: "Reference, client email, subject, place or who handled it",
+    id: "request-search", class: "archive-search", type: "search", value: a.text,
+    placeholder: "Request reference, client email, subject or location",
     "aria-label": "Search requests",
     onFocus: () => { ui.editing = true; },
     onBlur: () => { ui.editing = false; },
     onInput: (event) => { a.text = event.target.value; },
     onKeydown: (event) => { if (event.key === "Enter") { a.query = a.text; applyFilter(); } },
   });
-  const period = el("select", {
-    class: "archive-select", "aria-label": "Period",
-    onChange: (event) => { a.period = event.target.value; loadArchive(1); },
-  }, ...ARCHIVE_PERIODS.map(([value, label]) =>
-    el("option", { value, selected: value === a.period ? "" : null }, label)));
   const go = button("Search", "primary", () => { a.query = a.text; applyFilter(); });
   const clear = isFiltering()
     ? button("Clear filters", "secondary", () => {
@@ -694,6 +688,19 @@ function filterBar(counts) {
         applyFilter();
       })
     : null;
+  return el("section", { class: "request-search", role: "search", "aria-label": "Quotation requests" },
+    el("label", { for: "request-search", class: "request-search-label" }, "Search requests"),
+    el("div", { class: "request-search-controls" }, search, go, clear));
+}
+
+function filterBar(counts) {
+  if (!counts) return null;
+  const a = ui.archive;
+  const period = el("select", {
+    class: "archive-select", "aria-label": "Completed request period",
+    onChange: (event) => { a.period = event.target.value; loadArchive(1); },
+  }, ...ARCHIVE_PERIODS.map(([value, label]) =>
+    el("option", { value, selected: value === a.period ? "" : null }, label)));
   const labels = counts.outcome_labels || {};
   const outcomePairs = Object.keys(labels).map((key) => [key, labels[key]]);
   /* One row per person who has handled an enquiry, by the name they signed
@@ -703,7 +710,7 @@ function filterBar(counts) {
     ? facetGroup("Handled by", "handler", handlers, counts.handler)
     : null;
   return el("section", { class: "filter-bar", "aria-label": "Filters" },
-    el("div", { class: "archive-controls" }, search, period, go, clear),
+    period,
     el("div", { class: "facets" },
       facetGroup("Import / Export", "direction", DIRECTION_FACETS, counts.direction),
       facetGroup("Sea / Air", "mode", MODE_FACETS, counts.mode),

@@ -2297,6 +2297,9 @@ check("the Pending band is the boxed panel, with its count and the decisions it 
   eq(Boolean(band), true, "Pending is its own band");
   eq(activeCount(holder), "2", "the count is a pill on the heading");
   eq(/1 waiting on you/.test(band.textContent), true, "the decisions owed are counted");
+  const searchBar = holder.find((n) => n.attrs.role === "search");
+  eq(holder.children.indexOf(searchBar) >= 0 && holder.children.indexOf(searchBar) < holder.children.indexOf(band),
+    true, "request search appears above the list even without counts");
   const archive = holder.find((n) => n.className === "archive-band");
   eq(holder.children.indexOf(archive) > holder.children.indexOf(band), true, "Completed sits below Pending");
 });
@@ -2498,12 +2501,18 @@ check("every pending request sits in exactly one of three groups, all three alwa
   eq(/Waiting for new enquiry/.test(empty.textContent), true, "an empty desk keeps the band, with the empty state inside it");
 });
 
-checkAsync("an Enter search does not hold the automatic refresh, and the Completed count follows the search", async () => {
+checkAsync("searching by request reference filters both lists and releases automatic refresh", async () => {
   let total = 5;
-  const t = load((url) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
-    total, offset: 0, limit: 25, groups: [{ key: "quotation_sent", label: "Quotation sent", total }], items: [] }) }),
+  let searchUrl;
+  const t = load((url) => {
+    searchUrl = url;
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      total, offset: 0, limit: 25, groups: [{ key: "quotation_sent", label: "Quotation sent", total }], items: [] }) });
+  },
   { archive: true });
-  t.ui.snap = snapshotWith([request()], { active: true, following: 1 });
+  t.ui.snap = snapshotWith(
+    [request({ request_id: "R-FIND" }), request({ request_id: "R-OTHER" })],
+    { active: true, following: 2 });
   t.ui.snap.counts = totals();
   t.renderDashboard();
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2513,11 +2522,14 @@ checkAsync("an Enter search does not hold the automatic refresh, and the Complet
   search.fire("focus");
   eq(t.ui.editing, true, "typing holds the refresh");
   total = 2;
-  search.fire("input", { target: { value: "x" } });
+  search.fire("input", { target: { value: "r-find" } });
   search.fire("keydown", { key: "Enter" });
   eq(t.ui.editing, false, "Enter releases it: the rebuilt box can never blur");
   await new Promise((resolve) => setTimeout(resolve, 0));
   holder = t.holderFor("dashboard-list");
+  const pending = holder.find((n) => n.className === "active-band");
+  eq(/R-FIND/.test(pending.textContent) && !/R-OTHER/.test(pending.textContent), true, "only the matching request remains");
+  eq(new URLSearchParams(searchUrl.split("?")[1]).get("q"), "r-find", "Completed receives the same search");
   eq(holder.find((n) => n.className === "active-count archive-count").textContent, "2", "the heading follows the new search");
 });
 
