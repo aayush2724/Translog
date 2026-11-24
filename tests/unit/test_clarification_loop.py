@@ -50,10 +50,14 @@ class ScriptedExtractor:
         self._results = list(results)
         self.calls: list[str] = []
         self.asked: list[tuple[str, ...]] = []
+        self.subjects: list[str | None] = []
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
+    def extract_shipment(
+        self, text: str, *, asked_about: tuple[str, ...] = (), subject: str | None = None
+    ) -> ExtractionResult:
         self.calls.append(text)
         self.asked.append(asked_about)
+        self.subjects.append(subject)
         return self._results.pop(0)
 
     def read_client_intent(self, text: str):  # type: ignore[no-untyped-def]
@@ -215,6 +219,26 @@ def test_d_only_the_reply_text_is_extracted() -> None:
     wf.handle(REQ, email("second message", n=2))
 
     assert extractor.calls == ["first message", "second message"]
+
+
+def test_d_the_subject_is_read_on_first_contact_but_not_on_a_reply() -> None:
+    """First contact extracts the subject alongside the body, where shipment
+    details are often stated ("Quote DEL->AMS 400kg"). A reply extracts its own
+    text alone — the subject there is only a stale "Re:" echo, and the reply must
+    answer the question asked."""
+    wf, _ = workflow(
+        complete(pcs=ExtractedValue[int].not_stated()),
+        ExtractionResult(pcs=ExtractedValue[int].stated(15)),
+    )
+    extractor = wf._extractor  # type: ignore[attr-defined]
+
+    wf.handle(REQ, email("first message", n=1))
+    approve(wf)
+    wf.handle(REQ, email("15 pieces", n=2))
+
+    # The `email` helper's subject is "Rate request"; it rides along on first
+    # contact only, and is None on the reply.
+    assert extractor.subjects == ["Rate request", None]
 
 
 # --- E. Reply resolves only some -> second clarification ----------------------
@@ -564,9 +588,7 @@ def test_reply_after_the_cap_still_unresolved_is_handed_over_with_a_reason() -> 
     assert len(sink.sent) == 2, "no further asking after the cap"
     assert third.escalation_notes, "abandoned hand-over must carry a reason"
     assert FieldName.PCS.value in " ".join(third.escalation_notes)
-    escalated = [
-        e for e in audit.events if e.event is AuditEventType.MANUAL_REVIEW_ESCALATED
-    ]
+    escalated = [e for e in audit.events if e.event is AuditEventType.MANUAL_REVIEW_ESCALATED]
     assert escalated, "an escalation event must be recorded"
     assert escalated[-1].detail.get("reason") == "clarification_budget_exhausted"
 
@@ -918,9 +940,7 @@ def test_a_further_non_answer_inside_the_window_sends_no_second_reminder() -> No
     """Repeated non-answer must not send unlimited reminders."""
     initial = complete(pcs=ExtractedValue[int].not_stated())
     clock = _AdvancingClock()
-    wf, sink, _ = _followup_workflow(
-        initial, ExtractionResult(), ExtractionResult(), clock=clock
-    )
+    wf, sink, _ = _followup_workflow(initial, ExtractionResult(), ExtractionResult(), clock=clock)
     _drive_to_non_answer(wf, sink)
     assert len(sink.sent) == 2
 
@@ -938,9 +958,7 @@ def test_the_window_lapses_to_manual_review_via_the_sweep() -> None:
     initial = complete(pcs=ExtractedValue[int].not_stated())
     clock = _AdvancingClock()
     audit = _RecordingAudit()
-    wf, sink, store = _followup_workflow(
-        initial, ExtractionResult(), clock=clock, audit=audit
-    )
+    wf, sink, store = _followup_workflow(initial, ExtractionResult(), clock=clock, audit=audit)
     _drive_to_non_answer(wf, sink)
 
     assert wf.sweep_followup_deadlines() == (), "not yet expired"
@@ -963,9 +981,7 @@ def test_a_non_answer_after_the_window_escalates_in_handle() -> None:
     the visible reason and no further reminder."""
     initial = complete(pcs=ExtractedValue[int].not_stated())
     clock = _AdvancingClock()
-    wf, sink, _ = _followup_workflow(
-        initial, ExtractionResult(), ExtractionResult(), clock=clock
-    )
+    wf, sink, _ = _followup_workflow(initial, ExtractionResult(), ExtractionResult(), clock=clock)
     _drive_to_non_answer(wf, sink)
 
     clock.advance(FOLLOWUP_WINDOW + timedelta(seconds=1))
@@ -982,9 +998,7 @@ def test_a_useful_reply_inside_the_window_proceeds_and_sends_no_reminder() -> No
     initial = complete(pcs=ExtractedValue[int].not_stated())
     good = ExtractionResult(pcs=ExtractedValue[int].stated(15))
     clock = _AdvancingClock()
-    wf, sink, store = _followup_workflow(
-        initial, ExtractionResult(), good, clock=clock
-    )
+    wf, sink, store = _followup_workflow(initial, ExtractionResult(), good, clock=clock)
     _drive_to_non_answer(wf, sink)
 
     clock.advance(timedelta(minutes=10))  # still inside the window
@@ -1039,7 +1053,9 @@ class _RaisingExtractor:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
+    def extract_shipment(
+        self, text: str, *, asked_about: tuple[str, ...] = (), subject: str | None = None
+    ) -> ExtractionResult:
         self.calls.append(text)
         raise ContractViolation("extracted pcs must be positive, got -5")
 

@@ -127,8 +127,7 @@ FOLLOWUP_WINDOW = timedelta(minutes=30)
 #: Deterministic, like every other hand-over note: the model reported nothing, so
 #: there is nothing of its to quote.
 FOLLOWUP_WINDOW_EXPIRED_NOTE = (
-    "Client did not provide the required shipment details within the 30-minute "
-    "response window."
+    "Client did not provide the required shipment details within the 30-minute response window."
 )
 
 #: The single follow-up sent after a non-answer. Fixed wording — customer-facing
@@ -306,11 +305,19 @@ class ClarificationWorkflow:
                 if existing is not None and state is RequestState.CLARIFICATION_SENT
                 else ()
             )
-            extraction = (
-                self._extractor.extract_shipment(email.body_text, asked_about=asked)
-                if asked
-                else self._extractor.extract_shipment(email.body_text)
-            )
+            # On first contact the subject often carries shipment details
+            # ("Quote DEL->AMS 400kg"), so it is read alongside the body. On a
+            # reply the subject is only a stale "Re:" echo of what first contact
+            # already yielded, and the reply's own text must answer the question
+            # asked — so the body stands alone there, unchanged.
+            if existing is None:
+                extraction = self._extractor.extract_shipment(
+                    email.body_text, subject=email.subject
+                )
+            elif asked:
+                extraction = self._extractor.extract_shipment(email.body_text, asked_about=asked)
+            else:
+                extraction = self._extractor.extract_shipment(email.body_text)
         except (TransientFailure, PermanentFailure) as exc:
             # The provider could not answer for this message: a timeout, an
             # outage, a rejected or exhausted key (HTTP 402). Translated into
@@ -848,9 +855,7 @@ class ClarificationWorkflow:
         clarification = compose_clarification(request_id, UnresolvedAnalysis(unresolved=fields))
         assert clarification is not None  # unresolved is non-empty
 
-        cleared = stored.record.model_copy(
-            update={place.field.value: None for place in unresolved}
-        )
+        cleared = stored.record.model_copy(update={place.field.value: None for place in unresolved})
         state = self._advance(request_id, stored.state, RequestState.NEEDS_INFO)
         self._store.save_request(stored.model_copy(update={"state": state, "record": cleared}))
 
@@ -987,9 +992,7 @@ class ClarificationWorkflow:
         held = self._pending.get(request_id)
         return held.message if held else None
 
-    def approve_clarification(
-        self, request_id: str, *, by: str, body_text: str = ""
-    ) -> Approved:
+    def approve_clarification(self, request_id: str, *, by: str, body_text: str = "") -> Approved:
         """A person approved the draft. The only path out of NEEDS_INFO that
         sends anything (the other, ``close_clarification``, sends nothing).
 

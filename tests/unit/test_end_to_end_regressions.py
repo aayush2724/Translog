@@ -609,7 +609,9 @@ class _KeyedExtractor:
         self._by_body = by_body
         self.calls: list[str] = []
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
+    def extract_shipment(
+        self, text: str, *, asked_about: tuple[str, ...] = (), subject: str | None = None
+    ) -> ExtractionResult:
         self.calls.append(text)
         return self._by_body[text]
 

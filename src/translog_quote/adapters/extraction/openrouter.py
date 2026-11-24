@@ -90,8 +90,14 @@ class OpenRouterExtractionAdapter:
         if callable(closer):
             closer()
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
-        payload = self._build_payload(with_reply_context(asked_about, text))
+    def extract_shipment(
+        self,
+        text: str,
+        *,
+        asked_about: tuple[str, ...] = (),
+        subject: str | None = None,
+    ) -> ExtractionResult:
+        payload = self._build_payload(with_reply_context(asked_about, text), subject=subject)
         body = self._transport.post_chat_completion(payload)
         try:
             content = self._content_of(body)
@@ -119,7 +125,7 @@ class OpenRouterExtractionAdapter:
 
     # ------------------------------------------------------------- request --
 
-    def _build_payload(self, email_body: str) -> dict[str, Any]:
+    def _build_payload(self, email_body: str, *, subject: str | None = None) -> dict[str, Any]:
         """Assemble the request. The email never leaves its own user turn.
 
         `build_extraction_messages` (Phase 4) returns the instructions as system
@@ -130,7 +136,7 @@ class OpenRouterExtractionAdapter:
         """
         messages = [
             {"role": role, "content": content}
-            for role, content in build_extraction_messages(email_body)
+            for role, content in build_extraction_messages(email_body, subject)
         ]
 
         payload: dict[str, Any] = {
@@ -234,9 +240,7 @@ class OpenRouterExtractionAdapter:
         except ContractViolation:
             raise
         except Exception as exc:  # noqa: BLE001 - malformed model output stays inside the extraction contract
-            raise ContractViolation(
-                f"Model output could not be normalised: {exc}"
-            ) from exc
+            raise ContractViolation(f"Model output could not be normalised: {exc}") from exc
         _flag_ambiguous_day_month(payload)
         _flag_weekday_mismatch(payload)
         _mark_impossible_values_invalid(payload)
@@ -258,9 +262,15 @@ class OpenRouterExtractionAdapter:
             {
                 f: getattr(_fields, f)
                 for f in (
-                    "pcs", "weight_kg", "dimensions_in",
-                    "origin", "destination", "ship_date",
-                    "commodity", "cargo_type", "is_chemical",
+                    "pcs",
+                    "weight_kg",
+                    "dimensions_in",
+                    "origin",
+                    "destination",
+                    "ship_date",
+                    "commodity",
+                    "cargo_type",
+                    "is_chemical",
                     "delivery_type",
                 )
                 if getattr(_fields, f) is not None

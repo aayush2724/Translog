@@ -79,7 +79,7 @@ class _ScriptedExtractor:
         self.asked: list[tuple[str, ...]] = []
 
     def extract_shipment(
-        self, _text: str, *, asked_about: tuple[str, ...] = ()
+        self, _text: str, *, asked_about: tuple[str, ...] = (), subject: str | None = None
     ) -> ExtractionResult:
         self.asked.append(asked_about)
         return self._results.pop(0)
