@@ -69,10 +69,6 @@ const ui = {
      by the Pending band and the Completed panel, so a click on Import shows
      the import requests in both, segregated as pending and completed. */
   filter: { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null },
-  /* Admin "Handled by" column: a person whose Pending number was clicked. Shows
-     an in-progress notice instead of a list (pending isn't actioned from here);
-     mutually exclusive with a handler filter (clicking a Done number). */
-  handlerPending: null,
   /* Which facet columns show their zero rows too. */
   facetsOpen: {},
   archive: {
@@ -536,10 +532,8 @@ function renderDashboard() {
   /* The desk's totals and their bifurcation, over every enquiry the desk holds
      (not only the ones listed below). Null on an older server or an empty desk. */
   const totals = deskCounts(snap.counts);
-  /* The filters apply to both lists, with a received period for Completed. For
-     an admin the "Handled by" column carries the all-mailbox completed/pending
-     breakdown instead of the own-slot filter facet. */
-  const bar = filterBar(snap.counts, snap.is_admin ? snap.admin_summary : null);
+  /* The filters apply to both lists, with a received period for Completed. */
+  const bar = filterBar(snap.counts);
 
   /* Every request the desk has ever held, grouped by how it ended, filtered by
      the same bar. Always on the page, an empty desk included: that is exactly
@@ -585,11 +579,8 @@ function renderDashboard() {
         : null),
     ...body);
 
-  /* Admin only: the in-progress notice when a Pending number was clicked. */
-  const pendingNotice = adminPendingNotice(snap);
-
   holder.replaceChildren(...[
-    automation, mailboxDown, requestSearch(), totals, bar, pendingNotice, pendingSection, archive,
+    automation, mailboxDown, requestSearch(), totals, bar, pendingSection, archive,
   ].filter(Boolean));
 }
 
@@ -610,7 +601,7 @@ const LOAD_FACETS = [["lcl", "LCL"], ["fcl", "FCL"], ["undetermined", "Not state
 
 function isFiltering() {
   const f = ui.filter;
-  return Boolean(f.bucket || f.direction || f.mode || f.load || f.outcome || f.handler || ui.handlerPending || ui.archive.query.trim());
+  return Boolean(f.bucket || f.direction || f.mode || f.load || f.outcome || f.handler || ui.archive.query.trim());
 }
 
 /* The same fields the server searches (live_serialize._haystack), so one word
@@ -693,7 +684,6 @@ function requestSearch() {
   const clear = isFiltering()
     ? button("Clear filters", "secondary", () => {
         ui.filter = { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null };
-        ui.handlerPending = null;
         a.text = "";
         a.query = "";
         applyFilter();
@@ -704,7 +694,7 @@ function requestSearch() {
     el("div", { class: "request-search-controls" }, search, go, clear));
 }
 
-function filterBar(counts, adminHandlers) {
+function filterBar(counts) {
   if (!counts) return null;
   const a = ui.archive;
   const period = el("select", {
@@ -717,11 +707,9 @@ function filterBar(counts, adminHandlers) {
   /* One row per person who has handled an enquiry, by the name they signed
      with, so the owner reads the workload and can filter to one person. */
   const handlers = Object.keys(counts.handler || {}).sort().map((name) => [name, name]);
-  /* An admin sees the all-mailbox Completed/Pending breakdown here instead of
-     the own-slot handler filter; a normal operator keeps the filter facet. */
-  const handlerGroup = adminHandlers
-    ? adminHandlerFacet(adminHandlers)
-    : (handlers.length ? facetGroup("Handled by", "handler", handlers, counts.handler) : null);
+  const handlerGroup = handlers.length
+    ? facetGroup("Handled by", "handler", handlers, counts.handler)
+    : null;
   return el("section", { class: "filter-bar", "aria-label": "Filters" },
     period,
     el("div", { class: "facets" },
@@ -952,102 +940,6 @@ function deskCounts(counts) {
     el("p", { class: "muted small count-note" },
       "Received = Pending + Quotes sent + Closed, over every enquiry the desk has ever held. "
       + "Select a tile to filter the lists."));
-}
-
-/* Admin-only: the "Handled by" filter column, rebuilt as a per-person
-   Completed/Pending breakdown pooled across EVERY mailbox. The two numbers are
-   separate controls:
-   - Done filters both bands by that person and re-runs the all-mailbox Completed
-     search, so the admin sees that person's completed work across every mailbox.
-   - Pending shows an in-progress notice instead of a list — pending work is not
-     actioned from another mailbox here, so a count is all this view offers.
-   The counts are all-mailbox, so they can exceed the own-slot tiles. "Unassigned"
-   has no name to key on, so its numbers are display-only. ``__all__`` is the
-   totals row: its Done clears the filter, its Pending notices every mailbox. */
-const HANDLER_ALL = "__all__";
-
-function adminHandlerFacet(summary) {
-  if (!summary) return null;
-  const handlers = summary.handlers || [];
-  const totals = summary.totals || { completed: 0, pending: 0 };
-  const isUnassigned = (name) => name == null || name === "null";
-
-  const doneCell = (name, value, clickable) => {
-    if (!clickable) return el("span", { class: "facet-hb-done" }, String(value || 0));
-    const isAll = name === HANDLER_ALL;
-    const on = isAll ? (!ui.filter.handler && !ui.handlerPending) : ui.filter.handler === name;
-    return el("button", {
-      type: "button",
-      class: `facet-hb-num facet-hb-done${on ? " facet-hb-on" : ""}`,
-      title: isAll ? "Show all completed" : `Show ${name}'s completed`,
-      "aria-pressed": on ? "true" : "false",
-      onClick: () => {
-        ui.handlerPending = null;
-        ui.filter.handler = isAll ? null : (ui.filter.handler === name ? null : name);
-        applyFilter();
-      },
-    }, String(value || 0));
-  };
-
-  const pendCell = (name, value, clickable) => {
-    if (!clickable) return el("span", { class: "facet-hb-pend" }, String(value || 0));
-    const key = name === HANDLER_ALL ? HANDLER_ALL : name;
-    const on = ui.handlerPending === key;
-    return el("button", {
-      type: "button",
-      class: `facet-hb-num facet-hb-pend${on ? " facet-hb-on" : ""}`,
-      title: name === HANDLER_ALL ? "Pending across all mailboxes" : `${name}'s pending`,
-      "aria-pressed": on ? "true" : "false",
-      onClick: () => { ui.filter.handler = null; ui.handlerPending = on ? null : key; applyFilter(); },
-    }, String(value || 0));
-  };
-
-  const row = (name, done, pend, extraClass) => {
-    const clickable = !isUnassigned(name);
-    const label = name === HANDLER_ALL ? "All" : (isUnassigned(name) ? "Unassigned" : name);
-    const cls = `facet-hb-row${extraClass ? " " + extraClass : ""}${isUnassigned(name) ? " facet-hb-muted" : ""}`;
-    return el("div", { class: cls },
-      el("span", { class: "facet-hb-name" }, label),
-      doneCell(name, done, clickable),
-      pendCell(name, pend, clickable));
-  };
-
-  const body = handlers.length
-    ? [
-        ...handlers.map((h) => row(h.handler, h.completed, h.pending)),
-        row(HANDLER_ALL, totals.completed, totals.pending, "facet-hb-total"),
-      ]
-    : [el("p", { class: "muted small" }, "No handled requests yet.")];
-
-  return el("div", { class: "facet-group facet-group-hb", role: "group", "aria-label": "Handled by" },
-    el("h3", { class: "facet-title" }, "Handled by · all mailboxes"),
-    el("div", { class: "facet-hb-row facet-hb-head" },
-      el("span", { class: "facet-hb-name" }, ""),
-      el("span", { class: "facet-hb-done" }, "Done"),
-      el("span", { class: "facet-hb-pend" }, "Pending")),
-    ...body);
-}
-
-/* The notice shown when an admin clicks a Pending number: no list, just a line
-   that the work is in progress and will surface as Completed. ``null`` otherwise. */
-function adminPendingNotice(snap) {
-  if (!snap.is_admin || !ui.handlerPending || !snap.admin_summary) return null;
-  const name = ui.handlerPending;
-  let count;
-  let who;
-  if (name === HANDLER_ALL) {
-    count = (snap.admin_summary.totals || {}).pending || 0;
-    who = "All operators";
-  } else {
-    const entry = (snap.admin_summary.handlers || []).find((h) => h.handler === name);
-    count = entry ? entry.pending : 0;
-    who = name;
-  }
-  return el("section", { class: "hb-pending-notice", role: "status" },
-    el("span", { class: "hb-pending-text" },
-      el("strong", null, `${who}: ${count} pending`),
-      ` — still being worked across the mailboxes. They'll move to Completed here as each is finished.`),
-    button("Dismiss", "secondary", () => { ui.handlerPending = null; render(); }));
 }
 
 const DIRECTION_LABEL = { import: "Import", export: "Export", domestic: "Domestic" };

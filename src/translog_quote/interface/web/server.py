@@ -1120,10 +1120,6 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     show_handler=is_admin,
                     account_filter=slot,
                 )
-                # The admin's all-mailboxes oversight, computed on the same
-                # restored snapshot so it is present before the first poll too.
-                if is_admin:
-                    snap["admin_summary"] = live_serialize.admin_handlers_summary(frozen)
             else:
                 with self._demo.lock:
                     snap = live_serialize.snapshot(
@@ -1137,14 +1133,10 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                         # another mailbox's pending to action (which the 403 ownership
                         # guard would refuse anyway). An admin still sees who handled
                         # each of their own; the all-accounts oversight lives in the
-                        # cross-mailbox summary below, the archive, and the /admin console.
+                        # archive below and the /admin console's handlers report.
                         show_handler=is_admin,
                         account_filter=slot,
                     )
-                    # A display-only breakdown across every mailbox, for the admin's
-                    # desk — never fed into the own-slot tile filters or pending list.
-                    if is_admin:
-                        snap["admin_summary"] = live_serialize.admin_handlers_summary(live)
             snap["is_admin"] = is_admin
             self._send_json(snap)
             return

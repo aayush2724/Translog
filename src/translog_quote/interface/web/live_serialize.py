@@ -1125,12 +1125,6 @@ def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
 
     Returns every enquiry across all accounts, with the person who last acted
     on it. Used by /api/admin/handlers — not part of the per-user snapshot.
-
-    Also returns two aggregate summaries that use the same classification rules
-    as the desk tiles (stage_of / bucket_of):
-    - ``completed_by_handler``: handler name → number of completed requests.
-      Requests with no recorded handler appear under the key ``null``.
-    - ``pending_by_account``: account id → number of pending requests.
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
@@ -1140,15 +1134,11 @@ def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
     else:
         owners = [(None, session)]
     rows = []
-    completed_by_handler: dict[str | None, int] = {}
-    pending_by_account: dict[str | None, int] = {}
     for account_id, sess in owners:
         handled = handled_by_request(sess.audit.events)
         for request in sess.requests.values():
             if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
                 continue
-            stage = stage_of(request)
-            handler = handled.get(request.request_id)
             rows.append(
                 {
                     "request_id": request.request_id,
@@ -1156,67 +1146,11 @@ def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
                     "subject": request.subject,
                     "client": request.client_address,
                     "status": status_json(request)["label"],
-                    "handled_by": handler,
-                    "stage": stage,
+                    "handled_by": handled.get(request.request_id),
                 }
             )
-            if stage == "completed":
-                completed_by_handler[handler] = completed_by_handler.get(handler, 0) + 1
-            else:
-                pending_by_account[account_id] = pending_by_account.get(account_id, 0) + 1
     rows.sort(key=lambda r: str(r.get("request_id") or ""))
-    return {
-        "requests": rows,
-        "completed_by_handler": completed_by_handler,
-        "pending_by_account": pending_by_account,
-    }
-
-
-def admin_handlers_summary(session: LiveSession | MultiAccountSession) -> Json:
-    """Per-person completed/pending counts across every mailbox, for the admin desk.
-
-    A lean sibling of :func:`handlers_report`: it walks every enquiry in every
-    mailbox with the same ``stage_of`` rule the desk tiles use, but WITHOUT the
-    per-request rows or ``status_json`` — this rides on ``/api/live/state``,
-    which is polled on a cadence, so it must stay cheap.
-
-    One row per person, keyed by the last operator to act on a request
-    (:func:`handled_by_request`). A completed request counts in that person's
-    ``completed``; a pending one they have already touched (a clarification
-    approved, an escalation) counts in their ``pending``. A request nobody has
-    acted on has no handler and counts under ``None`` ("Unassigned"). ``totals``
-    sums both columns so a reader can check the breakdown adds up.
-
-    Attached to the snapshot only for an admin session; it is the all-mailboxes
-    oversight the admin's own-slot facet deliberately does not show.
-    """
-    from translog_quote.interface.web.multi_account_session import MultiAccountSession
-
-    owners: list[tuple[str | None, LiveSession]]
-    if isinstance(session, MultiAccountSession):
-        owners = sorted(session.sessions.items(), key=lambda kv: kv[0] or "")
-    else:
-        owners = [(None, session)]
-    completed: dict[str | None, int] = {}
-    pending: dict[str | None, int] = {}
-    for _account_id, sess in owners:
-        handled = handled_by_request(sess.audit.events)
-        for request in sess.requests.values():
-            if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
-                continue
-            handler = handled.get(request.request_id)
-            bucket = completed if stage_of(request) == "completed" else pending
-            bucket[handler] = bucket.get(handler, 0) + 1
-    names = set(completed) | set(pending)
-    ordered = sorted(names, key=lambda name: (name is None, (name or "").casefold()))
-    handlers = [
-        {"handler": name, "completed": completed.get(name, 0), "pending": pending.get(name, 0)}
-        for name in ordered
-    ]
-    return {
-        "handlers": handlers,
-        "totals": {"completed": sum(completed.values()), "pending": sum(pending.values())},
-    }
+    return {"requests": rows}
 
 
 def _paused_notice(session: LiveSession, request: LiveRequest) -> str | None:
