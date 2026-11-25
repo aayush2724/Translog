@@ -458,6 +458,7 @@ function renderLiveIndicator() {
   }
   const poll = ui.snap.poll || {};
   const failing = Boolean(poll.error);
+  const syncing = poll.last_checked_at === null;
   /* A revoked mailbox grant is not "reconnecting": it stays down until someone
      re-authorises it, so the label says so and names the mailbox. */
   const problems = poll.mailbox_problems || [];
@@ -465,7 +466,7 @@ function renderLiveIndicator() {
   const named = (list) => list.map((p) => p.address || p.account || "a mailbox").join(", ");
   indicator.className = failing ? "live live-stalled" : "live";
   document.getElementById("live-label").textContent =
-    revoked.length ? "Mailbox down" : failing ? "Reconnecting" : "Live";
+    revoked.length ? "Mailbox down" : failing ? "Reconnecting" : syncing ? "Syncing mail" : "Live";
   const checked = fmtStamp(poll.last_checked_at);
   indicator.setAttribute(
     "title",
@@ -475,7 +476,7 @@ function renderLiveIndicator() {
       ? `${problems.length ? named(problems) : "The mailbox"} could not be reached on the last attempt. Retrying automatically.`
       : checked
         ? `Mailbox last checked ${checked}`
-        : "Watching the mailbox"
+        : syncing ? "Showing saved requests while the mailbox syncs" : "Watching the mailbox"
   );
 }
 

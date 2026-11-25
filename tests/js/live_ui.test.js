@@ -571,6 +571,11 @@ check("the live indicator is the only status, and it tracks the poll", () => {
      did not. A poll that has started failing must not read as a quiet day. */
   const t = load();
   t.ui.snap = snapshotWith([request({})], { active: true, following: 1 });
+  const checked = t.ui.snap.poll.last_checked_at;
+  t.ui.snap.poll.last_checked_at = null;
+  t.renderDashboard();
+  eq(t.holderFor("live-label").textContent, "Syncing mail", "saved requests can appear before the first poll");
+  t.ui.snap.poll.last_checked_at = checked;
   t.renderDashboard();
 
   eq(t.holderFor("live-label").textContent, "Live", "healthy");

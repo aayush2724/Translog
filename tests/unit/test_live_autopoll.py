@@ -584,6 +584,58 @@ def test_the_thread_starts_once_and_stops_cleanly(
 # --- L. the server updates its own state, with no request from the browser ------
 
 
+def test_dashboard_reads_restored_requests_while_first_poll_is_blocked(
+    settings: Settings, sink: CollectingEmailSink
+) -> None:
+    settings = settings.model_copy(
+        update={"demo": settings.demo.model_copy(update={
+            "startup_mode": "operations",
+            "operations_since": NOW - timedelta(minutes=1),
+        })}
+    )
+    first = LiveSession(
+        settings, source=StubSource(ENQUIRY), sink=sink,
+        extractor=ScriptedExtractor(ENQUIRY_EXTRACTION), clock=FixedClock(NOW),
+    )
+    first.poll()
+    first.approve_clarification(by=APPROVER)
+    request_id = next(iter(first.requests))
+    mailbox_entered = threading.Event()
+    release_mailbox = threading.Event()
+
+    class SlowMailbox:
+        def fetch_new(self, *, since: object = None) -> tuple[RawEmail, ...]:
+            mailbox_entered.set()
+            release_mailbox.wait(15)
+            return ()
+
+    restarted = LiveSession(
+        settings, source=SlowMailbox(), sink=sink,
+        extractor=ScriptedExtractor(), clock=FixedClock(NOW),
+    )
+    with DemoServer(
+        ("127.0.0.1", 0), settings, live_session=restarted, poll_interval_seconds=60
+    ) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert mailbox_entered.wait(5)
+            status, snapshot = call(server, "GET", "/api/live/state")
+            assert status == 200
+            assert snapshot["counts"]["received"] == 1
+            assert snapshot["poll"]["last_checked_at"] is None
+            assert snapshot["requests"][0]["request_id"] == request_id
+
+            status, archive = call(server, "GET", "/api/live/archive")
+            assert status == 200
+            assert archive["total"] == 1
+            assert restarted.last_poll_at is None, "both reads finish before Gmail returns"
+        finally:
+            release_mailbox.set()
+            server.shutdown()
+            thread.join()
+
+
 @pytest.fixture
 def polling_server(settings: Settings, sink: CollectingEmailSink) -> Iterator[DemoServer]:
     """A live server polling on its own, as the deployed one does."""

@@ -1108,13 +1108,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             is_admin = self._is_admin_session()
             slot = self._session_slot()
             poller = self._demo.poller
-            # Use the post-poll frozen copy when available so this read never
-            # blocks on the poll lock (which is held for ~30 s while Gmail I/O
-            # runs across all mailboxes).  The frozen copy is per-operator safe:
-            # account_filter and show_handler are applied fresh here, never
-            # cached.  For detail-view requests (selected != None) or before the
-            # first poll completes (frozen_session is None) fall back to the
-            # locked read.
+            # The poller publishes restored state before it starts mailbox I/O.
+            # Apply the operator's access scope to every read of that snapshot.
             selected = _selected(query)
             frozen = poller.frozen_session if poller is not None else None
             if frozen is not None:
@@ -1161,15 +1156,19 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 return
             is_admin = self._is_admin_session()
             slot = self._session_slot()
-            with self._demo.lock:
-                self._send_json(
-                    live_serialize.archive(
-                        live,
-                        asked,
-                        show_handler=is_admin,
-                        account_filter=None if is_admin else slot,
-                    )
+            poller = self._demo.poller
+            frozen = poller.frozen_session if poller is not None else None
+            account_filter = None if is_admin else slot
+            if frozen is not None:
+                result = live_serialize.archive(
+                    frozen, asked, show_handler=is_admin, account_filter=account_filter
                 )
+            else:
+                with self._demo.lock:
+                    result = live_serialize.archive(
+                        live, asked, show_handler=is_admin, account_filter=account_filter
+                    )
+            self._send_json(result)
             return
 
         table = _LIVE_FILES if self._demo.is_live else _STATIC_FILES

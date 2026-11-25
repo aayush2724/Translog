@@ -68,19 +68,13 @@ def _make_frozen(
 ) -> LiveSession | MultiAccountSession:
     """Shallow-copy the session so the state endpoint can read it lock-free.
 
-    Called immediately after a poll drops the lock — the copy captures the
-    post-poll state before the next poll can mutate it.  Every field the
-    serialiser reads is either a scalar (safe to alias) or a container that
-    poll mutates in place (must be copied independently).
+    Called under the server lock before polling starts or after an update.
+    Copy mutable containers independently so the next poll cannot change the view.
 
     Containers that require an independent copy:
-    - ``session.requests``: the dict grows, and each ``LiveRequest`` has two
-      lists (``waiting_replies``, ``late_messages``) that are reset/appended
-      each poll.  A shallow copy of the dict + a shallow copy of each request
-      + copies of those two lists is sufficient; nested domain objects
-      (``record``, ``packet``, ``rates``, ``validation``) are replaced
-      wholesale by poll, never mutated internally, so shared references are
-      safe.
+    - ``session.requests``: copy the dict, each request and its message lists.
+      Domain objects such as records and rates are replaced wholesale.
+    - ``session._demonstration``: its current value can be replaced on a poll.
     - ``session.audit.events``: the list is appended to by ``audit.record()``.
     For ``MultiAccountSession`` the same applies to each sub-session.
     """
@@ -93,8 +87,10 @@ def _make_frozen(
             r = copy.copy(req)
             r.waiting_replies = list(req.waiting_replies)
             r.late_messages = list(req.late_messages)
+            r.messages = list(req.messages)
             frozen_requests[rid] = r
         frozen.requests = frozen_requests
+        frozen._demonstration = copy.copy(sess._demonstration)
         audit_copy = copy.copy(sess.audit)
         audit_copy.events = list(sess.audit.events)
         frozen.audit = audit_copy
@@ -130,14 +126,11 @@ class LivePoller:
         self._thread: threading.Thread | None = None
         self._polls = 0
         self.frozen_session: LiveSession | MultiAccountSession | None = None
-        """A post-poll snapshot of the session for lock-free reads.
+        """A snapshot of restored or refreshed requests for lock-free reads.
 
         Updated atomically after each successful poll and after each live
-        action completes.  ``None`` until the first poll finishes.
+        action completes. Seeded before the first poll starts.
         """
-        """How many polls this process has run. Logged beside RSS so a memory
-        curve can be read against poll count rather than against wall time,
-        which varies with how slow the instance is that minute."""
 
     @property
     def is_running(self) -> bool:
@@ -148,6 +141,8 @@ class LivePoller:
         """Begin polling. Idempotent, so a double start cannot make two threads."""
         if self.is_running:
             return
+        with self._lock:
+            self.frozen_session = _make_frozen(self._session)
         _log.info(
             "Mailbox poll starting: interval=%.1fs poll=0 rss=%s kB",
             self._interval,
@@ -189,7 +184,14 @@ class LivePoller:
             # catch anything: letting one out ends polling for the life of the
             # process, and the only symptom would be a dashboard that quietly
             # stopped moving.
-            self._session.last_poll_error = type(exc).__name__
+            with self._lock:
+                error = type(exc).__name__
+                self._session.last_poll_error = error
+                if self.frozen_session is not None:
+                    # Keep the last consistent view and report the failure.
+                    frozen = copy.copy(self.frozen_session)
+                    frozen.last_poll_error = error
+                    self.frozen_session = frozen
             _log.warning(
                 "Background mailbox poll %d failed after %.1fs (rss=%s kB): %s",
                 self._polls,
