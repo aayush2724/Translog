@@ -266,6 +266,7 @@ def _archive_query(query: str) -> live_serialize.ArchiveQuery:
         mode=choice("mode", live_serialize.ARCHIVE_MODES),
         load=choice("load", live_serialize.ARCHIVE_LOADS),
         handler=(one("handler") or "")[: live_serialize.ARCHIVE_TEXT_MAX],
+        account=(one("account") or "")[: live_serialize.ARCHIVE_TEXT_MAX],
         offset=_count(one("offset"), "offset", 0),
         limit=min(
             max(_count(one("limit"), "limit", live_serialize.ARCHIVE_PAGE), 1),
@@ -1120,6 +1121,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     show_handler=is_admin,
                     account_filter=slot,
                 )
+                if is_admin:
+                    snap["admin_summary"] = live_serialize.admin_mailboxes_summary(frozen)
             else:
                 with self._demo.lock:
                     snap = live_serialize.snapshot(
@@ -1132,11 +1135,12 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                         # tile = list invariants intact, and never hands an admin
                         # another mailbox's pending to action (which the 403 ownership
                         # guard would refuse anyway). An admin still sees who handled
-                        # each of their own; the all-accounts oversight lives in the
-                        # archive below and the /admin console's handlers report.
+                        # each of their own, alongside the cross-mailbox summary.
                         show_handler=is_admin,
                         account_filter=slot,
                     )
+                    if is_admin:
+                        snap["admin_summary"] = live_serialize.admin_mailboxes_summary(live)
             snap["is_admin"] = is_admin
             self._send_json(snap)
             return

@@ -972,6 +972,7 @@ class ArchiveQuery:
     handler: str = ""
     offset: int = 0
     limit: int = ARCHIVE_PAGE
+    account: str = ""
 
     def _wants(
         self,
@@ -1050,6 +1051,8 @@ def archive(
     found: list[tuple[datetime | None, str | None, LiveSession, LiveRequest]] = []
     per_outcome = dict.fromkeys(OUTCOME_LABELS, 0)
     for account, sess in owners:
+        if query.account and account != query.account:
+            continue
         first_seen = first_seen_of[account]
         for request in sess.requests.values():
             if is_shipment_status(request.subject):
@@ -1151,6 +1154,48 @@ def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
             )
     rows.sort(key=lambda r: str(r.get("request_id") or ""))
     return {"requests": rows}
+
+
+def admin_mailboxes_summary(session: LiveSession | MultiAccountSession) -> Json:
+    """Count the archive's enquiries by owning mailbox and desk stage."""
+    from translog_quote.interface.web.multi_account_session import MultiAccountSession
+
+    owners: list[tuple[str | None, LiveSession]]
+    if isinstance(session, MultiAccountSession):
+        owners = sorted(session.sessions.items())
+    else:
+        owners = [(None, session)]
+    mailboxes: list[Json] = []
+    total_completed = 0
+    total_pending = 0
+    for account_id, sess in owners:
+        completed = 0
+        pending = 0
+        for request in sess.requests.values():
+            if is_shipment_status(request.subject):
+                continue
+            if not sess.operations_mode and not sess.in_demonstration(request.request_id):
+                continue
+            if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
+                continue
+            if stage_of(request) == "completed":
+                completed += 1
+            else:
+                pending += 1
+        mailboxes.append(
+            {
+                "account": account_id,
+                "mailbox": sess.mailbox_address or account_id,
+                "completed": completed,
+                "pending": pending,
+            }
+        )
+        total_completed += completed
+        total_pending += pending
+    return {
+        "mailboxes": mailboxes,
+        "totals": {"completed": total_completed, "pending": total_pending},
+    }
 
 
 def _paused_notice(session: LiveSession, request: LiveRequest) -> str | None:

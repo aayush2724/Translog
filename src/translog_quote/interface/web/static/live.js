@@ -68,7 +68,8 @@ const ui = {
   /* What the operator is filtering by: one value per group, or none. Shared
      by the Pending band and the Completed panel, so a click on Import shows
      the import requests in both, segregated as pending and completed. */
-  filter: { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null },
+  filter: { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null, account: null },
+  mailboxPending: null,
   /* Which facet columns show their zero rows too. */
   facetsOpen: {},
   archive: {
@@ -533,14 +534,15 @@ function renderDashboard() {
      (not only the ones listed below). Null on an older server or an empty desk. */
   const totals = deskCounts(snap.counts);
   /* The filters apply to both lists, with a received period for Completed. */
-  const bar = filterBar(snap.counts);
+  const adminSummary = snap.is_admin ? snap.admin_summary : null;
+  const bar = filterBar(snap.counts, adminSummary);
 
   /* Every request the desk has ever held, grouped by how it ended, filtered by
      the same bar. Always on the page, an empty desk included: that is exactly
      when somebody asks about an old one. It searches itself the first time and
      again whenever the desk's totals move, which is when something ended. */
   const archive = archivePanel();
-  const countsKey = snap.counts ? JSON.stringify([snap.counts,
+  const countsKey = snap.counts ? JSON.stringify([snap.counts, adminSummary,
     (snap.history || []).map((r) => [r.request_id, r.has_final_reply])]) : null;
   const unanswered = ui.archive.total === null && !ui.archive.error;
   if (unanswered || countsKey !== ui.archive.countsKey) {
@@ -580,7 +582,7 @@ function renderDashboard() {
     ...body);
 
   holder.replaceChildren(...[
-    automation, mailboxDown, requestSearch(), totals, bar, pendingSection, archive,
+    automation, mailboxDown, requestSearch(), totals, bar, adminPendingNotice(snap), pendingSection, archive,
   ].filter(Boolean));
 }
 
@@ -601,7 +603,8 @@ const LOAD_FACETS = [["lcl", "LCL"], ["fcl", "FCL"], ["undetermined", "Not state
 
 function isFiltering() {
   const f = ui.filter;
-  return Boolean(f.bucket || f.direction || f.mode || f.load || f.outcome || f.handler || ui.archive.query.trim());
+  return Boolean(f.bucket || f.direction || f.mode || f.load || f.outcome || f.handler
+    || f.account || ui.mailboxPending || ui.archive.query.trim());
 }
 
 /* The same fields the server searches (live_serialize._haystack), so one word
@@ -627,6 +630,7 @@ function matchesFilter(row) {
   if (f.load && (p.mode !== "sea" || (p.load || "undetermined") !== f.load)) return false;
   if (f.outcome && ((row.outcome && row.outcome.key) || "in_progress") !== f.outcome) return false;
   if (f.handler && (row.handled_by || "").toLowerCase() !== f.handler.toLowerCase()) return false;
+  if (f.account && row.account !== f.account) return false;
   const q = ui.archive.query.trim().toLowerCase();
   return !q || haystack(row).includes(q);
 }
@@ -683,7 +687,8 @@ function requestSearch() {
   const go = button("Search", "primary", () => { a.query = a.text; applyFilter(); });
   const clear = isFiltering()
     ? button("Clear filters", "secondary", () => {
-        ui.filter = { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null };
+        ui.filter = { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null, account: null };
+        ui.mailboxPending = null;
         a.text = "";
         a.query = "";
         applyFilter();
@@ -694,7 +699,7 @@ function requestSearch() {
     el("div", { class: "request-search-controls" }, search, go, clear));
 }
 
-function filterBar(counts) {
+function filterBar(counts, adminSummary) {
   if (!counts) return null;
   const a = ui.archive;
   const period = el("select", {
@@ -707,9 +712,9 @@ function filterBar(counts) {
   /* One row per person who has handled an enquiry, by the name they signed
      with, so the owner reads the workload and can filter to one person. */
   const handlers = Object.keys(counts.handler || {}).sort().map((name) => [name, name]);
-  const handlerGroup = handlers.length
-    ? facetGroup("Handled by", "handler", handlers, counts.handler)
-    : null;
+  const handlerGroup = adminSummary
+    ? adminMailboxFacet(adminSummary)
+    : (handlers.length ? facetGroup("Handled by", "handler", handlers, counts.handler) : null);
   return el("section", { class: "filter-bar", "aria-label": "Filters" },
     period,
     el("div", { class: "facets" },
@@ -794,7 +799,7 @@ async function loadArchive(page) {
   const params = [
     "stage=completed", `offset=${(wanted - 1) * ARCHIVE_PAGE_SIZE}`, `limit=${ARCHIVE_PAGE_SIZE}`,
   ];
-  for (const group of ["bucket", "direction", "mode", "load", "outcome", "handler"]) {
+  for (const group of ["bucket", "direction", "mode", "load", "outcome", "handler", "account"]) {
     if (f[group]) params.push(`${group}=${encodeURIComponent(f[group])}`);
   }
   const text = a.query.trim();
@@ -940,6 +945,67 @@ function deskCounts(counts) {
     el("p", { class: "muted small count-note" },
       "Received = Pending + Quotes sent + Closed, over every enquiry the desk has ever held. "
       + "Select a tile to filter the lists."));
+}
+
+const ALL_MAILBOXES = Symbol("all mailboxes");
+
+function adminMailboxFacet(summary) {
+  const row = (account, label, { completed, pending }) => {
+    const isAll = account === ALL_MAILBOXES;
+    const doneOn = isAll
+      ? !ui.filter.account && !ui.mailboxPending
+      : account !== null && ui.filter.account === account;
+    const pendingOn = ui.mailboxPending?.account === account;
+    return el("div", { class: `facet-hb-row${isAll ? " facet-hb-total" : ""}` },
+      el("span", { class: "facet-hb-name" }, label),
+      el("button", {
+        type: "button",
+        class: `facet-hb-num facet-hb-done${doneOn ? " facet-hb-on" : ""}`,
+        "aria-label": `${label}: ${completed} done`,
+        "aria-pressed": String(doneOn),
+        onClick: () => {
+          ui.mailboxPending = null;
+          ui.filter.account = isAll || doneOn ? null : account;
+          applyFilter();
+        },
+      }, String(completed)),
+      el("button", {
+        type: "button",
+        class: `facet-hb-num facet-hb-pend${pendingOn ? " facet-hb-on" : ""}`,
+        "aria-label": `${label}: ${pending} pending`,
+        "aria-pressed": String(pendingOn),
+        onClick: () => {
+          ui.filter.account = null;
+          ui.mailboxPending = pendingOn ? null : { account };
+          applyFilter();
+        },
+      }, String(pending)));
+  };
+
+  return el("div", { class: "facet-group facet-group-hb", role: "group", "aria-label": "Handled by" },
+    el("h3", { class: "facet-title" }, "Handled by · all mailboxes"),
+    el("div", { class: "facet-hb-row facet-hb-head" },
+      el("span", { class: "facet-hb-name" }, ""),
+      el("span", { class: "facet-hb-done" }, "Done"),
+      el("span", { class: "facet-hb-pend" }, "Pending")),
+    ...summary.mailboxes.map((entry) => row(entry.account, entry.mailbox || "Mailbox", entry)),
+    row(ALL_MAILBOXES, "All", summary.totals));
+}
+
+function adminPendingNotice(snap) {
+  if (!snap.is_admin || !ui.mailboxPending || !snap.admin_summary) return null;
+  const { account } = ui.mailboxPending;
+  const isAll = account === ALL_MAILBOXES;
+  const entry = isAll
+    ? snap.admin_summary.totals
+    : snap.admin_summary.mailboxes.find((mailbox) => mailbox.account === account);
+  if (!entry) return null;
+  const label = isAll ? "All mailboxes" : entry.mailbox || "Mailbox";
+  return el("section", { class: "hb-pending-notice", role: "status" },
+    el("span", { class: "hb-pending-text" },
+      el("strong", null, `${label}: ${entry.pending} pending`),
+      " — still being worked across the mailboxes. They'll move to Completed here as each is finished."),
+    button("Dismiss", "secondary", () => { ui.mailboxPending = null; render(); }));
 }
 
 const DIRECTION_LABEL = { import: "Import", export: "Export", domestic: "Domestic" };

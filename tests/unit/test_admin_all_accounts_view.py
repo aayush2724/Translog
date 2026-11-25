@@ -14,8 +14,9 @@ the ``show_handler`` / ``account_filter`` the snapshot is built with — this do
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
 
+import pytest
 from tests.unit.test_admin_routes import (
     _cookie,
     call,
@@ -26,14 +27,10 @@ from tests.unit.test_admin_routes import (
 from translog_quote.domain.shipment import RequestSource, ShipmentRecord
 from translog_quote.domain.validation import ValidationResult
 from translog_quote.domain.workflow import RequestState
+from translog_quote.interface.web.live_poller import _make_frozen
 from translog_quote.interface.web.live_session import LiveRequest
-from translog_quote.interface.web.server import USERS_VAR
+from translog_quote.interface.web.server import USERS_VAR, DemoServer
 from translog_quote.pipeline.audit import AuditEvent, AuditEventType
-
-if TYPE_CHECKING:
-    import pytest
-
-    from translog_quote.interface.web.server import DemoServer
 
 GOOD_PASSWORD = "a-long-enough-pass"  # noqa: S105 - test value, clears the length floor
 #: translogdemo-shaped admin (its own slot + role) and a plain operator.
@@ -130,3 +127,66 @@ def test_a_normal_operator_reads_only_their_slot_and_no_handler_column(
     assert {row["account"] for row in payload["requests"]} == {"account-a"}
     # …and the handler column is cleared, so the facet never shows on the desk.
     assert payload["counts"]["handler"] == {}
+    assert "admin_summary" not in payload
+
+    status, archive, _ = call(server, "GET", "/api/live/archive?account=account-b", cookie=cookie)
+    assert status == 200
+    assert archive["total"] == 0
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_admin_mailbox_summary_reconciles_with_the_archive(
+    server: DemoServer,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    frozen: bool,
+) -> None:
+    monkeypatch.setenv(USERS_VAR, ROSTER)
+    server.invalidate_roster_cache()
+    _seed_two_accounts_with_a_handler(server)
+    desk = server.live
+    for account in ("account-a", "account-b"):
+        request_id = f"{account}:R-SETTLED"
+        request = _enquiry(request_id)
+        request.state = RequestState.CLOSED_NO_RATES
+        desk.sessions[account].requests[request_id] = request
+    pending_id = "account-a:R-UNSTAMPED"
+    desk.sessions["account-a"].requests[pending_id] = _enquiry(pending_id)
+
+    cookie = _signup_cookie(server, "boss@example.com")
+    with monkeypatch.context() as patch:
+        if frozen:
+            patch.setattr(server, "poller", SimpleNamespace(frozen_session=_make_frozen(desk)))
+        status, payload, _ = call(server, "GET", "/api/live/state", cookie=cookie)
+
+    assert status == 200
+    summary = payload["admin_summary"]
+    assert summary == {
+        "mailboxes": [
+            {
+                "account": "account-a",
+                "mailbox": "account-a@example.com",
+                "completed": 1,
+                "pending": 2,
+            },
+            {
+                "account": "account-b",
+                "mailbox": "account-b@example.com",
+                "completed": 1,
+                "pending": 1,
+            },
+        ],
+        "totals": {"completed": 2, "pending": 3},
+    }
+    assert payload["counts"]["pending"] == summary["mailboxes"][1]["pending"]
+
+    for stage in ("completed", "pending"):
+        status, archive, _ = call(server, "GET", f"/api/live/archive?stage={stage}", cookie=cookie)
+        assert status == 200
+        assert archive["total"] == summary["totals"][stage]
+
+    status, archive, _ = call(
+        server, "GET", "/api/live/archive?stage=completed&account=account-b", cookie=cookie
+    )
+    assert status == 200
+    assert archive["total"] == 1
+    assert [row["request_id"] for row in archive["items"]] == ["account-b:R-SETTLED"]
