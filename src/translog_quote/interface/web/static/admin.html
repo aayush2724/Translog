@@ -103,6 +103,20 @@
     <section class="admin-card" aria-labelledby="handlers-title">
       <h2 id="handlers-title">Who handled what</h2>
       <p class="card-lead">Every enquiry on the desk and the last operator to act on it. Visible here only.</p>
+
+      <div id="handlers-summary" hidden>
+        <div class="handlers-summary-row">
+          <div class="handlers-summary-block">
+            <h3 class="handlers-summary-label">Completed — by operator</h3>
+            <div id="completed-by-handler" class="handler-stat-pills"></div>
+          </div>
+          <div class="handlers-summary-block">
+            <h3 class="handlers-summary-label">Pending — by account</h3>
+            <div id="pending-by-account" class="handler-stat-pills"></div>
+          </div>
+        </div>
+      </div>
+
       <div id="handler-pills" class="handler-pills" role="group" aria-label="Filter by handler"></div>
       <table id="handlers-table" class="handlers-table">
         <thead><tr><th>Request</th><th>Account</th><th>Subject</th><th>Status</th><th>Handled by</th></tr></thead>

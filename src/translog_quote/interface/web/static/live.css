@@ -869,6 +869,71 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   .count-num { font-size: 1.5rem; }
 }
 
+/* --- Admin: "Handled by" column as an all-mailbox Completed/Pending table --- */
+.facet-group-hb { min-width: 12rem; }
+.facet-hb-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 2.6rem 2.6rem;
+  gap: 0.4rem;
+  align-items: baseline;
+  padding: 0.2rem 0;
+  font-size: 0.85rem;
+}
+.facet-hb-head {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-bottom: 1px solid var(--wc-line);
+  padding-bottom: 0.25rem;
+  margin-bottom: 0.1rem;
+}
+.facet-hb-name { color: var(--text); overflow-wrap: anywhere; text-align: left; }
+.facet-hb-done,
+.facet-hb-pend { text-align: right; font-variant-numeric: tabular-nums; }
+.facet-hb-done { color: var(--wc-accent); font-weight: 600; }
+.facet-hb-pend { color: var(--muted); }
+/* The two numbers are each a button: strip chrome, keep them right-aligned,
+   underline-on-hover so they read as clickable, highlight the active one. */
+.facet-hb-num {
+  font: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0.05rem 0.25rem;
+  border-radius: 0.25rem;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.facet-hb-num:hover { background: var(--wc-accent-soft); text-decoration: underline; }
+.facet-hb-num:focus-visible { outline: 2px solid var(--wc-accent); outline-offset: 1px; }
+.facet-hb-on { background: var(--wc-accent-soft); color: var(--wc-accent); font-weight: 700; }
+.facet-hb-muted .facet-hb-name { color: var(--muted); }
+.facet-hb-total {
+  border-top: 1px solid var(--wc-line);
+  margin-top: 0.15rem;
+  padding-top: 0.35rem;
+  font-weight: 700;
+}
+.facet-hb-total .facet-hb-pend { color: var(--text); }
+
+/* The in-progress notice shown when a Pending number is clicked. */
+.hb-pending-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin: 0 0 1.25rem;
+  padding: 0.7rem 1rem;
+  background: var(--wc-accent-soft);
+  border: 1px solid var(--wc-line);
+  border-left: 3px solid var(--wc-accent);
+  border-radius: 0.5rem;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+.hb-pending-text { flex: 1 1 18rem; }
+
 /* --- Active leads the page ------------------------------------------------- */
 
 /* The one panel the desk is for: boxed and headed, with the count and how many

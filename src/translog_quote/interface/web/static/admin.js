@@ -436,9 +436,60 @@ function renderHandlerRows() {
   ));
 }
 
-function renderHandlers(requests) {
+function renderHandlerSummary(completedByHandler, pendingByAccount) {
+  const summary = document.getElementById("handlers-summary");
+  const hasData = Object.keys(completedByHandler).length > 0 || Object.keys(pendingByAccount).length > 0;
+  summary.hidden = !hasData;
+
+  // Completed by handler stat pills
+  const completedEl = document.getElementById("completed-by-handler");
+  const completedEntries = Object.entries(completedByHandler).sort((a, b) => b[1] - a[1]);
+  const totalCompleted = completedEntries.reduce((s, [, n]) => s + n, 0);
+  const completedPills = [];
+  if (totalCompleted > 0) {
+    completedPills.push(el("span", { class: "handler-stat-total" }, `Total: ${totalCompleted}`));
+  }
+  for (const [name, count] of completedEntries) {
+    const label = name === "null" || name === null ? "Unassigned" : name;
+    completedPills.push(
+      el("span", { class: "handler-stat-pill" },
+        el("span", { class: "handler-stat-name" }, label),
+        el("span", { class: "handler-stat-count" }, String(count))
+      )
+    );
+  }
+  if (completedPills.length === 0) {
+    completedPills.push(el("span", { class: "muted" }, "No completed requests yet."));
+  }
+  completedEl.replaceChildren(...completedPills);
+
+  // Pending by account stat pills
+  const pendingEl = document.getElementById("pending-by-account");
+  const pendingEntries = Object.entries(pendingByAccount).sort((a, b) => b[1] - a[1]);
+  const totalPending = pendingEntries.reduce((s, [, n]) => s + n, 0);
+  const pendingPills = [];
+  if (totalPending > 0) {
+    pendingPills.push(el("span", { class: "handler-stat-total" }, `Total: ${totalPending}`));
+  }
+  for (const [account, count] of pendingEntries) {
+    const label = account === "null" || account === null ? "Default" : account;
+    pendingPills.push(
+      el("span", { class: "handler-stat-pill" },
+        el("span", { class: "handler-stat-name" }, label),
+        el("span", { class: "handler-stat-count" }, String(count))
+      )
+    );
+  }
+  if (pendingPills.length === 0) {
+    pendingPills.push(el("span", { class: "muted" }, "No pending requests."));
+  }
+  pendingEl.replaceChildren(...pendingPills);
+}
+
+function renderHandlers(requests, completedByHandler, pendingByAccount) {
   handlers.all = requests || [];
   handlers.activeFilter = null;
+  renderHandlerSummary(completedByHandler || {}, pendingByAccount || {});
   if (handlers.all.length === 0) {
     document.getElementById("handler-pills").replaceChildren();
     document.getElementById("handlers-body").replaceChildren();
@@ -458,7 +509,7 @@ async function loadHandlers() {
   }
   if (!response.ok) return;
   const payload = await response.json();
-  renderHandlers(payload.requests || []);
+  renderHandlers(payload.requests || [], payload.completed_by_handler || {}, payload.pending_by_account || {});
 }
 
 /* ---- Operator access -------------------------------------------------------
