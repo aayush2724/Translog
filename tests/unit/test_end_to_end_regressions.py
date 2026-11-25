@@ -549,13 +549,12 @@ def _zero_rows_status() -> JobStatus:
     return JobStatus(job_id=JOB_ID, state=JobState.COMPLETED, result=result)
 
 
-def test_6_zero_worker_rows_close_with_exactly_one_client_notice(
+def test_6_zero_worker_rows_route_to_manual_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Browser mode: the worker's COMPLETED result has no rows at all.
-    The request must close at CLOSED_NO_RATES, the client must get exactly one
-    "no rates" notice (in the enquiry's thread), no quotation packet may exist,
-    and further polls must neither re-notify nor re-search."""
+    The request routes to MANUAL_REVIEW for operator handling; no automatic
+    client email is sent, no quotation packet may exist."""
     queue = QueueSpy(fetch_returns=_zero_rows_status())
     _install_queue(monkeypatch, queue)
     _forbid_demo_provider(monkeypatch)
@@ -585,18 +584,16 @@ def test_6_zero_worker_rows_close_with_exactly_one_client_notice(
     session.poll()
 
     request = session.requests[request_id]
-    assert request.state is RequestState.CLOSED_NO_RATES
+    assert request.state is RequestState.MANUAL_REVIEW
     assert request.packet is None
     notices = [m for m in sink.sent if m.to_address == CLIENT]
-    assert len(notices) == 1, "exactly one client notification"
-    assert notices[0].in_reply_to == enquiry.message_id
+    assert len(notices) == 0, "no automatic client notification"
     assert len(queue.enqueued) == 1, "a closed request is never searched again"
     stored = durable.get_request(request_id)
-    assert stored is not None and stored.state is RequestState.CLOSED_NO_RATES
+    assert stored is not None and stored.state is RequestState.MANUAL_REVIEW
     snap = live_serialize.snapshot(session)
-    history: list[Any] = snap["history"]  # type: ignore[assignment]
-    assert [r["request_id"] for r in history] == [request_id]
-    assert snap["requests"] == []
+    active: list[Any] = snap["requests"]  # type: ignore[assignment]
+    assert [r["request_id"] for r in active] == [request_id], "MANUAL_REVIEW is an active request"
 
 
 # --- 7. Multi-account routing, end to end --------------------------------------------

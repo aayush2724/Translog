@@ -1175,14 +1175,16 @@ class ClarificationWorkflow:
         *,
         error: str = "",
     ) -> TurnOutcome:
-        """Hand one message that could not be extracted to a person, visibly, and
-        tell the client once that we could not read it.
+        """Hand one message that could not be extracted to a person, visibly.
 
         Called only for a ``ContractViolation`` from extraction. It records the
         request in ``MANUAL_REVIEW`` with an operator-visible reason and returns
         a well-formed ``TurnOutcome`` (empty extraction, nothing merged) so the
         ordinary caller path records the thread, commits the request, and moves
         to the next message — the failure is contained to this one email.
+
+        No automatic email is sent to the client. Every outbound message
+        requires explicit human approval from an operator on the dashboard.
 
         The hand-over goes through the state machine like every other one. A
         first-contact enquiry is at ``RECEIVED`` (the new ``RECEIVED ->
@@ -1191,30 +1193,7 @@ class ClarificationWorkflow:
         (a reply to a closed thread) stays put — ``_advance`` is a no-op when the
         state cannot legally move — and is still recorded, so it is never
         re-fetched and re-raised.
-
-        On top of that, a single client-facing failure notice is sent — on the
-        request's own ``self._sink``, so it leaves from the account that received
-        the message — the same way the no-rates notice tells a client no rate was
-        found. It is deduplicated on the persisted ``failure_notice_sent_at``:
-        set once and never reset, so a second malformed message on the same
-        request, or a restart, never sends a second notice. (The send precedes
-        the persist, so a crash strictly between them can resend once on the next
-        run — the same at-least-once window the no-rates notice accepts.)
         """
-        notice_at = existing.failure_notice_sent_at if existing else None
-        if notice_at is None:
-            self._send_unattended(
-                request_id,
-                OutboundMessage(
-                    request_id=request_id,
-                    to_address=email.from_address,
-                    subject=_reply_subject(email.subject, FAILURE_NOTICE_SUBJECT),
-                    body_text=FAILURE_NOTICE_BODY,
-                    in_reply_to=email.message_id,
-                ),
-            )
-            notice_at = self._clock.now()
-            self._emit(request_id, AuditEventType.FAILURE_NOTICE_SENT, {})
         if state is not RequestState.MANUAL_REVIEW and self._machine.can_transition(
             state, RequestState.MANUAL_REVIEW
         ):
@@ -1233,7 +1212,6 @@ class ClarificationWorkflow:
                 state=state,
                 record=record,
                 client_address=email.from_address,
-                failure_notice_sent_at=notice_at,
             )
         )
         empty = ExtractionResult()
@@ -1261,42 +1239,17 @@ class ClarificationWorkflow:
         extraction: ExtractionResult,
         now: datetime,
     ) -> TurnOutcome:
-        """Send the one reminder a non-answer earns, and hold the request open.
+        """Hold the request open after a non-answer; no automatic email sent.
 
-        The reminder is a courtesy, not a question: it re-asks nothing, so it
-        does not spend a clarification round and needs no human approval — the
-        same shape as the "no eligible rate" notice, which the interface also
-        sends without a gate. It leaves on ``self._sink``, which in a
-        multi-account run is the sink bound to the mailbox this request arrived
-        on, so the follow-up always goes out from the account that received the
-        reply.
+        The request stays at CLARIFICATION_SENT and is visible on the dashboard
+        for the operator to follow up manually. No automatic reminder is sent
+        to the client — every outbound message requires explicit human approval.
 
-        The send is irreversible and happens before the deadline is written; a
-        crash strictly between the two re-sends one reminder on the next run
-        (at-least-once, the benign window the no-rates notice accepts too).
+        ``clarification_followup_sent_at`` is written so the sweep can expire
+        the 30-minute window and escalate to MANUAL_REVIEW if the client goes
+        silent. The save uses model_copy to keep ``asked_about`` so a later
+        terse reply is still read against the original question set.
         """
-        self._send_unattended(
-            request_id,
-            OutboundMessage(
-                request_id=request_id,
-                to_address=email.from_address,
-                subject=_reply_subject(email.subject, FOLLOWUP_SUBJECT),
-                body_text=FOLLOWUP_BODY,
-                in_reply_to=email.message_id,
-            ),
-        )
-        self._emit(
-            request_id,
-            AuditEventType.CLARIFICATION_FOLLOWUP_SENT,
-            {"window_minutes": int(FOLLOWUP_WINDOW.total_seconds() // 60)},
-        )
-        # A reminder keeps the request at CLARIFICATION_SENT, so the save must
-        # keep `asked_about` too — the questions the NEXT reply is read against
-        # (handle() reads it only in this state). The sibling saves use
-        # `model_copy` for exactly this; rebuilding a fresh request here dropped
-        # it, so a terse answer to the reminder ("cm", "5 Nov") was then read
-        # with no context and mis-escalated. A request with nothing stored yet
-        # has no context to keep, so it falls back to the plain construct.
         stored = self._store.get_request(request_id)
         if stored is not None:
             followup = stored.model_copy(

@@ -2401,7 +2401,11 @@ class LiveSession:
                     {"reason": "no_rates_beyond_search_horizon", "days_ahead": days},
                 )
             elif outcome.returned == 0:
-                self._notify_no_rates(request)
+                self._hand_over_no_rates(
+                    request,
+                    "WebCargo returned no rates for this shipment. Please contact the client manually.",
+                    {"reason": "no_rates_returned"},
+                )
             else:
                 self._hand_over_returned_rates(request, outcome)
 

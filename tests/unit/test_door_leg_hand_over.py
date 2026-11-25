@@ -405,7 +405,7 @@ def test_a_request_saved_before_the_notes_field_existed_still_loads() -> None:
 
 
 @pytest.mark.parametrize("door", [False, True], ids=["airport", "door"])
-def test_zero_rows_still_sends_exactly_one_notice_and_closes(
+def test_zero_rows_routes_to_manual_review_no_automatic_email(
     monkeypatch: pytest.MonkeyPatch, door: bool
 ) -> None:
     durable = InMemoryStore()
@@ -417,16 +417,14 @@ def test_zero_rows_still_sends_exactly_one_notice_and_closes(
     )
     request = session.requests[rid]
 
-    assert request.state is RequestState.CLOSED_NO_RATES
-    assert request.final_reply_sent is True
+    # No rates -> MANUAL_REVIEW for operator to handle; no automatic email sent.
+    assert request.state is RequestState.MANUAL_REVIEW
     assert request.packet is None
     notices = [m for m in sink.sent if m.to_address == CLIENT]
-    assert len(notices) == 1, "exactly one client notification"
-    assert "unable to source" in notices[0].body_text.lower()
-    assert notices[0].in_reply_to == ENQUIRY.message_id
+    assert len(notices) == 0, "no automatic client notification"
     stored = durable.get_request(rid)
     assert stored is not None
-    assert stored.state is RequestState.CLOSED_NO_RATES
+    assert stored.state is RequestState.MANUAL_REVIEW
     assert len(queue.enqueued) == 1
 
 

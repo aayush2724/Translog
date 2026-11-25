@@ -117,12 +117,11 @@ def test_operations_watermark_persists_across_restart_on_redis(
     assert reborn._demonstration.current.last_poll_watermark == seeded
 
 
-def test_a_malformed_email_is_deduped_and_not_renotified_after_restart(
+def test_a_malformed_email_is_committed_and_not_re_extracted_after_restart(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The Edge-Test-7 regression, now across a Redis restart: the malformed
-    message is handed to MANUAL_REVIEW with one client failure notice, and a
-    restart does not re-extract it or re-send the notice."""
+    """Malformed email → MANUAL_REVIEW with no client email; a restart does not
+    re-extract it (it is already committed in Redis)."""
     fake = FakeRedis()
     monkeypatch.setattr("translog_quote.bootstrap.build_redis_client", lambda _s: fake)
     settings = _base_settings(backend="redis")
@@ -131,8 +130,9 @@ def test_a_malformed_email_is_deduped_and_not_renotified_after_restart(
     first = _session(settings, StubSource(MALFORMED), sink1, PoisonExtractor(MALFORMED.body_text))
     first.poll()
     assert any(r.state is RequestState.MANUAL_REVIEW for r in first.requests.values())
-    notices_1 = [m for m in sink1.sent if m.to_address == MALFORMED.from_address]
-    assert len(notices_1) == 1
+    assert [m for m in sink1.sent if m.to_address == MALFORMED.from_address] == [], (
+        "no automatic email on extraction failure"
+    )
 
     # Restart: same Redis, fresh session/extractor/sink.
     sink2 = CollectingEmailSink()
@@ -141,9 +141,7 @@ def test_a_malformed_email_is_deduped_and_not_renotified_after_restart(
     reborn.poll()
 
     assert reborn_extractor.calls.count(MALFORMED.body_text) == 0, "already processed, not re-run"
-    assert [m for m in sink2.sent if m.to_address == MALFORMED.from_address] == [], (
-        "no duplicate failure notice after restart"
-    )
+    assert sink2.sent == [], "no email after restart either"
     # The MANUAL_REVIEW request is restored from Redis.
     assert [r for r in reborn._durable.all_requests() if r.state is RequestState.MANUAL_REVIEW]
 

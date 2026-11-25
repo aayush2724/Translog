@@ -889,8 +889,8 @@ def _drive_to_non_answer(wf: ClarificationWorkflow, sink: CollectingEmailSink) -
     wf.handle(REQ, email("still checking, will send shortly", n=2))
 
 
-def test_a_non_answer_sends_exactly_one_followup_and_keeps_waiting() -> None:
-    """Non-answer -> exactly one 30-minute follow-up, request stays waiting."""
+def test_a_non_answer_keeps_waiting_no_automatic_email() -> None:
+    """Non-answer -> request stays waiting; no automatic email is sent."""
     initial = complete(pcs=ExtractedValue[int].not_stated())
     wf, sink, store = _followup_workflow(initial, ExtractionResult())
 
@@ -901,13 +901,10 @@ def test_a_non_answer_sends_exactly_one_followup_and_keeps_waiting() -> None:
     assert outcome.state is RequestState.CLARIFICATION_SENT, "held open, not escalated"
     assert not outcome.needs_a_person
     assert outcome.clarification is None, "no new question was drafted"
-    assert len(sink.sent) == 2, "the clarification, then exactly one follow-up"
-    follow_up = sink.sent[1]
-    assert "remain open for the next 30 minutes" in follow_up.body_text
-    assert follow_up.to_address == "buyer@clientco.example"
+    assert len(sink.sent) == 1, "only the clarification; no automatic follow-up email"
     stored = store.get_request(REQ)
     assert stored is not None
-    assert stored.clarification_followup_sent_at is not None, "deadline persisted"
+    assert stored.clarification_followup_sent_at is not None, "deadline persisted for sweep"
 
 
 def test_a_terse_reply_after_a_followup_keeps_the_clarification_context() -> None:
@@ -936,20 +933,20 @@ def test_a_terse_reply_after_a_followup_keeps_the_clarification_context() -> Non
     assert extractor.asked[-1], "the terse reply was read against the clarification question"
 
 
-def test_a_further_non_answer_inside_the_window_sends_no_second_reminder() -> None:
-    """Repeated non-answer must not send unlimited reminders."""
+def test_a_further_non_answer_inside_the_window_stays_waiting() -> None:
+    """Repeated non-answer inside the window stays waiting, no email sent."""
     initial = complete(pcs=ExtractedValue[int].not_stated())
     clock = _AdvancingClock()
     wf, sink, _ = _followup_workflow(initial, ExtractionResult(), ExtractionResult(), clock=clock)
     _drive_to_non_answer(wf, sink)
-    assert len(sink.sent) == 2
+    assert len(sink.sent) == 1  # only the clarification
 
     clock.advance(timedelta(minutes=10))  # still inside the window
     outcome = wf.handle(REQ, email("sorry, one moment more", n=3))
 
     assert outcome.state is RequestState.CLARIFICATION_SENT
     assert not outcome.needs_a_person
-    assert len(sink.sent) == 2, "no second reminder for a second non-answer"
+    assert len(sink.sent) == 1, "no automatic email for a second non-answer"
 
 
 def test_the_window_lapses_to_manual_review_via_the_sweep() -> None:
@@ -969,7 +966,7 @@ def test_the_window_lapses_to_manual_review_via_the_sweep() -> None:
 
     assert escalated == (REQ,)
     assert store.get_request(REQ).state is RequestState.MANUAL_REVIEW  # type: ignore[union-attr]
-    assert len(sink.sent) == 2, "the sweep sends no mail"
+    assert len(sink.sent) == 1, "the sweep sends no mail; only the original clarification was sent"
     events = [e for e in audit.events if e.event is AuditEventType.MANUAL_REVIEW_ESCALATED]
     assert events, "an escalation was audited"
     assert events[-1].detail["reason"] == "followup_window_expired"
@@ -990,7 +987,7 @@ def test_a_non_answer_after_the_window_escalates_in_handle() -> None:
     assert outcome.state is RequestState.MANUAL_REVIEW
     assert outcome.needs_a_person
     assert FOLLOWUP_WINDOW_EXPIRED_NOTE in outcome.escalation_notes
-    assert len(sink.sent) == 2, "no second reminder; the window is over"
+    assert len(sink.sent) == 1, "no automatic email; only the original clarification"
 
 
 def test_a_useful_reply_inside_the_window_proceeds_and_sends_no_reminder() -> None:
@@ -1007,7 +1004,7 @@ def test_a_useful_reply_inside_the_window_proceeds_and_sends_no_reminder() -> No
     assert outcome.is_complete
     assert outcome.state is RequestState.VALIDATED
     assert not outcome.needs_a_person
-    assert len(sink.sent) == 2, "the answer needs no further mail"
+    assert len(sink.sent) == 1, "the answer needs no further mail"
     stored = store.get_request(REQ)
     assert stored is not None
     assert stored.clarification_followup_sent_at is None, "the deadline is cleared on progress"
@@ -1021,7 +1018,7 @@ def test_the_followup_deadline_survives_a_restart() -> None:
     store = InMemoryStore()
     wf, sink, _ = _followup_workflow(initial, ExtractionResult(), clock=clock, store=store)
     _drive_to_non_answer(wf, sink)
-    assert store.get_request(REQ).clarification_followup_sent_at is not None  # type: ignore[union-attr]
+    assert store.get_request(REQ).clarification_followup_sent_at is not None, "deadline written for sweep"  # type: ignore[union-attr]
 
     # A fresh process: new workflow, empty in-memory rounds/pending, same store.
     clock.advance(FOLLOWUP_WINDOW + timedelta(seconds=1))
@@ -1065,7 +1062,7 @@ class _RaisingExtractor:
 
 def test_a_malformed_extraction_is_handed_over_not_raised() -> None:
     """A ContractViolation is contained: the request is handed to a person with a
-    reason, no exception escapes, and nothing is sent to the client."""
+    reason, no exception escapes, and NO email is sent to the client."""
     audit = _RecordingAudit()
     sink = CollectingEmailSink()
     store = InMemoryStore()
@@ -1083,16 +1080,11 @@ def test_a_malformed_extraction_is_handed_over_not_raised() -> None:
     assert outcome.needs_a_person
     assert outcome.clarification is None
     assert EXTRACTION_FAILED_NOTE in outcome.escalation_notes
-    # A single client-facing failure notice goes out (the operator hand-over is
-    # not the client's concern); no clarification question is drafted.
-    assert len(sink.sent) == 1
-    assert sink.sent[0].to_address == "buyer@clientco.example"
-    assert "unable to process the shipment details" in sink.sent[0].body_text
-    assert "Please do not reply to this email" in sink.sent[0].body_text
+    # No automatic email to the client — the operator handles it from the dashboard.
+    assert len(sink.sent) == 0, "no automatic email on extraction failure"
     stored = store.get_request(REQ)
     assert stored is not None
     assert stored.state is RequestState.MANUAL_REVIEW, "the hand-over is persisted"
-    assert stored.failure_notice_sent_at is not None, "the notice is deduped on persisted state"
 
 
 def test_a_malformed_extraction_is_audited_with_a_reason() -> None:
@@ -1126,52 +1118,20 @@ def test_a_malformed_extraction_is_audited_with_a_reason() -> None:
     assert AuditEventType.EXTRACTION_CALLED not in events
 
 
-def test_the_failure_notice_is_sent_exactly_once_per_request() -> None:
-    """A second malformed message on the same request sends no second notice —
-    the notice is deduped on the persisted ``failure_notice_sent_at``."""
-    audit = _RecordingAudit()
+def test_multiple_malformed_messages_send_no_automatic_email() -> None:
+    """Multiple malformed messages on the same request send no automatic emails."""
     sink = CollectingEmailSink()
-    store = InMemoryStore()
     wf = ClarificationWorkflow(
         extractor=_RaisingExtractor(),  # type: ignore[arg-type]
         sink=sink,
-        store=store,
+        store=InMemoryStore(),
         clock=FixedClock(),
-        audit=audit,
     )
 
     wf.handle(REQ, email("first garbage", n=1))
-    wf.handle(REQ, email("more garbage", n=2))  # same request, still malformed
+    wf.handle(REQ, email("more garbage", n=2))
 
-    assert len(sink.sent) == 1, "exactly one failure notice, not one per malformed message"
-    notices = [e for e in audit.events if e.event is AuditEventType.FAILURE_NOTICE_SENT]
-    assert len(notices) == 1
-
-
-def test_the_failure_notice_is_not_resent_after_a_restart() -> None:
-    """The dedup lives on the persisted request, so a fresh workflow over the
-    same store (a restart) does not resend the notice."""
-    store = InMemoryStore()
-    first = CollectingEmailSink()
-    ClarificationWorkflow(
-        extractor=_RaisingExtractor(),  # type: ignore[arg-type]
-        sink=first,
-        store=store,
-        clock=FixedClock(),
-    ).handle(REQ, email("garbage", n=1))
-    assert len(first.sent) == 1
-    assert store.get_request(REQ).failure_notice_sent_at is not None  # type: ignore[union-attr]
-
-    # A new process: fresh workflow and sink, the same durable store.
-    reborn = CollectingEmailSink()
-    ClarificationWorkflow(
-        extractor=_RaisingExtractor(),  # type: ignore[arg-type]
-        sink=reborn,
-        store=store,
-        clock=FixedClock(),
-    ).handle(REQ, email("garbage again", n=2))
-
-    assert reborn.sent == [], "the notice already went out before the restart"
+    assert len(sink.sent) == 0, "no automatic emails on extraction failure"
 
 
 def test_a_valid_extraction_after_a_contract_violation_is_unaffected() -> None:
@@ -1187,10 +1147,9 @@ def test_a_valid_extraction_after_a_contract_violation_is_unaffected() -> None:
     assert outcome.state is RequestState.NEEDS_INFO
 
 
-def test_each_account_sends_its_followup_through_its_own_sink() -> None:
-    """Account A's follow-up leaves A's mailbox, B's leaves B's. The multi-account
-    session builds one workflow (and one sink) per mailbox, so a follow-up sent on
-    the request's own workflow is sent from the account that received the reply."""
+def test_each_account_routes_clarification_through_its_own_sink() -> None:
+    """Account A's clarification leaves A's mailbox, B's leaves B's. The
+    multi-account session builds one workflow (and one sink) per mailbox."""
 
     def account():  # type: ignore[no-untyped-def]
         wf, sink, _ = _followup_workflow(
@@ -1203,12 +1162,12 @@ def test_each_account_sends_its_followup_through_its_own_sink() -> None:
     _drive_to_non_answer(wf_a, sink_a)
     _drive_to_non_answer(wf_b, sink_b)
 
+    # Only the original clarification was sent; no automatic follow-up.
     for sink in (sink_a, sink_b):
-        assert len(sink.sent) == 2
-        assert "remain open for the next 30 minutes" in sink.sent[1].body_text
-    # Each follow-up went out on its own account's sink and nowhere else.
-    assert all("30 minutes" in m.body_text for m in sink_a.sent[1:])
-    assert all("30 minutes" in m.body_text for m in sink_b.sent[1:])
+        assert len(sink.sent) == 1
+    # The clarifications went out on the right account sinks and nowhere else.
+    assert sink_a.sent[0].to_address == "buyer@clientco.example"
+    assert sink_b.sent[0].to_address == "buyer@clientco.example"
 
 
 # --- Yearless ship date: resolved before merge, VR-13 as the backstop ----------
