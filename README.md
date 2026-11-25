@@ -5,19 +5,28 @@ shipment request to a monitored mailbox; the desk reads it, asks for anything
 missing, searches real WebCargo rates, recommends one, and stops so a person
 can approve before any quotation reaches the client.
 
-> **Status: in operation.** Two client mailboxes are read by the dashboard
-> service, rates come from a real signed-in WebCargo session driven by a
-> separate browser worker, and both run on Railway
-> ([`docs/railway-deployment.md`](docs/railway-deployment.md)). Every message to
-> a client — a clarification or a quotation — waits for a named person.
->
-> Still absent, and not faked: **client ACCEPT / REJECT** handling and pricing
-> of a **door-delivery leg** (handed to a person). **Sea freight** is out of
-> scope and handed to a person. See [What is not implemented](#what-is-not-implemented).
->
-> 2,391 tests; none needs a credential, a model or a mailbox.
+## Quickstart
 
----
+Requires Python 3.12 or newer. From the repository root:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+.venv/bin/python -m translog_quote.interface.web --host 127.0.0.1 --port 8765
+```
+
+Open [the local quotation desk](http://127.0.0.1:8765/) and step through the
+sample shipment. This command uses fictional emails and simulated rates. It
+does not require a Gmail account, Redis, WebCargo, or an API key.
+
+Run a quick check in another terminal:
+
+```bash
+.venv/bin/python -m pytest tests/unit/test_inbound_router.py tests/architecture/test_layering.py
+```
+
+Start with the [contributor guide](CONTRIBUTING.md) to find the code and choose
+tests for a change. For production, see the [Railway runbook](docs/railway-deployment.md).
 
 ## What this is
 
@@ -31,8 +40,9 @@ shipment, what is missing, clarification status, the WebCargo results and the
 recommended rate — and explicitly approves every clarification and every
 quotation before it is sent.
 
-The dashboard is the operator's console. It is protected by a dashboard token
-(`TRANSLOG_DASHBOARD_TOKEN`), and a deployed hostname has to be declared in
+The dashboard is the operator's console. Operators sign in with their own
+credentials. The dashboard token is the shared recovery credential, and a
+deployed hostname has to be declared in
 `TRANSLOG_ALLOWED_HOSTS` before the server accepts a state-changing request from
 it. No client ever sees it.
 
@@ -122,7 +132,7 @@ Everything in this list exists, is typed, and is covered by tests.
 | Domain models — shipment, email, conversation, rates, quotation, decision, workflow | `domain/` |
 | Request state machine — transition table and enforcement | `domain/workflow/`, `pipeline/state_machine.py` |
 | Shipment normalization, unit conversion, merging across replies, conflict detection | `domain/shipment/` |
-| Deterministic validation, all eleven business rules | `domain/validation/validator.py` |
+| Deterministic validation and cargo plausibility warnings | `domain/validation/validator.py` |
 | Extraction contract — four-state fields, evidence, ambiguity, injection boundary | `domain/extraction/` |
 | OpenRouter extraction adapter, bounded retries | `adapters/extraction/` |
 | **Scope** — non-enquiries ignored; sea-freight enquiries handed to a person | `pipeline/clarification_loop.py`, `domain/scope.py` |
@@ -164,18 +174,6 @@ bundle, volumes, the WebCargo sign-in on a container, and rollback:
 **[`docs/railway-deployment.md`](docs/railway-deployment.md)**. Onboarding a
 mailbox: `deploy/onboard-account.sh`.
 
-### Locally, without any credentials
-
-```bash
-.venv/bin/python -m translog_quote.interface.web          # browser, scripted scenario
-.venv/bin/python -m translog_quote.interface.demo rates   # terminal, rate pipeline
-```
-
-These run the real merge, validation, clarification wording, filtering,
-selection and approval gate over a fictional enquiry with **simulated** rates,
-which carry `SIMULATED WEBCARGO DATA — DEMO ONLY` everywhere they are shown.
-No API key and no mailbox.
-
 ### Locally, against real Gmail
 
 Setup: **[`docs/gmail-test-setup.md`](docs/gmail-test-setup.md)**.
@@ -199,91 +197,6 @@ The mailbox is read on a timer (`TRANSLOG_DEMO__POLL_INTERVAL_SECONDS`, default
 already handled before calling the model. `TRANSLOG_DEMO__STARTUP_MODE` chooses
 `demonstration` (ignore mail older than the process) or `operations` (resume
 from the stored watermark).
-
-## Validation
-
-Deterministic, pure, and **never uses a language model**. `validate_shipment()`
-takes a `ShipmentRecord` and returns a `ValidationResult` without mutating its
-input; calling it twice on an unchanged record returns an equal result. It reports
-*every* applicable failure in one pass — it never stops at the first — because a
-later phase turns one result into one batched clarification message.
-
-`ValidationResult` carries a tuple of `ValidationIssue`, each with:
-
-| Field | Meaning |
-|---|---|
-| `rule_id` | stable machine-readable identifier (`ValidationRuleId`) |
-| `field` | which shipment field the issue concerns (`FieldName`) |
-| `severity` | `MISSING`, `INVALID`, or `WARNING` (`ValidationSeverity`) |
-| `message` | human-readable explanation |
-
-with derived views: `is_valid`, `missing_fields`, `invalid_fields`, `warnings`.
-
-`WARNING` is declared and supported by the result type, but **no current rule
-produces one** — it exists so a future non-blocking rule needs no redesign. A
-result carrying only warnings is still `is_valid`.
-
-### The eleven business rules
-
-Nine unconditional:
-
-| # | Business rule | Rule identifier(s) in code |
-|---|---|---|
-| 1 | Origin required | `ORIGIN_REQUIRED` |
-| 2 | Destination required | `DESTINATION_REQUIRED` |
-| 3 | Weight required, and must be a positive number | `WEIGHT_REQUIRED`, `WEIGHT_INVALID` |
-| 4 | Dimensions required | `DIMENSIONS_REQUIRED` |
-| 5 | Commodity required | `COMMODITY_REQUIRED` |
-| 6 | Cargo type required | `CARGO_TYPE_REQUIRED` |
-| 7 | Chemical status required | `CHEMICAL_STATUS_REQUIRED` |
-| 8 | Pieces required, and must be a positive count | `PCS_REQUIRED`, `PCS_INVALID` |
-| 9 | Delivery type required | `DELIVERY_TYPE_REQUIRED` |
-
-Two conditional:
-
-| # | Condition | Then required | Rule identifier |
-|---|---|---|---|
-| 10 | `is_chemical = true` | MSDS information | `MSDS_REQUIRED_FOR_CHEMICAL` |
-| 11 | `delivery_type = DOOR` | delivery address | `ADDRESS_REQUIRED_FOR_DOOR` |
-
-Eleven business rules, **thirteen** rule identifiers: weight and pieces each have a
-separate identifier for their `INVALID` case, so "absent" and "present but
-nonsensical" are distinguishable by a caller without parsing a message string.
-
-Two notes on exact semantics as implemented:
-
-- **MSDS means "known", not "true".** `is_chemical = true` with
-  `msds_attached = false` is **valid** — the client answered the question. Only
-  `msds_attached = None` (never asked) triggers rule 10.
-- **There is no `DIMENSIONS_INVALID`.** `CargoDimensions` enforces positive
-  length, width and height at construction, so a non-positive dimension cannot
-  exist inside a `ShipmentRecord`; it is rejected at the type boundary, and the
-  validator only ever sees "present" or "absent".
-
-## Merge behaviour
-
-`merge_shipment(existing, incoming)` folds a new extraction into an existing
-record and returns a `MergeResult` — the updated `record`, plus `changed`,
-`unchanged` and `conflicts`. Three rules, applied independently per field:
-
-| Existing | Incoming | Result |
-|---|---|---|
-| missing | present | fill the value → reported in `changed` |
-| present | identical | retain the value → reported in `unchanged` |
-| present | **different** | **conflict** → reported in `conflicts`; the record is not modified |
-
-A fourth case follows from the first three: if the incoming extraction says
-nothing about a field, the existing value carries over untouched and nothing is
-reported for it.
-
-**A conflict never silently overwrites.** `FieldConflict` records the `field`,
-the `existing_value` and the `new_value`, and the merged record keeps the
-existing value unchanged. Retaining is not deciding — the merge makes no claim
-that the older value is correct, only that it will not discard data on its own.
-
-**The current implementation does not decide which conflicting value is right.**
-Conflict resolution is a future policy/workflow responsibility, and no resolution
-policy has been specified or invented.
 
 ## Email fixtures
 
@@ -322,9 +235,9 @@ Thread identity lives on `Thread.request_id` instead. Fixture files do carry a
 
 ## Current architecture
 
-A **modular monolith** — one process, one deployable. Not microservices. Module
-boundaries here are compile-time and review-time boundaries enforced by import
-rules, not network hops.
+One Python package contains the application. Production runs the web and
+worker entry points as separate services connected by Redis. Tests enforce
+the package's import boundaries.
 
 ```
 interface  ->  pipeline  ->  domain  ->  ports
@@ -359,41 +272,8 @@ branch on provenance — there is no field it could branch on. Provenance travel
 beside the rates (`is_simulated`) purely so the presentation layer can disclose
 it.
 
-Full detail, including the state machine, failure boundaries and mock strategy:
-**[`docs/architecture.md`](docs/architecture.md)**.
-
-## Rate selection requirement
-
-The current stakeholder requirement, superseding the older reference document's
-cheapest-wins example:
-
-1. **Filter for eligibility** — hard rules only, no scoring.
-2. **Select the fastest eligible transit time.**
-3. **Use total price as the tie-breaker** where transit times are equal.
-4. **Apply `carrier_code` as a final deterministic tie-breaker** — not a business
-   rule, only a guarantee that two identical offers always produce the same winner.
-
-Encoded as data in `domain/rates/strategy.py` (`FASTEST_ELIGIBLE`), so switching
-the business to cheapest-wins is a reordering of keys rather than a code change.
-
-This ordering can produce a counter-intuitive result: the winner may be the
-*most expensive* survivor, because filtering runs before ranking and the
-cheapest option can be excluded by a hard rule. The operator may still choose
-the cheapest eligible rate, or any eligible rate, at the approval gate. Every exclusion carries its
-reason, and the review packet shows them — silence there would be
-indistinguishable from a bug.
-
-## Unresolved business questions
-
-These block specific future phases. None blocks work that is already done, and
-none has been resolved by guessing.
-
-| Question | Status | Blocks |
-|---|---|---|
-| **WebCargo API transit-time source.** The browser worker reads transit from the search results; the API adapter has no verified source and does not invent one. | Resolved for the browser worker | API adapter only |
-| **`RateQuery.date` — where the search date comes from.** No approved document establishes a rule for its origin. Rather than defaulting to today, tomorrow, next available, shipment date or quote date, `build_query` takes it as a required argument with no default: the caller states it and is accountable for it. | Unresolved; **not blocking** — stated, never invented | Production |
-| **Carrier eligibility rules and their input data.** The one documented restriction concerns liquid products, but nothing maps a commodity to its physical form. `cargo_is_liquid` is therefore a required argument that is never derived from a commodity name. | Unresolved | Real adapter |
-| **Does client rejection loop back to selection?** Built as terminal; the loop edge is specified but not wired. | Unresolved | Client ACCEPT / REJECT |
+See the [contributor guide](CONTRIBUTING.md) for the current code map and the
+[original design notes](docs/architecture.md) for historical context.
 
 ## Installing
 
@@ -429,11 +309,11 @@ Secrets come from the environment and are never committed.
 ## Running tests
 
 ```bash
-.venv/bin/python -m pytest
+.venv/bin/python -m pytest -m 'not live'
 ```
 
-2,391 tests, with nothing configured. No model is called, no mailbox is
-contacted and no browser is launched unless credentials are explicitly set.
+The default contributor check runs without production credentials or external
+services.
 
 The suite covers:
 
@@ -444,8 +324,8 @@ The suite covers:
 - **Workflow** — the transition table is complete and enforced
 - **Shipment** — normalization, merging, conflict detection, and the reference
   clarification and conflict scenarios end to end
-- **Validation** — all eleven rules, both conditionals in passing and failing
-  form, multi-failure reporting, determinism
+- **Validation** — required fields, conditional rules, shipment dates,
+  plausibility warnings, and reporting multiple findings
 - **Extraction** — contract invariants, malformed model output, the four
   absence states, eight worked examples, the prompt-injection boundary
 - **Adapters** — request shape, retries and status handling against a mock HTTP
@@ -488,41 +368,17 @@ Type checking, linting, and formatting:
 ```bash
 .venv/bin/python -m mypy
 .venv/bin/python -m ruff check .
-.venv/bin/python -m ruff format --check .
+.venv/bin/python -m ruff format --check <changed-python-files>
 ```
-
-## Roadmap
-
-| Phase | Scope | Status |
-|---|---|---|
-| **1** | Architecture, domain contracts, ports, configuration | ✅ **COMPLETE** |
-| **2** | Shipment normalization, merging, conflict detection, validation | ✅ **COMPLETE** |
-| **3** | Email fixtures, conversation data, deterministic fixture source | ✅ **COMPLETE** |
-| **4** | Qwen 3.7 Flash extraction contract | ✅ **COMPLETE** |
-| **5** | Qwen 3.7 Flash + OpenRouter adapter | ✅ **COMPLETE** |
-| **6** | Extraction → shipment → validation pipeline, clarification decision loop | ✅ **COMPLETE** |
-| **7** | Email/thread correlation and clarification reply handling | ✅ **COMPLETE** |
-| **8** | Simulated rate provider (local, credential-free) | ✅ **COMPLETE** |
-| **9** | Rate normalization and eligibility filtering | ✅ **COMPLETE** |
-| **10** | Fastest eligible rate selection | ✅ **COMPLETE** |
-| **10.3–10.5** | Real Gmail inbound, reply correlation over a live mailbox | ✅ **COMPLETE** |
-| **11** | Quotation-maker approval, outbound Gmail, quotation sending | ✅ **COMPLETE** |
-| **11.5** | Durable state, browser UI, demonstration scoping | ✅ **COMPLETE** |
-| **11.6** | Automatic mailbox ingestion, startup cutoff, operator console | ✅ **COMPLETE** |
-| **—** | Real WebCargo rates via a browser worker, Redis job queue | ✅ **COMPLETE** |
-| **—** | Many mailboxes, Goods Type, unit conversion, DG guard, sea-freight scope | ✅ **COMPLETE** |
-| **—** | Railway deployment (web + worker) | ✅ **LIVE** |
-| **12** | Client ACCEPT / REJECT workflow | Planned |
-| — | WebCargo API adapter | Blocked on a published API contract |
-
-New integrations arrive as an adapter behind an existing port plus one line in
-`bootstrap`. No domain change is required for any of them.
 
 ## Documentation
 
 | | |
 |---|---|
-| [`docs/architecture.md`](docs/architecture.md) | Module boundaries, dependency rules, data flow, state transitions, failure boundaries, mock strategy, extension points |
+| [`docs/architecture.md`](docs/architecture.md) | Original proof-of-concept design and dependency rules |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Request walkthrough, safe local workflow, and test entry points |
+| [`docs/shipment-rules.md`](docs/shipment-rules.md) | Validation, merge behavior, and rate selection |
+| [`docs/project-history.md`](docs/project-history.md) | Implementation milestones |
 | [`docs/gmail-test-setup.md`](docs/gmail-test-setup.md) | Both OAuth grants per mailbox and running against real Gmail locally |
 | [`docs/webcargo-operator-auth.md`](docs/webcargo-operator-auth.md) | Signing the WebCargo worker in, and keeping the session |
 | [`docs/discovery/`](docs/discovery/) | What was verified about the Freightos and WebCargo APIs, and why the API adapter stays a refusal |

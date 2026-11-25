@@ -1,5 +1,9 @@
 # Architecture — AI-Assisted Cargo Quotation Demo
 
+> For the current production architecture and code map, see the
+> [contributor guide](../CONTRIBUTING.md). This document records the original
+> proof-of-concept design.
+
 **Design status:** Frozen during Phase 0. Unchanged since.
 **Implementation status:** Phases 1-5 implemented. Phase 6 next. See §17.
 **Scope:** Demonstration / proof of concept. Not the production system.
