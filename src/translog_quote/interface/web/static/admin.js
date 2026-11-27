@@ -467,6 +467,27 @@ async function loadHandlers() {
    Static entries (from TRANSLOG_USERS) are shown read-only. */
 
 admin.roster = { configured: false, entries: [] };
+admin.confirmingReset = null;
+
+async function resetPassword(email) {
+  const payload = await post("users/reset", { username: email },
+    `${email} password cleared — they can now visit /signup to set a new one.`);
+  admin.confirmingReset = null;
+  if (payload) await loadRoster();
+}
+
+function resetButton(email) {
+  if (admin.confirmingReset === email) {
+    const btn = el("button", { class: "btn btn-danger", type: "button" }, "Confirm reset");
+    btn.addEventListener("click", () => resetPassword(email));
+    const cancel = el("button", { class: "btn", type: "button", style: "margin-left:0.4rem" }, "Cancel");
+    cancel.addEventListener("click", () => { admin.confirmingReset = null; renderRoster(); });
+    return el("span", null, btn, cancel);
+  }
+  const btn = el("button", { class: "btn", type: "button" }, "Reset password");
+  btn.addEventListener("click", () => { admin.confirmingReset = email; renderRoster(); });
+  return btn;
+}
 
 function rosterEntryRow(entry) {
   const sourcePill = entry.source === "static"
@@ -475,7 +496,8 @@ function rosterEntryRow(entry) {
   return el("tr", null,
     el("td", null, entry.email),
     el("td", null, entry.slot),
-    el("td", null, sourcePill));
+    el("td", null, sourcePill),
+    el("td", null, resetButton(entry.email)));
 }
 
 function renderRoster() {

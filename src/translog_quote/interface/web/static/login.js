@@ -47,4 +47,13 @@
     }
     button.disabled = false;
   });
+
+  const forgotLink = document.getElementById("forgot-link");
+  const forgotInfo = document.getElementById("forgot-info");
+  if (forgotLink && forgotInfo) {
+    forgotLink.addEventListener("click", function (event) {
+      event.preventDefault();
+      forgotInfo.hidden = !forgotInfo.hidden;
+    });
+  }
 })();
