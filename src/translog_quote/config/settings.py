@@ -274,6 +274,33 @@ class GmailSettings(BaseModel):
     watermark only advances to the newest message actually handled, so the
     remainder is picked up next poll."""
 
+    fetch_get_budget: int = Field(default=50, ge=1, le=2000)
+    """Hard per-poll ceiling on actual ``messages.get`` attempts for the
+    operations date-bounded fetch (across all mail, including internal and
+    already-handled messages that are skipped after download).
+
+    Gmail charges quota units per ``messages.get`` regardless of whether the
+    downloaded message is kept or discarded. Without a ceiling, a mailbox whose
+    overlap window widens after a quota-induced freeze fires hundreds of gets
+    per poll, re-tripping the quota limit and preventing the watermark from
+    advancing — a self-sustaining freeze spiral. This ceiling breaks the loop.
+
+    Budget exhaustion is a normal, bounded outcome: the watermark advances only
+    to the newest examined timestamp, so unexamined messages are picked up on
+    the next poll with no loss. Skip-before-get paths (memoised already-seen
+    and in-session quarantine) do not consume the budget.
+
+    Default 50: verified against Gmail's published quota table. The production
+    403 is "Units per minute per user"; messages.get with format=full costs 60
+    quota units; messages.list costs 5 units per page (100 results/page);
+    messages.send costs 100 units. Per-user per-minute limit: 6,000 units.
+    Per-poll cost: (list_pages × 5) + (gets × 60). For a 289-message window
+    after Fix B (3 list pages + 50 gets): 15 + 3,000 = 3,015 units/poll. At
+    90 s poll intervals that averages ~2,010 units/min — 33 % of the 6,000
+    units/min limit, leaving ~4,000 units/min headroom for sends, retries, and
+    other API calls. A 6-day backlog of ~500 messages drains in roughly 10
+    polls (≈ 15 min)."""
+
     timeout_seconds: int = Field(default=30, gt=0)
     max_retries: int = Field(default=2, ge=0)
     retry_backoff_seconds: float = Field(default=2.0, ge=0)

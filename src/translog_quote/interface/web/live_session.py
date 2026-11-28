@@ -94,7 +94,7 @@ from translog_quote.interface.jobs.automation import (
     pause_reason,
 )
 from translog_quote.interface.web.audit_log import JsonFileAuditLog, build_audit_log
-from translog_quote.interface.web.demonstration import build_demonstration
+from translog_quote.interface.web.demonstration import QuarantineRecord, build_demonstration
 from translog_quote.interface.web.worker_alert import WorkerAlert
 from translog_quote.observability import get_logger
 from translog_quote.pipeline import RateSearchOutcome, RateSearchStage
@@ -768,6 +768,7 @@ class LiveSession:
         # broken poll did not actually read.
         if self.operations_mode:
             self._advance_watermark(in_scope)
+            self._persist_new_quarantines()
 
     def _refresh_worker_status(self) -> None:
         """Refresh the browser-worker liveness here, on the poll path, so the
@@ -810,10 +811,46 @@ class LiveSession:
         is no longer in ``in_scope`` to pin the cutoff on its own. Its enquiry is
         added back to the uncommitted set here, from the live requests, so the
         watermark still never advances past it — the invariant is preserved by
-        holding at the request, not by re-reading it every poll."""
-        if not in_scope:
-            return
+        holding at the request, not by re-reading it every poll.
+
+        Examined-floor (Fix C): when ``in_scope`` is empty but the Gmail source
+        did examine messages this poll (all of them internal/handled/outbound),
+        the watermark advances to the newest examined timestamp. This prevents a
+        stall where every poll spends its entire get budget on skippable mail and
+        can never make forward progress. Safe whether or not the budget was
+        exhausted: unexamined messages are always NEWER than examined ones (the
+        drain is oldest-first), so the next ``after:`` window still covers them.
+
+        Truncation guard: when ``_list_ids`` hit ``_LIST_ID_CAP`` with pages
+        remaining, older messages in the window were not listed. Advancing the
+        watermark could push them outside the next ``after:`` window. The
+        watermark is held until fix A + fix B together reduce the listed set
+        below the cap (documented limitation; logged at WARNING)."""
         previous = self._demonstration.current.last_poll_watermark
+        # Per-poll state from the Gmail source (duck-typed; demo/stub sources
+        # expose none of these, which is correct — they have no get budget).
+        examined = getattr(self._source, "last_examined_ceiling", None)
+        truncated = getattr(self._source, "last_list_truncated", False)
+
+        if truncated:
+            # Older messages in the window were not listed; advancing could
+            # lose them. Hold the watermark.
+            _log.warning(
+                "Gmail list result was truncated (list cap reached with pages remaining); "
+                "watermark held at %s to avoid skipping unlisted older messages",
+                previous,
+            )
+            return
+
+        if not in_scope:
+            if examined is not None:
+                # Every message examined this poll was safely skippable.
+                # Advance past them so the next poll starts from a newer window.
+                watermark = examined if previous is None else max(previous, examined)
+                if watermark != previous:
+                    self._demonstration.record_watermark(watermark)
+            return
+
         committed = {mid for thread in self._durable.all_threads() for mid in thread.message_ids}
         uncommitted = [e.received_at for e in in_scope if e.message_id not in committed]
         uncommitted += [
@@ -823,6 +860,11 @@ class LiveSession:
             and request.enquiry is not None
             and request.enquiry.message_id not in committed
         ]
+        # Quarantined messages no longer pin the watermark: they are durably
+        # recorded in the demonstration store and skipped pre-get on restart
+        # (see _persist_new_quarantines, quarantined_ids in GmailEmailSource).
+        # The watermark advances freely past them; the durable record is the
+        # independent recovery path.
         if uncommitted:
             watermark = min(uncommitted)
         else:
@@ -830,6 +872,46 @@ class LiveSession:
             watermark = newest if previous is None else max(previous, newest)
         if watermark != previous:
             self._demonstration.record_watermark(watermark)
+
+    def _persist_new_quarantines(self) -> None:
+        """Merge parse failures from this poll into the durable quarantine store.
+
+        Called after every operations-mode poll.  New ids (those in the source's
+        ``_unparseable_timestamps`` but not yet in the durable store) are
+        appended as ``QuarantineRecord`` entries.  Existing entries are kept
+        unchanged (the record is append-only for audit purposes).
+
+        A Redis failure here is logged but does not raise — a lost quarantine
+        record is a recoverable oversight; the in-memory ``_unparseable`` set
+        still prevents budget re-spend within this session.
+        """
+        source = self._source
+        new_timestamps: dict[str, object] = getattr(source, "_unparseable_timestamps", {})
+        if not new_timestamps:
+            return
+        current = self._demonstration.current
+        existing_ids = {r.gmail_id for r in current.quarantine_records}
+        additions: list[QuarantineRecord] = []
+        now = self._clock.now()
+        for gmail_id, internal_ts in new_timestamps.items():
+            if gmail_id not in existing_ids:
+                from datetime import datetime as _dt
+
+                ts = internal_ts if isinstance(internal_ts, _dt) else now
+                additions.append(
+                    QuarantineRecord(gmail_id=gmail_id, internal_ts=ts, first_seen=now)
+                )
+        if not additions:
+            return
+        updated = (*current.quarantine_records, *additions)
+        try:
+            self._demonstration.record_quarantine(updated)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning(
+                "Could not persist quarantine records (%s); %d new record(s) held in memory",
+                exc,
+                len(additions),
+            )
 
     def start_demonstration(self) -> None:
         """Begin a fresh demonstration from this moment.
@@ -1853,6 +1935,9 @@ class LiveSession:
                 # ceiling is the larger per-poll fetch budget, the overlap lets
                 # the boundary be re-listed safely, and internal approval mail
                 # never spends the client budget.
+                _durable_quarantine = frozenset(
+                    r.gmail_id for r in self._demonstration.current.quarantine_records
+                )
                 if self.account is None:
                     self._source = bootstrap.build_gmail_email_source(
                         self._settings,
@@ -1861,6 +1946,8 @@ class LiveSession:
                         is_internal=self._is_internal,
                         sent_by_us=self._sent_provider_ids,
                         seen=self._seen_message,
+                        get_budget=self._settings.gmail.fetch_get_budget,
+                        quarantined_ids=_durable_quarantine,
                     )
                 else:
                     self._source = bootstrap.build_gmail_email_source(
@@ -1871,6 +1958,8 @@ class LiveSession:
                         is_internal=self._is_internal,
                         sent_by_us=self._sent_provider_ids,
                         seen=self._seen_message,
+                        get_budget=self._settings.gmail.fetch_get_budget,
+                        quarantined_ids=_durable_quarantine,
                     )
             elif self.account is None:
                 self._source = bootstrap.build_gmail_email_source(

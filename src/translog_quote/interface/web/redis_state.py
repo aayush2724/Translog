@@ -89,6 +89,16 @@ class RedisDemonstrationStore:
             self.save(updated)
         return updated
 
+    def record_quarantine(
+        self, records: tuple  # type: ignore[type-arg]
+    ) -> Demonstration:
+        """Persist updated quarantine records after a poll."""
+        from translog_quote.interface.web.demonstration import QuarantineRecord
+
+        typed: tuple[QuarantineRecord, ...] = tuple(records)
+        self.save(self.current.with_quarantine_records(typed))
+        return self.current
+
     def record_watermark(self, at: datetime) -> Demonstration:
         """Persist the mail cutoff after a successful poll, so a restart resumes
         from here rather than from wall-clock ``now``."""

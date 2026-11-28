@@ -28,7 +28,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from translog_quote.errors import ContractViolation
 from translog_quote.observability import get_logger
@@ -74,6 +74,31 @@ def build_demonstration(
     return DemonstrationFile(directory)
 
 
+class QuarantineRecord(BaseModel):
+    """A Gmail message that could not be parsed, persisted for durable recovery.
+
+    Once recorded here the message is skipped pre-get on every restart without
+    re-spending the quota budget; the operator can inspect ``gmail_id`` directly
+    in Gmail to decide whether manual intervention is needed.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    gmail_id: str
+    """The Gmail-assigned id, e.g. ``18c3a2f9b7d1e4f0``."""
+
+    internal_ts: datetime
+    """The ``internalDate`` of the message (epoch-ms / 1000), used for
+    ordering and operator reference.  Stored as UTC datetime."""
+
+    first_seen: datetime
+    """When this session first failed to parse the message."""
+
+    retry_count: int = 0
+    """How many parse attempts were made in the same session before persisting.
+    Informational; not used to gate skipping."""
+
+
 class Demonstration(BaseModel):
     """The demonstration in progress, if there is one."""
 
@@ -97,6 +122,18 @@ class Demonstration(BaseModel):
     restart resumes reading from where the last poll left off and mail that
     arrived during a deploy is processed. ``None`` until the first successful
     poll writes one (seeded from ``operations_since`` on a fresh disk)."""
+
+    quarantine_records: tuple[QuarantineRecord, ...] = Field(default=())
+    """Gmail messages that failed to parse, keyed by Gmail id.
+
+    On restart these ids are passed to the email source as a ``quarantined_ids``
+    set, so they are skipped pre-get without spending the quota budget.  The
+    watermark is never held on their behalf: the durable record here is the
+    independent recovery path, so the watermark can advance freely past them.
+
+    Operators can inspect these ids in Gmail to decide whether manual recovery
+    is needed.  New records are appended after each poll; existing records are
+    never removed automatically (to preserve audit history)."""
 
     @property
     def is_active(self) -> bool:
@@ -124,6 +161,12 @@ class Demonstration(BaseModel):
     def with_watermark(self, at: datetime) -> Demonstration:
         """This demonstration, with the mail cutoff advanced to ``at``."""
         return self.model_copy(update={"last_poll_watermark": at})
+
+    def with_quarantine_records(
+        self, records: tuple[QuarantineRecord, ...]
+    ) -> Demonstration:
+        """This demonstration, with the quarantine records replaced."""
+        return self.model_copy(update={"quarantine_records": records})
 
 
 class DemonstrationFile:
@@ -178,6 +221,12 @@ class DemonstrationFile:
         updated = self.current.including(request_id)
         if updated is not self.current:
             self.save(updated)
+        return updated
+
+    def record_quarantine(self, records: tuple[QuarantineRecord, ...]) -> Demonstration:
+        """Persist updated quarantine records after a poll."""
+        updated = self.current.with_quarantine_records(records)
+        self.save(updated)
         return updated
 
     def record_watermark(self, at: datetime) -> Demonstration:
