@@ -8,6 +8,7 @@ those file-backed ones API-for-API so ``LiveSession`` uses them interchangeably,
 backed by Redis keys namespaced per account and kept apart from the RQ keys::
 
     translog:store:<account_id>:watermark   String  Demonstration JSON
+    translog:store:<account_id>:quarantine  String  QuarantineRecord list JSON (separate key)
     translog:store:<account_id>:audit        List    RPUSH AuditEvent JSON
 
 Only selected when ``demo.durable_backend == "redis"`` (production); local, demo
@@ -55,11 +56,30 @@ class RedisDemonstrationStore:
         self._client = client
         account = account_id or "default"
         self._key = f"{STORE_NAMESPACE}:{account}:watermark"
+        self._quarantine_key = f"{STORE_NAMESPACE}:{account}:quarantine"
         self.current = self._load()
+        self.quarantine_records = self._load_quarantine()
 
     @property
     def path(self) -> str:
         return self._key
+
+    def _load_quarantine(self) -> tuple:  # type: ignore[type-arg]
+        from translog_quote.interface.web.demonstration import QuarantineRecord
+
+        raw = self._client.get(self._quarantine_key)
+        if raw is None:
+            return ()
+        try:
+            import json
+
+            data = json.loads(_text(raw))
+            return tuple(QuarantineRecord.model_validate(r) for r in data)
+        except (ValueError, Exception) as exc:  # noqa: BLE001
+            _log.warning(
+                "Could not read %s (%s); starting with empty quarantine", self._quarantine_key, exc
+            )
+            return ()
 
     def _load(self) -> Demonstration:
         raw = self._client.get(self._key)
@@ -89,15 +109,18 @@ class RedisDemonstrationStore:
             self.save(updated)
         return updated
 
-    def record_quarantine(
-        self, records: tuple  # type: ignore[type-arg]
-    ) -> Demonstration:
-        """Persist updated quarantine records after a poll."""
+    def record_quarantine(self, records: tuple) -> None:  # type: ignore[type-arg]
+        """Persist quarantine records to a separate Redis key; does not touch the watermark."""
+        import json
+
         from translog_quote.interface.web.demonstration import QuarantineRecord
 
         typed: tuple[QuarantineRecord, ...] = tuple(records)
-        self.save(self.current.with_quarantine_records(typed))
-        return self.current
+        self._client.set(
+            self._quarantine_key,
+            json.dumps([r.model_dump(mode="json") for r in typed]),
+        )
+        self.quarantine_records = typed
 
     def record_watermark(self, at: datetime) -> Demonstration:
         """Persist the mail cutoff after a successful poll, so a restart resumes

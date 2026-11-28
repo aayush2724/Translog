@@ -635,7 +635,7 @@ def test_quarantines_persisted_to_durable_store_after_poll(tmp_path: object) -> 
     )
     session._persist_new_quarantines()
 
-    records = session.demonstration.quarantine_records
+    records = session._demonstration.quarantine_records
     assert len(records) == 1
     assert records[0].gmail_id == "bad1"
     assert records[0].internal_ts == quarantine_time
@@ -653,7 +653,74 @@ def test_no_duplicate_quarantine_records_on_repeated_persist(tmp_path: object) -
     session._persist_new_quarantines()
     session._persist_new_quarantines()  # second call should be idempotent
 
-    assert len(session.demonstration.quarantine_records) == 1
+    assert len(session._demonstration.quarantine_records) == 1
+
+
+def test_watermark_held_when_quarantine_persist_fails(tmp_path: object) -> None:
+    """If record_quarantine raises, _advance_watermark must NOT be called."""
+    quarantine_time = SINCE + timedelta(hours=2)
+    session = _session_with_stub_source(
+        tmp_path,
+        ceiling=quarantine_time,
+        unparseable_timestamps={"bad1": quarantine_time},
+    )
+    session._demonstration.record_watermark(SINCE)
+
+    record_watermark_calls: list[object] = []
+    original_record_watermark = session._demonstration.record_watermark
+
+    def _failing_record_quarantine(records: object) -> None:
+        raise OSError("disk full")
+
+    def _tracking_record_watermark(at: object) -> object:
+        record_watermark_calls.append(at)
+        return original_record_watermark(at)  # type: ignore[arg-type]
+
+    session._demonstration.record_quarantine = _failing_record_quarantine  # type: ignore[method-assign]
+    session._demonstration.record_watermark = _tracking_record_watermark  # type: ignore[method-assign]
+
+    persisted = session._persist_new_quarantines()
+    assert not persisted, "_persist_new_quarantines must return False on failure"
+
+    # Caller respects the return value — simulated here as the _poll logic does it.
+    if persisted:
+        from translog_quote.domain.email.model import RawEmail
+
+        in_scope_email = RawEmail(
+            message_id="<x@x>",
+            from_address="c@x.com",
+            subject="S",
+            body_text="1t DEL-ORD",
+            received_at=quarantine_time,
+        )
+        session._advance_watermark([in_scope_email])
+
+    assert record_watermark_calls == [], "record_watermark must not be called when persist failed"
+    assert session._demonstration.current.last_poll_watermark == SINCE
+
+
+def test_demonstration_json_contains_no_quarantine_records_field(tmp_path: object) -> None:
+    """Serialised Demonstration must not contain quarantine_records.
+
+    Old code has extra='forbid' on Demonstration. If the JSON contained
+    quarantine_records a rollback would silently reset every watermark to None,
+    re-seed from operations_since, and re-ingest a month of mail.
+    """
+    from pathlib import Path
+
+    from translog_quote.interface.web.demonstration import DemonstrationFile, QuarantineRecord
+
+    store = DemonstrationFile(Path(str(tmp_path)))
+    store.record_watermark(SINCE)
+    store.record_quarantine(
+        (QuarantineRecord(gmail_id="bad1", internal_ts=SINCE, first_seen=SINCE),)
+    )
+    # Read back the watermark JSON (the key old code deserializes).
+    watermark_json = store.path.read_text(encoding="utf-8")
+    assert "quarantine_records" not in watermark_json, (
+        "quarantine_records must not appear in demonstration.json — old code (extra='forbid') "
+        "would raise ValidationError and silently reset the watermark"
+    )
 
 
 def test_durably_quarantined_ids_skipped_pre_get() -> None:

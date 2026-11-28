@@ -766,9 +766,8 @@ class LiveSession:
         # raising, is it safe to advance the persisted mail cutoff. A failed
         # fetch raises before here, so the watermark never moves past mail a
         # broken poll did not actually read.
-        if self.operations_mode:
+        if self.operations_mode and self._persist_new_quarantines():
             self._advance_watermark(in_scope)
-            self._persist_new_quarantines()
 
     def _refresh_worker_status(self) -> None:
         """Refresh the browser-worker liveness here, on the poll path, so the
@@ -873,24 +872,21 @@ class LiveSession:
         if watermark != previous:
             self._demonstration.record_watermark(watermark)
 
-    def _persist_new_quarantines(self) -> None:
+    def _persist_new_quarantines(self) -> bool:
         """Merge parse failures from this poll into the durable quarantine store.
 
-        Called after every operations-mode poll.  New ids (those in the source's
-        ``_unparseable_timestamps`` but not yet in the durable store) are
-        appended as ``QuarantineRecord`` entries.  Existing entries are kept
-        unchanged (the record is append-only for audit purposes).
+        Returns True when it is safe to advance the watermark (either no new
+        quarantines, or they were durably persisted).  Returns False when
+        persistence failed — the caller must hold the watermark so that a
+        crash-restart can still find these messages via the overlap window.
 
-        A Redis failure here is logged but does not raise — a lost quarantine
-        record is a recoverable oversight; the in-memory ``_unparseable`` set
-        still prevents budget re-spend within this session.
+        Called before ``_advance_watermark`` on every operations-mode poll.
         """
         source = self._source
         new_timestamps: dict[str, object] = getattr(source, "_unparseable_timestamps", {})
         if not new_timestamps:
-            return
-        current = self._demonstration.current
-        existing_ids = {r.gmail_id for r in current.quarantine_records}
+            return True
+        existing_ids = {r.gmail_id for r in self._demonstration.quarantine_records}
         additions: list[QuarantineRecord] = []
         now = self._clock.now()
         for gmail_id, internal_ts in new_timestamps.items():
@@ -902,16 +898,17 @@ class LiveSession:
                     QuarantineRecord(gmail_id=gmail_id, internal_ts=ts, first_seen=now)
                 )
         if not additions:
-            return
-        updated = (*current.quarantine_records, *additions)
+            return True
+        updated = (*self._demonstration.quarantine_records, *additions)
         try:
             self._demonstration.record_quarantine(updated)
+            return True
         except Exception as exc:  # noqa: BLE001
             _log.warning(
-                "Could not persist quarantine records (%s); %d new record(s) held in memory",
+                "Could not persist quarantine records (%s); watermark held at current position",
                 exc,
-                len(additions),
             )
+            return False
 
     def start_demonstration(self) -> None:
         """Begin a fresh demonstration from this moment.
@@ -1936,7 +1933,7 @@ class LiveSession:
                 # the boundary be re-listed safely, and internal approval mail
                 # never spends the client budget.
                 _durable_quarantine = frozenset(
-                    r.gmail_id for r in self._demonstration.current.quarantine_records
+                    r.gmail_id for r in self._demonstration.quarantine_records
                 )
                 if self.account is None:
                     self._source = bootstrap.build_gmail_email_source(

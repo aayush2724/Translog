@@ -290,7 +290,7 @@ def test_quarantine_records_survive_session_restart(tmp_path: Any) -> None:
         clock=FixedClock(NOW),
     )
 
-    quarantine_ids = frozenset(r.gmail_id for r in s2._demonstration.current.quarantine_records)
+    quarantine_ids = frozenset(r.gmail_id for r in s2._demonstration.quarantine_records)
     assert "bad_msg_1" in quarantine_ids, "quarantine record must survive restart"
 
 
@@ -314,7 +314,7 @@ def test_one_mailbox_quarantine_isolated_from_another(tmp_path: Any) -> None:
     record_a = QuarantineRecord(gmail_id="only_in_a", internal_ts=SINCE, first_seen=NOW)
     store_a.record_quarantine((record_a,))
 
-    ids_b = frozenset(r.gmail_id for r in store_b.current.quarantine_records)
+    ids_b = frozenset(r.gmail_id for r in store_b.quarantine_records)
     assert "only_in_a" not in ids_b, "account A quarantine must not bleed into account B"
 
 

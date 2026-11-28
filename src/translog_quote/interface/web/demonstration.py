@@ -28,7 +28,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from translog_quote.errors import ContractViolation
 from translog_quote.observability import get_logger
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 _log = get_logger("interface.web.demonstration")
 
 DEMONSTRATION_FILE = "demonstration.json"
+QUARANTINE_FILE = "quarantine_records.json"
 
 
 def build_demonstration(
@@ -123,18 +124,6 @@ class Demonstration(BaseModel):
     arrived during a deploy is processed. ``None`` until the first successful
     poll writes one (seeded from ``operations_since`` on a fresh disk)."""
 
-    quarantine_records: tuple[QuarantineRecord, ...] = Field(default=())
-    """Gmail messages that failed to parse, keyed by Gmail id.
-
-    On restart these ids are passed to the email source as a ``quarantined_ids``
-    set, so they are skipped pre-get without spending the quota budget.  The
-    watermark is never held on their behalf: the durable record here is the
-    independent recovery path, so the watermark can advance freely past them.
-
-    Operators can inspect these ids in Gmail to decide whether manual recovery
-    is needed.  New records are appended after each poll; existing records are
-    never removed automatically (to preserve audit history)."""
-
     @property
     def is_active(self) -> bool:
         return self.started_at is not None
@@ -162,13 +151,6 @@ class Demonstration(BaseModel):
         """This demonstration, with the mail cutoff advanced to ``at``."""
         return self.model_copy(update={"last_poll_watermark": at})
 
-    def with_quarantine_records(
-        self, records: tuple[QuarantineRecord, ...]
-    ) -> Demonstration:
-        """This demonstration, with the quarantine records replaced."""
-        return self.model_copy(update={"quarantine_records": records})
-
-
 class DemonstrationFile:
     """Where the demonstration is remembered between runs.
 
@@ -180,11 +162,27 @@ class DemonstrationFile:
 
     def __init__(self, directory: Path) -> None:
         self._path = directory / DEMONSTRATION_FILE
+        self._quarantine_path = directory / QUARANTINE_FILE
         self.current = self._load()
+        self.quarantine_records: tuple[QuarantineRecord, ...] = self._load_quarantine()
 
     @property
     def path(self) -> Path:
         return self._path
+
+    def _load_quarantine(self) -> tuple[QuarantineRecord, ...]:
+        if not self._quarantine_path.exists():
+            return ()
+        try:
+            import json
+
+            raw = json.loads(self._quarantine_path.read_text(encoding="utf-8"))
+            return tuple(QuarantineRecord.model_validate(r) for r in raw)
+        except (OSError, ValueError) as exc:
+            _log.warning(
+                "Could not read %s (%s); starting with empty quarantine", self._quarantine_path, exc
+            )
+            return ()
 
     def _load(self) -> Demonstration:
         if not self._path.exists():
@@ -223,11 +221,16 @@ class DemonstrationFile:
             self.save(updated)
         return updated
 
-    def record_quarantine(self, records: tuple[QuarantineRecord, ...]) -> Demonstration:
-        """Persist updated quarantine records after a poll."""
-        updated = self.current.with_quarantine_records(records)
-        self.save(updated)
-        return updated
+    def record_quarantine(self, records: tuple[QuarantineRecord, ...]) -> None:
+        """Persist quarantine records to a separate file; does not touch the watermark."""
+        import json
+
+        self._quarantine_path.parent.mkdir(parents=True, exist_ok=True)
+        self._quarantine_path.write_text(
+            json.dumps([r.model_dump(mode="json") for r in records], indent=2),
+            encoding="utf-8",
+        )
+        self.quarantine_records = records
 
     def record_watermark(self, at: datetime) -> Demonstration:
         """Persist the mail cutoff after a successful poll. Written through so a
