@@ -328,12 +328,8 @@ def test_operations_covers_admits_mail_older_than_any_started_at(tmp_path: objec
     assert session._covers(NOW - timedelta(days=30)) is True
 
 
-def test_an_unapproved_clarification_draft_is_rederived_after_a_restart(tmp_path: object) -> None:
-    """Req B, end to end. An enquiry that drafts a clarification commits nothing
-    (NEEDS_INFO is uncommitted on purpose), so the watermark holds at its
-    message and a restart re-reads that email and re-derives the draft rather
-    than losing it. The whole workflow is real here — only the mailbox is a stub.
-    """
+def test_an_unapproved_clarification_draft_survives_a_filesystem_restart(tmp_path: object) -> None:
+    """The new process recovers the exact draft without a Gmail or extraction call."""
     settings = _operations(_base_settings(tmp_path), since=None)
 
     first = LiveSession(
@@ -347,22 +343,17 @@ def test_an_unapproved_clarification_draft_is_rederived_after_a_restart(tmp_path
     request_id = next(iter(first.requests))
     assert first.requests[request_id].state is RequestState.NEEDS_INFO
     assert first.requests[request_id].clarification is not None
-    # The draft is uncommitted, and the watermark did not pass its message.
+    # The legacy request and watermark remain usable by the previous release.
     assert JsonFileStore(tmp_path).get_request(request_id) is None
     assert first.demonstration.last_poll_watermark == ENQUIRY.received_at
 
-    # A restart: nothing to restore from the store, but the poll re-reads the
-    # enquiry (it is at/after the held watermark and was never committed) and
-    # rebuilds the same draft.
     second = LiveSession(
         settings,
-        source=StubSource(ENQUIRY),
+        source=StubSource(),
         sink=CollectingEmailSink(),
-        extractor=ScriptedExtractor(ENQUIRY_EXTRACTION),
+        extractor=ScriptedExtractor(),
         clock=FixedClock(NOW),
     )
-    assert second.requests == {}, "an uncommitted draft is not in the store to restore"
-    second.poll()
 
     assert second.requests[request_id].state is RequestState.NEEDS_INFO
     assert second.requests[request_id].clarification is not None

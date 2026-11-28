@@ -151,6 +151,7 @@ class Demonstration(BaseModel):
         """This demonstration, with the mail cutoff advanced to ``at``."""
         return self.model_copy(update={"last_poll_watermark": at})
 
+
 class DemonstrationFile:
     """Where the demonstration is remembered between runs.
 
@@ -197,12 +198,12 @@ class DemonstrationFile:
             return Demonstration()
 
     def save(self, demonstration: Demonstration) -> None:
-        self.current = demonstration
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             self._path.write_text(demonstration.model_dump_json(indent=2), encoding="utf-8")
         except OSError as exc:  # pragma: no cover - filesystem failure
             raise ContractViolation(f"Could not record the demonstration at {self._path}") from exc
+        self.current = demonstration
 
     def start(self, at: datetime) -> Demonstration:
         """Begin a new demonstration. Deletes nothing.

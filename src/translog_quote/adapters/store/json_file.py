@@ -35,6 +35,7 @@ import os
 import tempfile
 from typing import TYPE_CHECKING, Any
 
+from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.conversation import Thread
 from translog_quote.domain.workflow import QuotationRequest
 from translog_quote.errors import ContractViolation
@@ -103,6 +104,7 @@ class JsonFileStore:
 
     def __init__(self, directory: Path) -> None:
         self._directory = directory
+        self._drafts_path = directory / "clarification-drafts.json"
         self._requests_path = directory / REQUESTS_FILE
         self._threads_path = directory / THREADS_FILE
 
@@ -150,3 +152,46 @@ class JsonFileStore:
             self._threads_path,
             {key: value.model_dump(mode="json") for key, value in self._threads.items()},
         )
+
+    def all_drafts(self) -> tuple[DraftSnapshot, ...]:
+        return tuple(
+            DraftSnapshot.model_validate(entry["snapshot"])
+            for entry in _read_object(self._drafts_path).values()
+        )
+
+    def save_draft(self, snapshot: DraftSnapshot) -> None:
+        drafts = _read_object(self._drafts_path)
+        request_id = snapshot.request.request_id
+        if request_id not in drafts:
+            drafts[request_id] = {"snapshot": snapshot.model_dump(mode="json"), "claimed": False}
+            _write_object(self._drafts_path, drafts)
+
+    def claim_draft(self, snapshot: DraftSnapshot) -> bool:
+        drafts = _read_object(self._drafts_path)
+        request_id = snapshot.request.request_id
+        entry = drafts.get(request_id)
+        if (
+            entry is None
+            or entry["claimed"]
+            or entry["snapshot"] != snapshot.model_dump(mode="json")
+        ):
+            return False
+        drafts[request_id]["claimed"] = True
+        _write_object(self._drafts_path, drafts)
+        return True
+
+    def draft_claimed(self, request_id: str) -> bool:
+        return bool(_read_object(self._drafts_path)[request_id]["claimed"])
+
+    def release_draft(self, request_id: str) -> None:
+        drafts = _read_object(self._drafts_path)
+        drafts[request_id]["claimed"] = False
+        _write_object(self._drafts_path, drafts)
+
+    def finish_draft(self, request: QuotationRequest, thread: Thread | None) -> None:
+        self.save_request(request)
+        if thread is not None:
+            self.save_thread(thread)
+        drafts = _read_object(self._drafts_path)
+        drafts.pop(request.request_id, None)
+        _write_object(self._drafts_path, drafts)

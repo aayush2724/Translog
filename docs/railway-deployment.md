@@ -332,3 +332,23 @@ On Railway (needs the real variables; cannot be proven locally):
 - Restart counting: after `restartPolicyMaxRetries` consecutive failures the
   service stays crashed until a manual Redeploy; systemd's unlimited restarts
   have no exact equivalent here.
+
+## Clarification drafts and rollback
+
+Pending drafts use the mailbox-scoped Redis hashes
+`translog:store:<state-id>:clarification-drafts` and
+`translog:store:<state-id>:clarification-claims`. Existing request, thread and
+watermark records keep their previous formats. The Gmail cutoff stays behind
+unapproved draft inputs so an older web release can replay them. On upgrade,
+the web service restores a saved draft directly and preserves its request ID
+and approval requirement.
+
+Before rolling back, quiesce the web service and check the claim hash for each
+mailbox. Resolve outstanding claims before routing operators to the older
+release. An outstanding claim means a clarification action started and lacks
+a recorded outcome. A timeout or restart can leave it uncertain whether Gmail
+accepted the message. Check the mailbox’s Sent folder and the request’s audit
+trail before an administrator reconciles the outcome. The older release
+cannot enforce a claim. Keep the draft and claim hashes through rollback so
+the newer release can recover pending work and recognise decisions committed
+by the older release.

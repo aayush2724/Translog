@@ -453,3 +453,58 @@ def test_a_contract_violation_is_logged_in_full_before_it_propagates() -> None:
     logged = [r.getMessage() for r in records if r.levelno == logging.WARNING]
     assert len(logged) == 1
     assert logged[0].startswith("extraction contract violation: Model did not return valid JSON")
+
+
+def test_null_unit_placeholders_leave_valid_measurements_intact() -> None:
+    payload = {
+        "cargo_type": {"status": "stated", "value": "non haz", "unit": None},
+        "is_chemical": {"status": "stated", "value": False, "unit": None},
+        "msds_attached": {"status": "not_stated", "unit": None},
+        "weight_kg": {"status": "stated", "value": 220, "unit": "lb", "evidence": "220 lb"},
+        "dimensions_in": {
+            "status": "stated",
+            "value": {"length": 100, "width": 80, "height": 60, "unit": "cm"},
+            "unit": None,
+        },
+    }
+    adapter, _ = adapter_for(envelope(json.dumps(payload)))
+
+    result = adapter.extract_shipment("220 lb, 100 x 80 x 60 cm, non haz")
+
+    assert result.weight_kg.value == pytest.approx(99.8, abs=0.1)
+    assert result.dimensions_in.value is not None
+    assert result.dimensions_in.value.length == pytest.approx(39.4, abs=0.1)
+    assert result.is_chemical.value is False
+
+
+@pytest.mark.parametrize("unit", ["furlongs", None])
+def test_unknown_or_missing_weight_unit_requires_clarification(unit: str | None) -> None:
+    payload = {"weight_kg": {"status": "stated", "value": 220, "unit": unit}}
+    adapter, _ = adapter_for(envelope(json.dumps(payload)))
+
+    result = adapter.extract_shipment("220 per shipment")
+
+    assert result.weight_kg.status is FieldStatus.INVALID
+    assert result.weight_kg.value is None
+
+
+def test_non_null_unit_on_other_field_still_fails_strict_validation() -> None:
+    payload = {"commodity": {"status": "stated", "value": "cotton", "unit": "kg"}}
+    adapter, _ = adapter_for(envelope(json.dumps(payload)))
+
+    with pytest.raises(ContractViolation, match=r"commodity\.unit"):
+        adapter.extract_shipment("cotton")
+
+
+def test_conflicting_dimension_units_are_never_silently_selected() -> None:
+    payload = {
+        "dimensions_in": {
+            "status": "stated",
+            "value": {"length": 24, "width": 24, "height": 24, "unit": "cm"},
+            "unit": "in",
+        }
+    }
+    adapter, _ = adapter_for(envelope(json.dumps(payload)))
+
+    with pytest.raises(ContractViolation, match="Conflicting dimension units"):
+        adapter.extract_shipment("24 x 24 x 24")

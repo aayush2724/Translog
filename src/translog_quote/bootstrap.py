@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     )
     from translog_quote.ports.mailbox_consent import MailboxConsent
     from translog_quote.ports.mailbox_credentials import MailboxCredentialStore
+    from translog_quote.ports.store import DraftStorePort
 
 __all__ = [
     "Settings",
@@ -320,7 +321,7 @@ def _state_dir_for(settings: Settings, account_id: str | None) -> Path:
     return account_state_dir(settings, account_id)
 
 
-def build_persistent_store(settings: Settings, *, account_id: str | None = None) -> StorePort:
+def build_persistent_store(settings: Settings, *, account_id: str | None = None) -> DraftStorePort:
     """A store that outlives the process, under the git-ignored state directory.
 
     Asked for explicitly. The in-memory store stays the default everywhere, so

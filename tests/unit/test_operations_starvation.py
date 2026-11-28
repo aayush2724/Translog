@@ -164,13 +164,10 @@ def test_a_backlog_of_drafts_stops_starving_newer_mail_across_polls(tmp_path: ob
 # --- restart reconstruction preserves the behavior ------------------------------
 
 
-def test_a_restart_re_derives_the_drafts_and_still_reaches_the_newer_mail(
+def test_an_empty_legacy_store_can_still_replay_drafts_to_reach_newer_mail(
     tmp_path: object,
 ) -> None:
-    """The drafts commit nothing, so a restart finds an empty store and the held
-    watermark. The first post-restart poll re-derives the drafts (re-reading
-    them, as designed) and the next reaches the newer message — the same shape as
-    before the restart, not a regression into starvation."""
+    """An older deployment can replay the draft inputs using the legacy watermark."""
     settings = _operations(_base_settings(tmp_path), since=SEED)
 
     first, _ = _ops_session(settings, transport=_backlog_transport(), durable=InMemoryStore())
@@ -179,10 +176,9 @@ def test_a_restart_re_derives_the_drafts_and_still_reaches_the_newer_mail(
     assert _mids(first) == {"<d1@x>", "<d2@x>", "<d3@x>", "<new@x>"}
     held = first.demonstration.last_poll_watermark
 
-    # Restart: a fresh durable store (nothing was committed) and a fresh run
-    # state, but the same persisted watermark under the same state dir.
+    # Model the prior release seeing the legacy state but no draft sidecar.
     second, _ = _ops_session(settings, transport=_backlog_transport(), durable=InMemoryStore())
-    assert second.requests == {}, "an uncommitted draft is not in the store to restore"
+    assert second.requests == {}
     assert second.demonstration.last_poll_watermark == held
 
     second.poll()  # re-reads and re-derives the three drafts
@@ -214,16 +210,8 @@ def test_advance_watermark_holds_behind_a_needs_info_draft_not_in_scope(tmp_path
     session = _bare_session(settings, durable=InMemoryStore())
     session._demonstration.record_watermark(SEED)
 
-    draft_enquiry = _email("<draft@x>", NOW.replace(hour=9))  # older, uncommitted
-    draft_record = RECORD.model_copy(update={"request_id": "R-draft"})
-    session.requests["R-draft"] = LiveRequest(
-        request_id="R-draft",
-        client_address="client@example.com",
-        state=RequestState.NEEDS_INFO,
-        record=draft_record,
-        validation=validate_shipment(draft_record),
-        enquiry=draft_enquiry,
-    )
+    draft_enquiry = _email("<draft@x>", NOW.replace(hour=9))
+    session._route(draft_enquiry)
     # A newer message that IS committed (recorded in a durable thread).
     session._durable.save_thread(Thread(request_id="R-c", message_ids=("<committed@x>",)))
     committed = _email("<committed@x>", NOW.replace(hour=11))

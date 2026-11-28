@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from datetime import date
 
     from translog_quote.domain.clarification import ClarificationMessage, UnresolvedPlace
+    from translog_quote.domain.clarification.pending import PendingDraft
     from translog_quote.domain.conversation import CorrelationPolicy
     from translog_quote.domain.email import RawEmail
     from translog_quote.domain.quotation import Approved
@@ -186,6 +187,12 @@ class InboundRouter:
         does not ask still gets the previous behaviour.
         """
         return any(message_id in thread.message_ids for thread in self._store.all_threads())
+
+    def draft_envelope(self, request_id: str) -> tuple[PendingDraft, int]:
+        return self._workflow.draft_envelope(request_id)
+
+    def restore_draft(self, request_id: str, draft: PendingDraft, round_number: int) -> None:
+        self._workflow.restore_draft(request_id, draft, round_number)
 
     def pending_draft(self, request_id: str) -> ClarificationMessage | None:
         """The draft holding this request at NEEDS_INFO, if there is one."""

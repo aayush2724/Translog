@@ -530,16 +530,9 @@ def _occurrence(events: list[AuditEvent], name: str, index: int) -> AuditEvent |
 def _nth_distinct_email(events: list[AuditEvent], index: int) -> AuditEvent | None:
     """The nth distinct *message*, in arrival order — not the nth event.
 
-    Counting raw `email_received` events counts the same message twice. A
-    request still awaiting its clarification is deliberately not persisted, so
-    every new session re-ingests its enquiry from the mailbox and appends
-    another event carrying the very same Message-ID. Indexing that made an
-    enquiry processed twice look exactly like a client reply: the timeline
-    showed "Client reply received" beneath "Clarification awaiting approval",
-    which cannot both be true.
-
-    The Message-ID is what actually distinguishes one message from another, so
-    that is what is counted.
+    Older releases re-ingested enquiries that still had an unsent clarification
+    draft at restart. The audit can therefore carry the same Message-ID more
+    than once. Only a different message can advance the reply row.
     """
     first_seen: dict[str, AuditEvent] = {}
     for event in events:
@@ -1583,6 +1576,7 @@ def request_detail(session: LiveSession, request: LiveRequest) -> Json:
             "sent_body": _sent_clarification_text(session, request),
             "edited_body_max_chars": EDITED_BODY_MAX_CHARS,
             "awaiting_approval": request.awaiting_clarification_approval,
+            "delivery_uncertain": request.clarification_delivery_uncertain,
         },
         "clarification_sent_by": request.clarification_sent_by,
         # A reply is already here and cannot be processed until a person sends

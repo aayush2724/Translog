@@ -360,3 +360,20 @@ def test_no_error_message_repeats_a_credential(tmp_path: Path) -> None:
     message = str(excinfo.value)
     for secret in ("not-a-real-refresh-token", "not-a-real-client-secret", "not-a-real-client-id"):
         assert secret not in message
+
+
+def test_clarification_send_does_not_retry_an_ambiguous_server_error(tmp_path: Path) -> None:
+    client = RecordingClient(ok({"access_token": "at"}), httpx.Response(503))
+    transport = HttpxGmailSendTransport(
+        token_path=write_token(tmp_path),
+        timeout_seconds=5,
+        max_retries=3,
+        client=client,  # type: ignore[arg-type]
+    )
+    sink = GmailEmailSink(transport, sender_address=SENDER)
+
+    with pytest.raises(TransientFailure):
+        sink.send_once(MESSAGE)
+
+    assert len(client.requests) == 2  # one token request, one Gmail send POST
+    assert sink.sent == []

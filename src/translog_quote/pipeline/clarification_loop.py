@@ -33,6 +33,7 @@ from translog_quote.domain.clarification import (
     location_question,
     past_ship_date_question,
 )
+from translog_quote.domain.clarification.pending import PendingDraft
 from translog_quote.domain.clarification.questions import FIELD_LABELS
 from translog_quote.domain.email import OutboundMessage
 from translog_quote.domain.extraction import (
@@ -147,16 +148,6 @@ FOLLOWUP_BODY = (
 
 
 @dataclass(frozen=True, slots=True)
-class _PendingDraft:
-    """A clarification written but not released, and where it would go."""
-
-    message: ClarificationMessage
-    to_address: str
-    subject: str
-    in_reply_to: str
-
-
-@dataclass(frozen=True, slots=True)
 class TurnOutcome:
     """Everything one inbound message produced. Nothing hidden in the object."""
 
@@ -241,7 +232,7 @@ class ClarificationWorkflow:
         self._machine = StateMachine()
         self._max_rounds = max_rounds
         self._rounds: dict[str, int] = {}
-        self._pending: dict[str, _PendingDraft] = {}
+        self._pending: dict[str, PendingDraft] = {}
 
     # ------------------------------------------------------------------ api --
 
@@ -756,7 +747,7 @@ class ClarificationWorkflow:
         #
         # Nothing is handed to the EmailSink here. Releasing the draft happens
         # in `approve_clarification`, and only a person can call it.
-        self._pending[request_id] = _PendingDraft(
+        self._pending[request_id] = PendingDraft(
             message=clarification,
             to_address=email.from_address,
             subject=_reply_subject(email.subject, clarification.subject),
@@ -859,7 +850,7 @@ class ClarificationWorkflow:
         state = self._advance(request_id, stored.state, RequestState.NEEDS_INFO)
         self._store.save_request(stored.model_copy(update={"state": state, "record": cleared}))
 
-        self._pending[request_id] = _PendingDraft(
+        self._pending[request_id] = PendingDraft(
             message=clarification,
             to_address=to_address,
             subject=_reply_subject(subject, clarification.subject),
@@ -959,7 +950,7 @@ class ClarificationWorkflow:
         state = self._advance(request_id, stored.state, RequestState.NEEDS_INFO)
         self._store.save_request(stored.model_copy(update={"state": state, "record": cleared}))
 
-        self._pending[request_id] = _PendingDraft(
+        self._pending[request_id] = PendingDraft(
             message=clarification,
             to_address=to_address,
             subject=_reply_subject(subject, clarification.subject),
@@ -987,6 +978,13 @@ class ClarificationWorkflow:
 
     # ------------------------------------------------------------- approval --
 
+    def draft_envelope(self, request_id: str) -> tuple[PendingDraft, int]:
+        return self._pending[request_id], self._rounds[request_id]
+
+    def restore_draft(self, request_id: str, draft: PendingDraft, round_number: int) -> None:
+        self._pending[request_id] = draft
+        self._rounds[request_id] = round_number
+
     def pending_draft(self, request_id: str) -> ClarificationMessage | None:
         """The draft waiting on a person, if there is one."""
         held = self._pending.get(request_id)
@@ -1013,12 +1011,9 @@ class ClarificationWorkflow:
         be popped on the way in, which meant a send that raised — an expired
         credential, a scope the token does not hold, a provider outage — took
         the pending draft with it. The request stayed in NEEDS_INFO with nothing
-        left to approve: the operator's next click answered "no clarification
-        draft is awaiting approval", the client's reply stayed deferred behind a
-        clarification that had never gone out, and the audit trail recorded an
-        approval with no send beside it. Holding the draft until the send
-        succeeds makes the operation retryable, which is the correct shape for
-        something that depends on a remote service.
+        left to approve. Keeping the draft lets the caller retry an explicit
+        provider rejection. The live desk holds ambiguous delivery attempts for
+        verification.
         """
         held = self._pending.get(request_id)
         if held is None:
@@ -1037,10 +1032,10 @@ class ClarificationWorkflow:
 
         # Everything after this line is contingent on the provider accepting the
         # message. If `send` raises, it propagates: the draft is still pending,
-        # the state is still NEEDS_INFO, nothing was persisted, and the operator
-        # can approve again once the cause is fixed.
+        # the state is still NEEDS_INFO, and the caller can reconcile the outcome.
         edited = body_text.replace("\r\n", "\n").strip()
-        self._sink.send(
+        send_once = getattr(self._sink, "send_once", self._sink.send)
+        send_once(
             OutboundMessage(
                 request_id=request_id,
                 to_address=held.to_address,
@@ -1212,6 +1207,7 @@ class ClarificationWorkflow:
                 state=state,
                 record=record,
                 client_address=email.from_address,
+                manual_review_notes=tuple(notes),
             )
         )
         empty = ExtractionResult()

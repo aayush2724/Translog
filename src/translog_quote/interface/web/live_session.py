@@ -24,10 +24,9 @@ The two gates are unchanged and unreachable from here without a person:
   `RecordedDecisionGate` one explicit decision and then runs the existing
   `QuotationStage`. Nothing in this module calls the email sink itself.
 
-Persistence follows the same commit-point rule as the CLI: the working store is
-in memory, and the durable store is written only once something irreversible
-has happened. A session that ends at a gate having sent nothing leaves the
-demonstration exactly where it was.
+The working store is in memory. Clarification drafts use a separate durable
+snapshot while they await a decision. Approvals and closures promote the
+request and its thread to the regular durable store.
 """
 
 from __future__ import annotations
@@ -42,6 +41,7 @@ from typing import TYPE_CHECKING
 from translog_quote import bootstrap
 from translog_quote.config import WebCargoMode
 from translog_quote.domain.clarification import UnresolvedPlace
+from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
     INTERNAL_SUBJECT_PREFIX,
@@ -124,8 +124,8 @@ if TYPE_CHECKING:
         EmailSource,
         ExtractionPort,
         LocationResolverPort,
-        StorePort,
     )
+    from translog_quote.ports.store import DraftStorePort
 
 #: How many mailbox messages one poll may read. A conversation is an enquiry
 #: and its replies; a small ceiling, not a mailbox scan.
@@ -255,6 +255,7 @@ class LiveRequest:
     carried_fields: tuple[str, ...] = ()
     stated_count: int = 0
     clarification: ClarificationMessage | None = None
+    clarification_delivery_uncertain: bool = False
     clarification_sent_by: str | None = None
     manual_review_notes: tuple[str, ...] = ()
     resolved_by: str | None = None
@@ -452,7 +453,7 @@ class LiveSession:
         source: EmailSource | None = None,
         sink: EmailSink | None = None,
         extractor: ExtractionPort | None = None,
-        durable: StorePort | None = None,
+        durable: DraftStorePort | None = None,
         clock: ClockPort | None = None,
         audit: CollectingAudit | None = None,
         resolver: LocationResolverPort | None = None,
@@ -494,6 +495,9 @@ class LiveSession:
             if durable is not None
             else bootstrap.build_persistent_store(settings, account_id=account_id)
         )
+        self._draft_snapshots: dict[str, DraftSnapshot] = {}
+        self._drafts_to_save: set[str] = set()
+        self._drafts_to_finish: set[str] = set()
         self._working = bootstrap.build_memory_store()
         bootstrap.seed_store(self._working, self._durable)
 
@@ -554,14 +558,7 @@ class LiveSession:
         self.outside_demonstration = 0
         self.skipped_internal = 0
         self.blocked_messages = 0
-        # Messages this process has already routed. The durable store only
-        # remembers messages whose work was *committed*, and an enquiry waiting
-        # on its clarification commits nothing on purpose — so without this,
-        # every poll would re-extract every open enquiry, at one live model
-        # call each. That was expensive when a person pressed the button; with
-        # the server polling on a timer it would be unbounded. A deferred
-        # message is deliberately not added: it has to be retried once its
-        # clarification has gone out.
+        # Deferred messages stay unseen so they can be retried after approval.
         self._routed: set[str] = set()
         self.last_poll_new = 0
         self.last_poll_at: datetime.datetime | None = None
@@ -642,6 +639,7 @@ class LiveSession:
         # poll survived is still reported rather than shown as a healthy desk.
         self.last_poll_error = None
         self._extraction_failed_this_poll = False
+        self._flush_drafts()
         received = self._fetch(since=self._mail_cutoff())
         client_mail = [email for email in received if not self._is_internal(email)]
         self.skipped_internal = len(received) - len(client_mail)
@@ -796,35 +794,12 @@ class LiveSession:
         return cutoff is None or received_at >= cutoff
 
     def _advance_watermark(self, in_scope: list[RawEmail]) -> None:
-        """Persist the mail cutoff, never past a message not durably committed.
+        """Persist the Gmail cutoff while retaining replay for older releases.
 
-        A message is *settled* only when its id is recorded in a durable thread
-        (``commit_request``/``commit_thread`` write it); a NEEDS_INFO draft and a
-        deferred reply commit nothing, so they stay uncommitted and the cutoff
-        must not pass them — a restart re-reads and re-derives them. When
-        everything handled this poll is settled the cutoff advances to the newest
-        handled; otherwise it holds at the oldest uncommitted message.
-
-        An unresolved NEEDS_INFO draft is now *skipped* by the fetch once it has
-        been handled this run (so it stops starving newer mail), which means it
-        is no longer in ``in_scope`` to pin the cutoff on its own. Its enquiry is
-        added back to the uncommitted set here, from the live requests, so the
-        watermark still never advances past it — the invariant is preserved by
-        holding at the request, not by re-reading it every poll.
-
-        Examined-floor (Fix C): when ``in_scope`` is empty but the Gmail source
-        did examine messages this poll (all of them internal/handled/outbound),
-        the watermark advances to the newest examined timestamp. This prevents a
-        stall where every poll spends its entire get budget on skippable mail and
-        can never make forward progress. Safe whether or not the budget was
-        exhausted: unexamined messages are always NEWER than examined ones (the
-        drain is oldest-first), so the next ``after:`` window still covers them.
-
-        Truncation guard: when ``_list_ids`` hit ``_LIST_ID_CAP`` with pages
-        remaining, older messages in the window were not listed. Advancing the
-        watermark could push them outside the next ``after:`` window. The
-        watermark is held until fix A + fix B together reduce the listed set
-        below the cap (documented limitation; logged at WARNING)."""
+        The current build restores drafts directly. The legacy cutoff still
+        covers pending draft inputs so an older build can re-derive them.
+        Quarantine and the examined-ceiling rules otherwise apply as before.
+        """
         previous = self._demonstration.current.last_poll_watermark
         # Per-poll state from the Gmail source (duck-typed; demo/stub sources
         # expose none of these, which is correct — they have no get budget).
@@ -841,24 +816,23 @@ class LiveSession:
             )
             return
 
+        draft_cutoffs = [
+            snapshot.checkpoint_at
+            for snapshot in self._draft_snapshots.values()
+            if snapshot.checkpoint_at is not None
+        ]
         if not in_scope:
             if examined is not None:
-                # Every message examined this poll was safely skippable.
-                # Advance past them so the next poll starts from a newer window.
                 watermark = examined if previous is None else max(previous, examined)
+                if draft_cutoffs:
+                    watermark = min(watermark, *draft_cutoffs)
                 if watermark != previous:
                     self._demonstration.record_watermark(watermark)
             return
 
         committed = {mid for thread in self._durable.all_threads() for mid in thread.message_ids}
         uncommitted = [e.received_at for e in in_scope if e.message_id not in committed]
-        uncommitted += [
-            request.enquiry.received_at
-            for request in self.requests.values()
-            if request.state is RequestState.NEEDS_INFO
-            and request.enquiry is not None
-            and request.enquiry.message_id not in committed
-        ]
+        uncommitted.extend(draft_cutoffs)
         # Quarantined messages no longer pin the watermark: they are durably
         # recorded in the demonstration store and skipped pre-get on restart
         # (see _persist_new_quarantines, quarantined_ids in GmailEmailSource).
@@ -926,6 +900,7 @@ class LiveSession:
         makes "only the current request is active" true of the session rather
         than of the page rendering it.
         """
+        self._flush_drafts()
         self._demonstration.start(self._clock.now())
         self.requests = {
             request_id: request
@@ -1085,12 +1060,18 @@ class LiveSession:
 
         request = self._awaiting_clarification(request_id)
         edited = _checked_edited_body(body_text)
-        self._router.approve(request.request_id, by=who, body_text=edited)
+        self._claim_draft(request)
+        try:
+            self._router.approve(request.request_id, by=who, body_text=edited)
+        except PermanentFailure:
+            # A provider refusal guarantees this attempt did not deliver mail.
+            self._durable.release_draft(request.request_id)
+            request.clarification_delivery_uncertain = False
+            raise
 
-        stored = self._working.get_request(request.request_id)
-        request.state = stored.state if stored else RequestState.CLARIFICATION_SENT
+        request.state = RequestState.CLARIFICATION_SENT
         request.clarification_sent_by = who
-        bootstrap.commit_request(self._working, self._durable, request.request_id)
+        self._finalize_draft(request)
 
     def close_clarification(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
         """Close a request without sending its clarification draft.
@@ -1110,10 +1091,10 @@ class LiveSession:
         if not who:
             raise LiveSequenceError("A request can only be closed by a named person.")
         request = self._awaiting_clarification(request_id)
+        self._claim_draft(request)
         self._router.close_clarification(request.request_id, by=who, note=note)
 
         stored = self._working.get_request(request.request_id)
-        bootstrap.commit_request(self._working, self._durable, request.request_id)
         request.state = RequestState.RESOLVED
         request.clarification = None
         if stored is not None:
@@ -1121,6 +1102,7 @@ class LiveSession:
             request.resolved_at = stored.resolved_at
             request.resolution_note = stored.resolution_note
             request.settled_at = stored.settled_at
+        self._finalize_draft(request)
         return request
 
     def decide(
@@ -2132,7 +2114,8 @@ class LiveSession:
         # client's reply — which arrives after the new cutoff and is therefore
         # legitimately in scope — must bring its request into focus rather than
         # advance one the interface refuses to show. `include` is idempotent.
-        self._demonstration.include(routed.request_id)
+        if outcome.clarification is None or outcome.state is not RequestState.NEEDS_INFO:
+            self._demonstration.include(routed.request_id)
 
         request.state = outcome.state
         request.record = outcome.record
@@ -2160,10 +2143,9 @@ class LiveSession:
         self.requests[routed.request_id] = request
         self._note_rate_preference(request, email)
 
-        # A merged reply is worth keeping whatever happens next; a draft that
-        # nobody has approved is not, and persisting it would leave the request
-        # unable to advance in any later session.
-        if outcome.state is not RequestState.NEEDS_INFO:
+        if request.awaiting_clarification_approval:
+            self._persist_draft(request, checkpoint_at=email.received_at)
+        elif outcome.state is not RequestState.NEEDS_INFO:
             bootstrap.commit_request(self._working, self._durable, routed.request_id)
         elif not request.looks_like_an_enquiry:
             # An ordinary inbox message that carried no shipment. Record only
@@ -2489,7 +2471,8 @@ class LiveSession:
             elif outcome.returned == 0:
                 self._hand_over_no_rates(
                     request,
-                    "WebCargo returned no rates for this shipment. Please contact the client manually.",
+                    "WebCargo returned no rates for this shipment. "
+                    "Please contact the client manually.",
                     {"reason": "no_rates_returned"},
                 )
             else:
@@ -2893,6 +2876,7 @@ class LiveSession:
         request.clarification = draft
         request.rate_failure = None
         request.rate_job_id = None
+        self._persist_draft(request)
 
     def _draft_ship_date_clarification(self, request: LiveRequest, stated: datetime.date) -> None:
         """Ask the client for a current shipment date instead of refusing the
@@ -2938,6 +2922,7 @@ class LiveSession:
                 bootstrap.commit_request(self._working, self._durable, request.request_id)
             return
         request.clarification = draft
+        self._persist_draft(request)
 
     def _resolve_goods_type(self, request: LiveRequest) -> tuple[str | None, str | None]:
         """The Goods Type to search under, and its source, or ``(None, None)`` to
@@ -3210,6 +3195,107 @@ class LiveSession:
             )
         return held[0]
 
+    def _persist_draft(
+        self, request: LiveRequest, *, checkpoint_at: datetime.datetime | None = None
+    ) -> None:
+        request_id = request.request_id
+        stored = self._working.get_request(request_id)
+        assert stored is not None
+        draft, round_number = self._router.draft_envelope(request_id)
+        thread = next((t for t in self._working.all_threads() if t.request_id == request_id), None)
+        previous = self._durable.get_request(request_id)
+        previous_thread = next(
+            (t for t in self._durable.all_threads() if t.request_id == request_id), None
+        )
+        self._draft_snapshots[request_id] = DraftSnapshot(
+            request=stored,
+            thread=thread,
+            draft=draft,
+            round_number=round_number,
+            subject=request.subject,
+            enquiry=request.enquiry,
+            checkpoint_at=checkpoint_at,
+            previous_state=previous.state if previous is not None else None,
+            previous_message_ids=previous_thread.message_ids if previous_thread else (),
+        )
+        self._drafts_to_save.add(request_id)
+        self._save_draft(request_id)
+
+    def _save_draft(self, request_id: str) -> None:
+        snapshot = self._draft_snapshots[request_id]
+        self._durable.save_draft(snapshot)
+        if snapshot.checkpoint_at is not None:
+            self._demonstration.include(request_id)
+        self._drafts_to_save.discard(request_id)
+
+    def _claim_draft(self, request: LiveRequest) -> None:
+        request_id = request.request_id
+        if request_id in self._drafts_to_save:
+            self._save_draft(request_id)
+        if request.clarification_delivery_uncertain:
+            raise LiveSequenceError("Check Gmail Sent before retrying this clarification.")
+        # Mark the attempt before contacting Gmail. An exception from the claim
+        # can mean Redis accepted it but its response was lost.
+        request.clarification_delivery_uncertain = True
+        if not self._durable.claim_draft(self._draft_snapshots[request_id]):
+            raise LiveSequenceError(
+                "This clarification was already acted on or changed. Refresh the request."
+            )
+
+    def _finalize_draft(self, request: LiveRequest) -> None:
+        self._drafts_to_finish.add(request.request_id)
+        self._finish_draft(request.request_id)
+
+    def _finish_draft(self, request_id: str) -> None:
+        stored = self._working.get_request(request_id)
+        assert stored is not None
+        self._durable.finish_draft(stored, self._draft_snapshots[request_id].thread)
+        self._draft_snapshots.pop(request_id)
+        self._drafts_to_finish.discard(request_id)
+        self.requests[request_id].clarification_delivery_uncertain = False
+
+    def _flush_drafts(self) -> None:
+        for request_id in tuple(self._drafts_to_save):
+            self._save_draft(request_id)
+        for request_id in tuple(self._drafts_to_finish):
+            self._finish_draft(request_id)
+
+    def _restore_drafts(self, threads: dict[str, Thread]) -> None:
+        for snapshot in self._durable.all_drafts():
+            request_id = snapshot.request.request_id
+            if not self.operations_mode and not self.in_demonstration(request_id):
+                continue
+            committed = self._durable.get_request(request_id)
+            committed_thread = threads.get(request_id)
+            if committed is not None and (
+                committed.state != snapshot.previous_state
+                or (committed_thread.message_ids if committed_thread else ())
+                != snapshot.previous_message_ids
+            ):
+                # An older release may have handled this draft from Gmail before
+                # upgrading again. Its committed decision wins over the sidecar.
+                if committed_thread is None or (
+                    committed_thread.message_ids == snapshot.previous_message_ids
+                    and committed.state in {RequestState.CLARIFICATION_SENT, RequestState.RESOLVED}
+                ):
+                    # The file adapter can have written the decision before its thread.
+                    committed_thread = snapshot.thread
+                self._durable.finish_draft(committed, committed_thread)
+                if committed_thread is not None:
+                    self._working.save_thread(committed_thread)
+                continue
+            self._working.save_request(snapshot.request)
+            if snapshot.thread is not None:
+                self._working.save_thread(snapshot.thread)
+            self._router.restore_draft(request_id, snapshot.draft, snapshot.round_number)
+            request = self._restored_request(snapshot.request, snapshot.thread)
+            request.subject = snapshot.subject
+            request.enquiry = snapshot.enquiry
+            request.clarification = snapshot.draft.message
+            request.clarification_delivery_uncertain = self._durable.draft_claimed(request_id)
+            self.requests[request_id] = request
+            self._draft_snapshots[request_id] = snapshot
+
     def _restore(self) -> None:
         """Rebuild the interface's view of requests an earlier session persisted.
 
@@ -3229,17 +3315,13 @@ class LiveSession:
         way, so correlation and duplicate protection lose no history.
         """
         threads = {thread.request_id: thread for thread in self._durable.all_threads()}
-        if self.operations_mode:
-            for stored in self._durable.all_requests():
-                self.requests[stored.request_id] = self._restored_request(
-                    stored, threads.get(stored.request_id)
-                )
-            return
-        for request_id, thread in threads.items():
-            followed = self._durable.get_request(request_id)
-            if followed is None or not self.in_demonstration(request_id):
-                continue
-            self.requests[request_id] = self._restored_request(followed, thread)
+        for stored in self._durable.all_requests():
+            thread = threads.get(stored.request_id)
+            if self.operations_mode or (
+                thread is not None and self.in_demonstration(stored.request_id)
+            ):
+                self.requests[stored.request_id] = self._restored_request(stored, thread)
+        self._restore_drafts(threads)
 
     #: Pre-send rate states whose in-memory packet is never persisted. A restart
     #: that finds one rewinds it to VALIDATED so the normal rate pass rebuilds a

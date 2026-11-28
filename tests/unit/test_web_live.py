@@ -1639,28 +1639,21 @@ def test_nothing_is_sent_before_the_click(
 # --- the phantom reply: an enquiry re-ingested is not a client reply -------------
 
 
-def test_re_ingesting_the_same_enquiry_is_not_a_client_reply(
+def test_a_restored_draft_does_not_show_a_phantom_client_reply(
     settings: Settings, sink: CollectingEmailSink
 ) -> None:
-    """The bug this class of test exists for.
-
-    A request awaiting its clarification is deliberately not persisted, so a
-    new session re-ingests the same enquiry and appends a second
-    `email_received` for the very same Message-ID. The timeline identified the
-    reply as "the second email_received", so the screen showed "Client reply
-    received" beneath "Clarification awaiting approval" — two things that
-    cannot both be true, on a request whose client had not replied at all.
-    """
+    """Restart skips the original email, and duplicate legacy audit events are safe."""
     first = session_for(settings, sink)
     first.poll()
 
-    second = session_for(settings, sink)  # a fresh process, same mailbox
+    second = session_for(settings, sink)
     second.poll()
 
     events = [e for e in second.audit.events if e.event.value == "email_received"]
-    assert len(events) == 2, "the same enquiry really is recorded twice"
-    assert len({e.detail["message_id"] for e in events}) == 1, "but it is one message"
+    assert len(events) == 1, "the restored draft must not re-ingest its enquiry"
 
+    # Previous releases did re-ingest this email and recorded its ID again.
+    second.audit.record(events[0])
     rows = {row["key"]: row for row in timeline_of(second)}
     assert rows["reply_received"]["state"] != "done"
     assert rows["reply_received"]["at"] is None

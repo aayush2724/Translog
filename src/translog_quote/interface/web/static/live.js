@@ -1361,7 +1361,12 @@ function sectionClarification(detail) {
       ? el("p", { class: "muted small" }, "Sent as rewritten by the approver, in place of the composed draft.")
       : null,
   ];
-  if (clar.awaiting_approval && !detail.is_enquiry) {
+  if (clar.delivery_uncertain) {
+    children.push(el("div", { class: "banner banner-amber" },
+      "Clarification delivery needs verification",
+      el("span", { class: "sub" },
+        "Check the mailbox’s Sent folder and ask an administrator to reconcile this draft.")));
+  } else if (clar.awaiting_approval && !detail.is_enquiry) {
     /* Extraction found no shipment in this message, so the "missing fields"
        are all of them and the draft would be a cargo questionnaire sent to
        whoever happened to email us. Offering the button here is how a

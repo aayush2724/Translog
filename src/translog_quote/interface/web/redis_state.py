@@ -94,8 +94,8 @@ class RedisDemonstrationStore:
             return Demonstration()
 
     def save(self, demonstration: Demonstration) -> None:
-        self.current = demonstration
         self._client.set(self._key, demonstration.model_dump_json())
+        self.current = demonstration
 
     def start(self, at: datetime) -> Demonstration:
         started = Demonstration(started_at=at)

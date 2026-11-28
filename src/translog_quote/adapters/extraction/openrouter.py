@@ -316,17 +316,17 @@ def _normalise_units(payload: dict[str, Any]) -> None:
     contract (kilograms / inches only), so older-format output still parses.
     Anything malformed is also left untouched and still fails ``model_validate``.
 
-    On any status other than ``stated`` a ``unit`` key carries no information
-    and is simply dropped: the live model writes ``"unit": null`` on a
-    ``not_stated`` weight, and rejecting the whole extraction over it would hand
-    a perfectly good reply to a person.
+    Some responses put an explicit null placeholder on unrelated field
+    envelopes. Only that placeholder is removed. A non-null unit outside a
+    stated measurement remains subject to strict validation.
     """
-    for field in ("weight_kg", "dimensions_in"):
+    for field in ExtractionResult.model_fields:
         cell = payload.get(field)
-        if isinstance(cell, dict) and cell.get("status") != "stated":
+        if not isinstance(cell, dict):
+            continue
+        measurement = field in {"weight_kg", "dimensions_in"}
+        if (not measurement or cell.get("status") != "stated") and cell.get("unit") is None:
             cell.pop("unit", None)
-            if isinstance(cell.get("value"), dict):
-                cell["value"].pop("unit", None)
 
     weight = payload.get("weight_kg")
     if isinstance(weight, dict) and weight.get("status") == "stated" and "unit" in weight:
@@ -398,6 +398,21 @@ def _normalise_units(payload: dict[str, Any]) -> None:
         return
     if "unit" in dims:
         raw = dims.pop("unit")
+        if "unit" in value:
+            inner_unit = value.pop("unit")
+            if raw is None:
+                raw = inner_unit
+            elif (
+                inner_unit is not None
+                and inner_unit != raw
+                and (
+                    not isinstance(raw, str)
+                    or not isinstance(inner_unit, str)
+                    or units.length_unit(raw) is None
+                    or units.length_unit(raw) != units.length_unit(inner_unit)
+                )
+            ):
+                raise ContractViolation("Conflicting dimension units in the model response")
     elif "unit" in value:
         raw = value.pop("unit")
     else:

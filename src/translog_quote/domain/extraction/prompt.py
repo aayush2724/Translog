@@ -223,8 +223,9 @@ Two rules about the shape of each field, which are enforced and will reject the
 whole response if broken:
 
   - `stated` must carry a value. Every other status must set `value` to null.
-  - `unit` appears only on `weight_kg` and `dimensions_in`, and only when the
-    status is `stated`.
+  - Include `unit` only on `weight_kg` and `dimensions_in` when their status is
+    `stated`. Omit the key entirely on every other field, including when the
+    unit would be null.
     Never return a status of `not_stated`, `denied` or `ambiguous` alongside a
     value.
   - `note` is one short sentence explaining an ambiguity. It is not a place to

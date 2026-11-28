@@ -165,6 +165,16 @@ class HttpxGmailSendTransport:
             self._access_token = None
             return self._request_with_retries(path, payload)
 
+    def post_json_once(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """A clarification dispatch may retry only an explicit credential refusal."""
+        if path != SEND_PATH:
+            raise ContractViolation(f"Gmail send transport may only post to {SEND_PATH!r}")
+        try:
+            return self._attempt(path, payload, single_attempt=True)
+        except _Unauthorized:
+            self._access_token = None
+            return self._attempt(path, payload, single_attempt=True)
+
     def _request_with_retries(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         attempts = self._max_retries + 1
         last_transient: TransientFailure | None = None
@@ -188,7 +198,9 @@ class HttpxGmailSendTransport:
         spread: float = self._jitter() * self._backoff
         return min(base + spread, MAX_RETRY_WAIT_SECONDS)
 
-    def _attempt(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _attempt(
+        self, path: str, payload: dict[str, Any], *, single_attempt: bool = False
+    ) -> dict[str, Any]:
         url = f"{GMAIL_API_BASE}/{path}"
         headers = {"Authorization": f"Bearer {self._ensure_access_token()}"}
         try:
@@ -201,7 +213,7 @@ class HttpxGmailSendTransport:
                 f"Gmail send failed at the transport layer: {type(exc).__name__}"
             ) from exc
 
-        return self._decode(response)
+        return self._decode(response, single_attempt=single_attempt)
 
     def _ensure_access_token(self) -> str:
         if self._access_token is None:
@@ -244,9 +256,11 @@ class HttpxGmailSendTransport:
             raise PermanentFailure("Gmail send token refresh response carried no access token")
         return token
 
-    def _decode(self, response: httpx.Response) -> dict[str, Any]:
+    def _decode(self, response: httpx.Response, *, single_attempt: bool = False) -> dict[str, Any]:
         status = response.status_code
 
+        if single_attempt and status in {400, 429}:
+            raise PermanentFailure(f"Gmail refused the send ({status}): {_gmail_detail(response)}")
         if status in _RETRYABLE_STATUS:
             raise _Throttled(
                 f"Gmail send returned {status}: {_gmail_detail(response)}",
@@ -381,9 +395,18 @@ class GmailEmailSink:
         return self._sender_address
 
     def send(self, message: OutboundMessage) -> None:
+        self._send(message, self._transport.post_json)
+
+    def send_once(self, message: OutboundMessage) -> None:
+        post = getattr(self._transport, "post_json_once", self._transport.post_json)
+        self._send(message, post)
+
+    def _send(
+        self, message: OutboundMessage, post: Callable[[str, dict[str, Any]], dict[str, Any]]
+    ) -> None:
         raw = build_mime(message, sender_address=self._sender_address)
         try:
-            accepted = self._transport.post_json(SEND_PATH, {"raw": raw})
+            accepted = post(SEND_PATH, {"raw": raw})
         except GmailAuthorizationRevoked:
             self.authorization_revoked = True
             raise
