@@ -527,6 +527,9 @@ def test_parse_failure_does_not_advance_examined_ceiling() -> None:
         "messages/good1": dated("good1", good_date, "<good1@x>"),
     }
     # Gmail lists newest-first; bad1 is newer so it comes first.
+    bodies["messages/bad1"]["internalDate"] = str(
+        int((SINCE + timedelta(days=1, hours=8)).timestamp() * 1000)
+    )
     transport = PagingTransport([(["bad1", "good1"], None)], bodies)
     source = GmailEmailSource(
         transport,  # type: ignore[arg-type]

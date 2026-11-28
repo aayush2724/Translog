@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import pytest
@@ -465,8 +466,12 @@ def dated(gmail_id: str, date_str: str, mid: str, *, subject: str | None = None)
     override: dict[str, str | None] = {"Date": date_str, "Message-ID": mid}
     if subject is not None:
         override["Subject"] = subject
+    at = parsedate_to_datetime(date_str)
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
     return message(
         gmail_id=gmail_id,
+        internal_date=str(int(at.timestamp() * 1000)),
         payload={
             "mimeType": "text/plain",
             "headers": headers(**override),

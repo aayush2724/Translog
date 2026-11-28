@@ -138,9 +138,9 @@ def test_a_backlog_of_drafts_stops_starving_newer_mail_across_polls(tmp_path: ob
     session.poll()
     assert _mids(session) == {"<d1@x>", "<d2@x>", "<d3@x>"}
     assert all(r.state is RequestState.NEEDS_INFO for r in session.requests.values())
-    # The watermark holds at the oldest uncommitted draft, never past it.
+    # A partial read cannot advance the persisted checkpoint.
     d1_received = session.requests[_rid(session, "<d1@x>")].enquiry.received_at
-    assert session.demonstration.last_poll_watermark == d1_received
+    assert session.demonstration.last_poll_watermark == SEED
 
     # Poll 2: the three drafts are now handled and skipped, so the budget reaches
     # the newer message at last — the fix.

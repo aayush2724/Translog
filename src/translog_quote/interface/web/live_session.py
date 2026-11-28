@@ -514,6 +514,7 @@ class LiveSession:
             self._sink = bootstrap.build_gmail_email_sink(settings, account=account)
         self._reply_checks: dict[str, str] = {}
         self._source = source
+        self._terminal_skips_restored = False
         # Built here rather than left to the router so shutdown can reach it.
         # `build_inbound_router` would otherwise construct the real adapter
         # itself and keep it private, and the OpenRouter client inside it would
@@ -560,6 +561,12 @@ class LiveSession:
         self.blocked_messages = 0
         # Deferred messages stay unseen so they can be retried after approval.
         self._routed: set[str] = set()
+        # Mailbox-local holds suppress Gmail re-downloads only. Neither the
+        # durable deduplication set nor another mailbox considers them handled.
+        self._deferred_replies: dict[str, str] = {}
+        self._intake_checkpoints: dict[str, datetime.datetime] = {}
+        self._intake_writes: dict[str, Callable[[], None]] = {}
+        self._polls_without_progress = 0
         self.last_poll_new = 0
         self.last_poll_at: datetime.datetime | None = None
         """When the mailbox was last read successfully. Displayed, so a room
@@ -639,6 +646,7 @@ class LiveSession:
         # poll survived is still reported rather than shown as a healthy desk.
         self.last_poll_error = None
         self._extraction_failed_this_poll = False
+        self._flush_intake_writes()
         self._flush_drafts()
         received = self._fetch(since=self._mail_cutoff())
         client_mail = [email for email in received if not self._is_internal(email)]
@@ -652,6 +660,12 @@ class LiveSession:
         # durable already-processed check below de-duplicates the overlap.
         in_scope = [e for e in client_mail if self._covers(e.received_at)]
         self.outside_demonstration = len(client_mail) - len(in_scope)
+        if self.operations_mode:
+            for email in in_scope:
+                if not self._extra_seen(email.message_id):
+                    at = self._checkpoint_time(email)
+                    previous_at = self._intake_checkpoints.get(email.message_id, at)
+                    self._intake_checkpoints[email.message_id] = min(previous_at, at)
 
         conversation = sorted(in_scope, key=lambda email: email.received_at)
         fresh = [
@@ -665,10 +679,13 @@ class LiveSession:
 
         self.blocked_messages = 0
         for request in self.requests.values():
-            # Recomputed from scratch each poll, so a reply that has since been
-            # merged stops being reported as waiting.
             request.waiting_replies = []
+        for message_id, request_id in self._deferred_replies.items():
+            if self._reply_is_deferred(message_id):
+                self.requests[request_id].waiting_replies.append(message_id)
+                self.blocked_messages += 1
 
+        routed_count = 0
         for email in fresh:
             # A cooperative checkpoint between messages: a pause set by another
             # web instance while this poll runs stops it here, before the next
@@ -678,8 +695,13 @@ class LiveSession:
             if not self._automation_allows():
                 break
             with self._message_guard(email.message_id):
+                if self.message_seen(email.message_id):
+                    self.last_poll_new -= 1
+                    continue
                 if self._extra_seen(email.message_id):
                     self.last_poll_new -= 1
+                    self._deferred_replies.pop(email.message_id, None)
+                    self._intake_checkpoints.pop(email.message_id, None)
                     continue
                 # Recomputed each time round: the enquiry processed a moment ago is
                 # exactly what blocks the reply behind it, so a map captured before
@@ -692,10 +714,12 @@ class LiveSession:
                     # transition, so every poll would pay a live call per waiting
                     # reply and every poll would get slower the longer a
                     # conversation stayed open.
-                    self.blocked_messages += 1
                     waiting = self.requests[blocking].waiting_replies
                     if email.message_id not in waiting:
                         waiting.append(email.message_id)
+                        self.blocked_messages += 1
+                    if self.operations_mode:
+                        self._deferred_replies[email.message_id] = blocking
                     continue
                 if self._extraction_held(email.message_id) or self._outbound_held(email.message_id):
                     # Refused permanently a moment ago; asking again every poll would
@@ -733,6 +757,8 @@ class LiveSession:
                     _log.info("Message deferred: its request is awaiting a clarification send")
                 else:
                     self._routed.add(email.message_id)
+                    self._deferred_replies.pop(email.message_id, None)
+                    routed_count += 1
 
         # An extraction the provider refused did not stop this poll, but it is
         # still an outage the desk must see: report it the way a failed poll was
@@ -764,8 +790,44 @@ class LiveSession:
         # raising, is it safe to advance the persisted mail cutoff. A failed
         # fetch raises before here, so the watermark never moves past mail a
         # broken poll did not actually read.
-        if self.operations_mode and self._persist_new_quarantines():
-            self._advance_watermark(in_scope)
+        if self.operations_mode:
+            before = self.demonstration.last_poll_watermark
+            if self._persist_new_quarantines():
+                self._persist_terminal_skips()
+                self._advance_watermark(in_scope)
+            self._log_intake(routed_count, before)
+
+    def _log_intake(self, routed: int, before: datetime.datetime | None) -> None:
+        pages = getattr(self._source, "last_pages", None)
+        if pages is None:
+            return
+        budget_exhausted = getattr(self._source, "last_budget_exhausted", False)
+        self._polls_without_progress = (
+            self._polls_without_progress + 1 if budget_exhausted and not routed else 0
+        )
+        oldest = min(self._intake_checkpoints.values(), default=None)
+        age = (
+            max(0, int((self._clock.now() - oldest).total_seconds()))
+            if oldest is not None
+            else None
+        )
+        _log.info(
+            "Mailbox intake account=%s pages=%d listed=%d gets=%d skipped=%s routed=%d "
+            "deferred=%d get_budget_exhausted=%s watermark_before=%s watermark_after=%s "
+            "oldest_known_unsettled_age_s=%s stalled_polls=%d",
+            self.account.account_id if self.account else "default",
+            pages,
+            getattr(self._source, "last_listed", 0),
+            getattr(self._source, "last_gets", 0),
+            getattr(self._source, "last_skips", {}),
+            routed,
+            self.blocked_messages,
+            budget_exhausted,
+            before,
+            self.demonstration.last_poll_watermark,
+            age,
+            self._polls_without_progress,
+        )
 
     def _refresh_worker_status(self) -> None:
         """Refresh the browser-worker liveness here, on the poll path, so the
@@ -793,56 +855,62 @@ class LiveSession:
         cutoff = self._mail_cutoff()
         return cutoff is None or received_at >= cutoff
 
-    def _advance_watermark(self, in_scope: list[RawEmail]) -> None:
-        """Persist the Gmail cutoff while retaining replay for older releases.
+    def _checkpoint_time(self, email: RawEmail) -> datetime.datetime:
+        """Use the same timestamp Gmail uses to partition the query."""
+        provider_metadata = getattr(self._source, "provider_metadata", None)
+        meta = provider_metadata(email.message_id) if callable(provider_metadata) else None
+        if meta is None:
+            return email.received_at
+        internal_at = getattr(meta, "internal_at", None)
+        fallback = self.demonstration.last_poll_watermark or email.received_at
+        return internal_at or min(fallback, email.received_at)
 
-        The current build restores drafts directly. The legacy cutoff still
-        covers pending draft inputs so an older build can re-derive them.
-        Quarantine and the examined-ceiling rules otherwise apply as before.
-        """
+    def _advance_watermark(self, in_scope: list[RawEmail]) -> None:
+        """Advance only through the examined prefix, preserving unresolved work."""
         previous = self._demonstration.current.last_poll_watermark
-        # Per-poll state from the Gmail source (duck-typed; demo/stub sources
-        # expose none of these, which is correct — they have no get budget).
         examined = getattr(self._source, "last_examined_ceiling", None)
         truncated = getattr(self._source, "last_list_truncated", False)
-
-        if truncated:
-            # Older messages in the window were not listed; advancing could
-            # lose them. Hold the watermark.
-            _log.warning(
-                "Gmail list result was truncated (list cap reached with pages remaining); "
-                "watermark held at %s to avoid skipping unlisted older messages",
-                previous,
-            )
-            return
-
-        draft_cutoffs = [
-            snapshot.checkpoint_at
-            for snapshot in self._draft_snapshots.values()
-            if snapshot.checkpoint_at is not None
-        ]
-        if not in_scope:
-            if examined is not None:
-                watermark = examined if previous is None else max(previous, examined)
-                if draft_cutoffs:
-                    watermark = min(watermark, *draft_cutoffs)
-                if watermark != previous:
-                    self._demonstration.record_watermark(watermark)
+        if truncated or getattr(self._source, "last_checkpoint_unsafe", False):
+            _log.warning("Gmail scan could not establish a safe checkpoint; watermark held")
             return
 
         committed = {mid for thread in self._durable.all_threads() for mid in thread.message_ids}
-        uncommitted = [e.received_at for e in in_scope if e.message_id not in committed]
-        uncommitted.extend(draft_cutoffs)
-        # Quarantined messages no longer pin the watermark: they are durably
-        # recorded in the demonstration store and skipped pre-get on restart
-        # (see _persist_new_quarantines, quarantined_ids in GmailEmailSource).
-        # The watermark advances freely past them; the durable record is the
-        # independent recovery path.
+        self._intake_checkpoints = {
+            mid: at for mid, at in self._intake_checkpoints.items() if mid not in committed
+        }
+        uncommitted = [
+            self._checkpoint_time(email)
+            for email in in_scope
+            if email.message_id not in committed and not self._extra_seen(email.message_id)
+        ]
+        # Keep the source of a draft or deferred reply in the replay window
+        # even after the source starts skipping its full download.
+        uncommitted.extend(self._intake_checkpoints.values())
+        uncommitted.extend(
+            draft.checkpoint_at
+            for draft in self._draft_snapshots.values()
+            if draft.checkpoint_at is not None
+        )
+        uncommitted.extend(
+            self._checkpoint_time(request.enquiry)
+            for request in self.requests.values()
+            if request.state is RequestState.NEEDS_INFO
+            and request.enquiry is not None
+            and request.enquiry.message_id not in committed
+        )
         if uncommitted:
             watermark = min(uncommitted)
-        else:
-            newest = max(e.received_at for e in in_scope)
+        elif examined is not None or in_scope:
+            newest = examined or max(self._checkpoint_time(email) for email in in_scope)
             watermark = newest if previous is None else max(previous, newest)
+        else:
+            return
+        if getattr(self._source, "last_scan_incomplete", False):
+            # The listing order is useful for scheduling, but a partial read
+            # does not prove an unexamined message is newer than the checkpoint.
+            if previous is None:
+                return
+            watermark = min(watermark, previous)
         if watermark != previous:
             self._demonstration.record_watermark(watermark)
 
@@ -1955,7 +2023,30 @@ class LiveSession:
                     is_internal=self._is_internal,
                     sent_by_us=self._sent_provider_ids,
                 )
+        if not self._terminal_skips_restored:
+            restore = getattr(self._source, "restore_terminal_skips", None)
+            if callable(restore):
+                restore(
+                    {
+                        gmail_id: (record.reason, record.internal_ts, record.first_seen)
+                        for gmail_id, record in getattr(
+                            self._demonstration, "terminal_skips", {}
+                        ).items()
+                    }
+                )
+            self._terminal_skips_restored = True
         return self._source.fetch_new(since=since)
+
+    def _persist_terminal_skips(self) -> None:
+        records = getattr(self._source, "terminal_skips", None)
+        persist = getattr(self._demonstration, "record_terminal_skips", None)
+        if isinstance(records, dict) and callable(persist):
+            persist(
+                tuple(
+                    (gmail_id, reason, internal_at, first_seen)
+                    for gmail_id, (reason, internal_at, first_seen) in records.items()
+                )
+            )
 
     @property
     def send_authorization_revoked(self) -> bool:
@@ -1992,20 +2083,17 @@ class LiveSession:
         ids = getattr(self._sink, "sent_provider_ids", None)
         return ids if isinstance(ids, set | frozenset | tuple | list) else ()
 
-    def _seen_message(self, message_id: str) -> bool:
-        """Whether this session has already handled a message.
+    def _reply_is_deferred(self, message_id: str) -> bool:
+        request_id = self._deferred_replies.get(message_id)
+        request = self.requests.get(request_id) if request_id is not None else None
+        return request is not None and request.awaiting_clarification_approval
 
-        Two sources, matching the poll's own freshness test above: durably
-        committed (survives a restart) or routed earlier this run. Used by the
-        operations fetch to skip an already-handled message so the oldest-first
-        budget reaches newer mail. Skipping it there is safe precisely because
-        an unresolved draft is still pinned by ``_advance_watermark`` — the
-        message stops being *re-fetched*, not stops being *waited for*.
-        """
+    def _seen_message(self, message_id: str) -> bool:
+        """Skip re-downloading settled messages and still-gated replies."""
         return (
-            message_id in self._routed
-            or self._router.already_processed(message_id)
+            self.message_seen(message_id)
             or self._extra_seen(message_id)
+            or self._reply_is_deferred(message_id)
         )
 
     def message_seen(self, message_id: str) -> bool:
@@ -2072,8 +2160,30 @@ class LiveSession:
             exc,
         )
 
+    def _flush_intake_writes(self) -> None:
+        for message_id, write in tuple(self._intake_writes.items()):
+            write()
+            del self._intake_writes[message_id]
+
+    def _persist_ingested(self, email: RawEmail, write: Callable[[], None]) -> None:
+        self._intake_writes[email.message_id] = write
+        self._flush_intake_writes()
+
+    def _commit_ingested(
+        self,
+        request_id: str,
+        *,
+        thread_only: bool = False,
+        include: bool = False,
+    ) -> None:
+        if include:
+            self._demonstration.include(request_id)
+        commit = bootstrap.commit_thread if thread_only else bootstrap.commit_request
+        commit(self._working, self._durable, request_id)
+
     def _route(self, email: RawEmail) -> None:
         routed = self._router.route(email)
+        preference_changed = False
         if (
             routed.outcome is not None
             and routed.outcome.reply_not_accepted
@@ -2086,14 +2196,19 @@ class LiveSession:
             # Only the client's own words may set their speed-or-price
             # preference; a message from another address is shown, not obeyed.
             if email.from_address.strip().casefold() == late.client_address.strip().casefold():
-                self._note_late_rate_preference(late, email)
+                preference_changed = self._note_late_rate_preference(late, email)
         if routed.ignored and routed.request_id is not None:
             # Unrelated mail (bulk/automated sender, or a first-contact message
             # that stated no shipment detail). The router recorded it as seen;
             # settle that durably so the operations watermark advances past it
             # and it is never re-examined — but create no request and show
             # nothing. This is the whole "only Translog mail enters" guarantee.
-            bootstrap.commit_thread(self._working, self._durable, routed.request_id)
+            self._persist_ingested(
+                email,
+                partial(
+                    self._commit_ingested, routed.request_id, thread_only=not preference_changed
+                ),
+            )
             return
         if routed.was_refused or routed.outcome is None or routed.request_id is None:
             return
@@ -2107,16 +2222,6 @@ class LiveSession:
             validation=outcome.validation,
             enquiry=email,
         )
-        # Recorded on every routed message, not only the first. Membership is
-        # "this demonstration processed mail for it", and the case that needs
-        # the difference is a server restarted mid-conversation: the enquiry is
-        # in the durable store but not in this demonstration's list, and the
-        # client's reply — which arrives after the new cutoff and is therefore
-        # legitimately in scope — must bring its request into focus rather than
-        # advance one the interface refuses to show. `include` is idempotent.
-        if outcome.clarification is None or outcome.state is not RequestState.NEEDS_INFO:
-            self._demonstration.include(routed.request_id)
-
         request.state = outcome.state
         request.record = outcome.record
         request.validation = outcome.validation
@@ -2144,14 +2249,17 @@ class LiveSession:
         self._note_rate_preference(request, email)
 
         if request.awaiting_clarification_approval:
-            self._persist_draft(request, checkpoint_at=email.received_at)
-        elif outcome.state is not RequestState.NEEDS_INFO:
-            bootstrap.commit_request(self._working, self._durable, routed.request_id)
-        elif not request.looks_like_an_enquiry:
-            # An ordinary inbox message that carried no shipment. Record only
-            # that it was seen, so it is never extracted again, and leave no
-            # request behind for anyone to have to explain.
-            bootstrap.commit_thread(self._working, self._durable, routed.request_id)
+            self._persist_draft(request, checkpoint_at=self._checkpoint_time(email))
+        else:
+            self._persist_ingested(
+                email,
+                partial(
+                    self._commit_ingested,
+                    request.request_id,
+                    thread_only=outcome.state is RequestState.NEEDS_INFO,
+                    include=True,
+                ),
+            )
 
     def _note_rate_preference(self, request: LiveRequest, email: RawEmail) -> None:
         """Read the client's speed-or-price wording from this message and keep it.
@@ -2172,7 +2280,7 @@ class LiveSession:
                 stored.model_copy(update={"rate_preference": request.rate_preference})
             )
 
-    def _note_late_rate_preference(self, request: LiveRequest, email: RawEmail) -> None:
+    def _note_late_rate_preference(self, request: LiveRequest, email: RawEmail) -> bool:
         """A speed-or-price preference in a late (not extracted) client message.
 
         Read with the same deterministic detector and saved like any other, so
@@ -2184,17 +2292,18 @@ class LiveSession:
         decision it changes nothing.
         """
         if request.decision is not None:
-            return
+            return False
         stated = detect_rate_preference(email.subject, email.body_text)
         if stated is None:
-            return
+            return False
         request.rate_preference = stated
         if request.packet is not None:
             request.late_preference = stated
         stored = self._working.get_request(request.request_id)
         if stored is not None and stored.rate_preference is not stated:
             self._working.save_request(stored.model_copy(update={"rate_preference": stated}))
-            bootstrap.commit_request(self._working, self._durable, request.request_id)
+            return True
+        return False
 
     def _search_rates_for_validated(self) -> None:
         """Advance rate search for any request that has just validated.
