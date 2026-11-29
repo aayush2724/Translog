@@ -45,6 +45,7 @@ class Node {
 function load(fetchStub, assign) {
   const byId = {};
   const document = {
+    body: { dataset: {} },
     createElement: (tag) => new Node(tag),
     createTextNode: (text) => { const n = new Node("#text"); n._text = text; return n; },
     getElementById: (id) => (byId[id] = byId[id] || new Node("div")),
