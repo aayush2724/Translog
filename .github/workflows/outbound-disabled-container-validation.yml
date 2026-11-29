@@ -193,15 +193,15 @@ jobs:
           docker exec translog-ci-gmail-capture python /assert_no_gmail_requests.py \
             http://127.0.0.1:8877/__stats
           docker exec translog-ci-redis redis-cli LLEN rq:queue:rate-search | grep -qx 0
-          {
-            echo "## Outbound-disabled container validation"
-            echo "- Commit: `$GITHUB_SHA`"
-            echo "- Web image: built from `deploy/railway/Dockerfile.web`"
-            echo "- Worker image: built from `deploy/railway/Dockerfile.worker`"
-            echo "- Synthetic Redis draft survived restart and remained pending after send was enabled."
-            echo "- Gmail/OAuth capture proxy observed zero requests."
-            echo "- Rate-search queue remained empty."
-          } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' \
+            '## Outbound-disabled container validation' \
+            "- Commit: \`$GITHUB_SHA\`" \
+            '- Web image: built from `deploy/railway/Dockerfile.web`' \
+            '- Worker image: built from `deploy/railway/Dockerfile.worker`' \
+            '- Synthetic Redis draft survived restart and remained pending after send was enabled.' \
+            '- Gmail/OAuth capture proxy observed zero requests.' \
+            '- Rate-search queue remained empty.' \
+            >> "$GITHUB_STEP_SUMMARY"
 
       - name: Preserve diagnostic logs on failure
         if: failure()
