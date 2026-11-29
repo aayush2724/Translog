@@ -93,6 +93,7 @@ function withArchive(fetchStub, options) {
 function makeContext(fetchStub) {
   const byId = {};
   const document = {
+    body: { dataset: {} },
     createElement: (tag) => new Node(tag),
     createTextNode: (text) => {
       const node = new Node("#text");
@@ -128,7 +129,7 @@ function load(fetchStub, options) {
   const source =
     fs.readFileSync(SOURCE, "utf8") +
     "\n;globalThis.__t = { ui, canDecide, sectionClarification, sectionApproval," +
-    " renderDashboard, renderTimeline, render, post, sectionRates, refresh," +
+    " renderDashboard, renderTimeline, render, post, sectionRates, refresh, document," +
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
     " automationPanel, renderLiveIndicator, loadArchive," +
@@ -2564,6 +2565,17 @@ check("a request opened from the desk is never marked archived", () => {
   open.fire("click");
   eq(t.ui.selected, "R-LIVE", "selected");
   eq(t.ui.archived, false, "an active request needs no flag");
+});
+
+checkAsync("maintenance blocks operational fetches and suppresses resume controls", async () => {
+  let calls = 0;
+  const t = load(() => { calls += 1; throw new Error("unexpected fetch"); });
+  t.document.body.dataset.maintenance = "true";
+  t.ui.approver = "Operator";
+  eq(t.canDecide(), false, "decisions blocked");
+  await t.post("automation/resume", {});
+  eq(calls, 0, "no operational request");
+  eq(/paused/.test(t.automationPanel({ state: "paused" }).textContent), true, "pause explained");
 });
 
 (async () => {

@@ -55,7 +55,7 @@ function load(fetchStub, assign) {
     setTimeout, clearTimeout, Date, Number, JSON, Math, Object, Array, String,
   });
   const source = fs.readFileSync(SOURCE, "utf8") +
-    "\n;globalThis.__t = { admin, render, post, submitRotation, renderMailboxes, mailboxAction, loadMailboxes, hideLink," +
+    "\n;globalThis.__t = { admin, render, post, submitRotation, renderMailboxes, mailboxAction, loadMailboxes, hideLink, document," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
   return context.__t;
@@ -320,6 +320,15 @@ checkAsync("loading the table when onboarding is off leaves the section hidden",
   const t = load(() => okReply({ configured: false, slots: [] }));
   await t.loadMailboxes();
   eq(t.holderFor("mailbox-section").hidden, true, "hidden");
+});
+
+checkAsync("maintenance blocks admin and mailbox mutations before fetch", async () => {
+  let calls = 0;
+  const t = load(() => { calls += 1; throw new Error("unexpected fetch"); });
+  t.document.body.dataset.maintenance = "true";
+  await t.post("users/add", {});
+  await t.mailboxAction("invite", "a", {});
+  eq(calls, 0, "no mutation requests");
 });
 
 (async () => {
