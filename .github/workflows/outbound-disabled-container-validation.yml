@@ -1,0 +1,199 @@
+name: Outbound-disabled Railway container validation
+
+on:
+  push:
+    branches:
+      - release/outbound-disabled
+    paths:
+      - .github/workflows/outbound-disabled-container-validation.yml
+      - deploy/railway/**
+      - pyproject.toml
+      - README.md
+      - src/**
+      - scripts/ci/**
+permissions:
+  contents: read
+
+concurrency:
+  group: outbound-disabled-container-validation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-containers:
+    if: github.ref == 'refs/heads/release/outbound-disabled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Build the exact Railway production images
+        run: |
+          docker build --pull -f deploy/railway/Dockerfile.web -t translog-web:ci .
+          docker build --pull -f deploy/railway/Dockerfile.worker -t translog-worker:ci .
+          docker build -f scripts/ci/Dockerfile.gmail-capture -t translog-gmail-capture:ci .
+
+      - name: Create isolated Redis, Gmail capture proxy, and internal network
+        run: |
+          docker network create --internal translog-ci
+          docker run -d --name translog-ci-redis --network translog-ci redis:7-alpine
+          docker run -d --name translog-ci-gmail-capture --network translog-ci \
+            -p 127.0.0.1:8877:8877 translog-gmail-capture:ci
+          for attempt in $(seq 1 40); do
+            if docker exec translog-ci-redis redis-cli ping | grep -q PONG; then break; fi
+            sleep 1
+          done
+          docker exec translog-ci-redis redis-cli ping | grep -q PONG
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent http://127.0.0.1:8877/__stats >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:8877/__stats >/dev/null
+          docker exec translog-ci-redis redis-cli SET translog:automation:paused \
+            '{"by":"synthetic CI operator","at":"2026-11-29T00:00:00+00:00","reason":"isolated container validation"}'
+          docker exec translog-ci-redis redis-cli LLEN rq:queue:rate-search | grep -qx 0
+
+      - name: Create synthetic Gmail credentials
+        run: python scripts/ci/write_synthetic_gmail_credentials.py "$RUNNER_TEMP/translog-ci-secrets"
+
+      - name: Seed one synthetic durable clarification draft
+        run: |
+          docker run --rm --network translog-ci \
+            -e TRANSLOG_GMAIL__SEND_ENABLED=false \
+            -e TRANSLOG_GMAIL__TEST_ADDRESS=ci-mailbox@translog.invalid \
+            -e TRANSLOG_GMAIL__APPROVER_ADDRESS=ci-approver@translog.invalid \
+            -e TRANSLOG_OPENROUTER__API_KEY=synthetic-not-a-credential \
+            -e TRANSLOG_QUEUE__REDIS_URL=redis://translog-ci-redis:6379/0 \
+            -e TRANSLOG_DEMO__DURABLE_BACKEND=redis \
+            -e TRANSLOG_DEMO__STARTUP_MODE=operations \
+            -e TRANSLOG_DEMO__OPERATIONS_SINCE=2026-11-01T00:00:00+00:00 \
+            -e TRANSLOG_WEBCARGO__MODE=browser \
+            -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \
+            -v "$RUNNER_TEMP/translog-ci-secrets:/ci-secrets:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/ci/seed_synthetic_draft.py:/tmp/seed_synthetic_draft.py:ro" \
+            translog-web:ci python /tmp/seed_synthetic_draft.py | tee "$RUNNER_TEMP/translog-ci-seed.log"
+          sed -n 's/^PENDING_DRAFT_REQUEST_ID=//p' "$RUNNER_TEMP/translog-ci-seed.log" \
+            > "$RUNNER_TEMP/translog-ci-draft-id"
+          test -s "$RUNNER_TEMP/translog-ci-draft-id"
+          docker exec translog-ci-redis redis-cli HLEN translog:store:default:clarification-drafts | grep -qx 1
+
+      - name: Start the actual web image in fail-closed mode
+        run: |
+          docker run -d --name translog-ci-web --network translog-ci \
+            -p 127.0.0.1:8765:8765 \
+            -e HOST=0.0.0.0 -e PORT=8765 \
+            -e TRANSLOG_GMAIL__SEND_ENABLED=false \
+            -e TRANSLOG_GMAIL__TEST_ADDRESS=ci-mailbox@translog.invalid \
+            -e TRANSLOG_GMAIL__APPROVER_ADDRESS=ci-approver@translog.invalid \
+            -e TRANSLOG_GMAIL__TOKEN_PATH=/ci-secrets/read.json \
+            -e TRANSLOG_GMAIL__SEND_TOKEN_PATH=/ci-secrets/send.json \
+            -e TRANSLOG_GMAIL__SENDER_ADDRESS=ci-mailbox@translog.invalid \
+            -e TRANSLOG_OPENROUTER__API_KEY=synthetic-not-a-credential \
+            -e TRANSLOG_DASHBOARD_TOKEN=synthetic-dashboard-token-not-a-secret \
+            -e TRANSLOG_QUEUE__REDIS_URL=redis://translog-ci-redis:6379/0 \
+            -e TRANSLOG_DEMO__DURABLE_BACKEND=redis \
+            -e TRANSLOG_DEMO__STARTUP_MODE=operations \
+            -e TRANSLOG_DEMO__OPERATIONS_SINCE=2026-11-01T00:00:00+00:00 \
+            -e TRANSLOG_WEBCARGO__MODE=browser \
+            -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \
+            -e HTTP_PROXY=http://translog-ci-gmail-capture:8877 \
+            -e HTTPS_PROXY=http://translog-ci-gmail-capture:8877 \
+            -e http_proxy=http://translog-ci-gmail-capture:8877 \
+            -e https_proxy=http://translog-ci-gmail-capture:8877 \
+            -e NO_PROXY=localhost,127.0.0.1,translog-ci-redis \
+            -e no_proxy=localhost,127.0.0.1,translog-ci-redis \
+            -v "$RUNNER_TEMP/translog-ci-secrets:/ci-secrets:ro" \
+            translog-web:ci
+          for attempt in $(seq 1 90); do
+            if curl --fail --silent http://127.0.0.1:8765/health >/dev/null; then break; fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:8765/health
+
+      - name: Verify health, readiness, dashboard, blocked send, and restart persistence
+        run: |
+          python scripts/ci/probe_outbound_disabled_dashboard.py \
+            --base-url http://127.0.0.1:8765 \
+            --request-id "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" \
+            --expect-send-disabled
+          docker exec translog-ci-redis redis-cli HEXISTS \
+            translog:store:default:clarification-claims "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" | grep -qx 0
+          docker restart translog-ci-web
+          for attempt in $(seq 1 90); do
+            if curl --fail --silent http://127.0.0.1:8765/health >/dev/null; then break; fi
+            sleep 2
+          done
+          python scripts/ci/probe_outbound_disabled_dashboard.py \
+            --base-url http://127.0.0.1:8765 \
+            --request-id "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" \
+            --expect-send-disabled
+          docker exec translog-ci-redis redis-cli HLEN translog:store:default:clarification-drafts | grep -qx 1
+
+      - name: Verify explicit re-enable does not dispatch the pending draft
+        run: |
+          docker stop translog-ci-web
+          docker rm translog-ci-web
+          docker run -d --name translog-ci-web-enabled --network translog-ci \
+            -p 127.0.0.1:8766:8765 \
+            -e HOST=0.0.0.0 -e PORT=8765 \
+            -e TRANSLOG_GMAIL__SEND_ENABLED=true \
+            -e TRANSLOG_GMAIL__TEST_ADDRESS=ci-mailbox@translog.invalid \
+            -e TRANSLOG_GMAIL__APPROVER_ADDRESS=ci-approver@translog.invalid \
+            -e TRANSLOG_GMAIL__TOKEN_PATH=/ci-secrets/read.json \
+            -e TRANSLOG_GMAIL__SEND_TOKEN_PATH=/ci-secrets/send.json \
+            -e TRANSLOG_GMAIL__SENDER_ADDRESS=ci-mailbox@translog.invalid \
+            -e TRANSLOG_OPENROUTER__API_KEY=synthetic-not-a-credential \
+            -e TRANSLOG_DASHBOARD_TOKEN=synthetic-dashboard-token-not-a-secret \
+            -e TRANSLOG_QUEUE__REDIS_URL=redis://translog-ci-redis:6379/0 \
+            -e TRANSLOG_DEMO__DURABLE_BACKEND=redis \
+            -e TRANSLOG_DEMO__STARTUP_MODE=operations \
+            -e TRANSLOG_DEMO__OPERATIONS_SINCE=2026-11-01T00:00:00+00:00 \
+            -e TRANSLOG_WEBCARGO__MODE=browser \
+            -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \
+            -e HTTP_PROXY=http://translog-ci-gmail-capture:8877 \
+            -e HTTPS_PROXY=http://translog-ci-gmail-capture:8877 \
+            -e http_proxy=http://translog-ci-gmail-capture:8877 \
+            -e https_proxy=http://translog-ci-gmail-capture:8877 \
+            -e NO_PROXY=localhost,127.0.0.1,translog-ci-redis \
+            -e no_proxy=localhost,127.0.0.1,translog-ci-redis \
+            -v "$RUNNER_TEMP/translog-ci-secrets:/ci-secrets:ro" \
+            translog-web:ci
+          for attempt in $(seq 1 90); do
+            if curl --fail --silent http://127.0.0.1:8766/health >/dev/null; then break; fi
+            sleep 2
+          done
+          python scripts/ci/probe_outbound_disabled_dashboard.py \
+            --base-url http://127.0.0.1:8766 \
+            --request-id "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" \
+            --expect-send-enabled
+          docker exec translog-ci-redis redis-cli HLEN translog:store:default:clarification-drafts | grep -qx 1
+          docker exec translog-ci-redis redis-cli HEXISTS \
+            translog:store:default:clarification-claims "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" | grep -qx 0
+
+      - name: Smoke-test worker image entrypoint and package startup
+        run: |
+          docker run --rm --network translog-ci \
+            -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \
+            translog-worker:ci python -m translog_quote.interface.worker --help
+
+      - name: Assert no Gmail or OAuth requests were attempted
+        run: |
+          python scripts/ci/assert_no_gmail_requests.py http://127.0.0.1:8877/__stats
+          docker exec translog-ci-redis redis-cli LLEN rq:queue:rate-search | grep -qx 0
+          {
+            echo "## Outbound-disabled container validation"
+            echo "- Commit: `$GITHUB_SHA`"
+            echo "- Web image: built from `deploy/railway/Dockerfile.web`"
+            echo "- Worker image: built from `deploy/railway/Dockerfile.worker`"
+            echo "- Synthetic Redis draft survived restart and remained pending after send was enabled."
+            echo "- Gmail/OAuth capture proxy observed zero requests."
+            echo "- Rate-search queue remained empty."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve diagnostic logs on failure
+        if: failure()
+        run: |
+          docker logs translog-ci-web || true
+          docker logs translog-ci-web-enabled || true
+          docker logs translog-ci-gmail-capture || true

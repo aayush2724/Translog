@@ -6,6 +6,8 @@ Hosted consent created while this setting is false requests Gmail read-only acce
 
 For an isolated testing runtime, use a separate Redis, state volume, OAuth client, and secret bundle. Do not mount the production Railway volume, production Redis URL, `TRANSLOG_SECRET_FILES_TGZ_B64`, hosted credential-encryption key, or send-token files. Use mock credentials/transports for tests; if real Gmail read access is needed, authorize a dedicated testing mailbox with a read-only grant and verify the returned scopes. Never use a production credential or backup on a developer workstation. Re-enabling send permission later does not replay pending clarification drafts or quotations; operators must authorize each existing item through its normal action.
 
+The release branch's `Outbound-disabled Railway container validation` GitHub Actions workflow builds `deploy/railway/Dockerfile.web` and `deploy/railway/Dockerfile.worker` directly. Its smoke harness uses synthetic token JSON, an isolated Redis container, an internal-only Docker network, and a non-forwarding Gmail/OAuth capture proxy. The proxy records hostnames only. A passing run confirms the tested image digest and commit in the workflow summary; it does not establish production access controls or approve deployment.
+
 ## Operator cutover after separate approval
 
 1. From an approved trusted environment, verify the Redis automation pause, empty pricing queues, recoverable backup, mailbox watermarks, current durable drafts and delivery claims. Keep public and private workflow writes restricted.
