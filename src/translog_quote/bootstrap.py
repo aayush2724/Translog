@@ -573,13 +573,15 @@ def build_mailbox_consent(settings: Settings) -> MailboxConsent | None:
         client_id=onboarding.google_client_id,
         client_secret=onboarding.google_client_secret.get_secret_value(),
         redirect_uri=onboarding.redirect_uri,
+        scopes=tuple(sorted(hosted_required_scopes(settings))),
     )
 
 
-def hosted_required_scopes() -> frozenset[str]:
+def hosted_required_scopes(settings: Settings) -> frozenset[str]:
+    from translog_quote.adapters.email.gmail import GMAIL_READONLY_SCOPE
     from translog_quote.adapters.email.gmail_web_oauth import REQUIRED_SCOPES
 
-    return frozenset(REQUIRED_SCOPES)
+    return frozenset(REQUIRED_SCOPES if settings.gmail.send_enabled else (GMAIL_READONLY_SCOPE,))
 
 
 def _hosted_token_provider(settings: Settings, account: GmailAccount) -> Callable[[], Any]:

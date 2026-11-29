@@ -579,7 +579,7 @@ def build_onboarding_service(
         consent=consent,
         audit=build_admin_store(settings),
         public_base_url=settings.onboarding.public_base_url,
-        required_scopes=bootstrap.hosted_required_scopes(),
+        required_scopes=bootstrap.hosted_required_scopes(settings),
         invite_ttl_hours=settings.onboarding.invite_ttl_hours,
         file_slots=frozenset(a.account_id for a in resolve_gmail_accounts(settings)),
         file_addresses=frozenset(

@@ -2645,3 +2645,106 @@ def test_a_completed_request_timeline_ends_with_how_it_ended(after_reply: LiveSe
     assert rows[-1]["state"] == "done"
     assert rows[-1]["at"] == request.settled_at.isoformat()  # type: ignore[union-attr]
     assert all(row["state"] == "done" for row in rows)
+
+
+def test_disabled_outbound_keeps_draft_and_refuses_operator_actions(
+    settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from translog_quote.domain.email import OutboundMessage
+    from translog_quote.errors import PermanentFailure
+    from translog_quote.pipeline.outbound import DisabledEmailSink
+
+    disabled = settings.model_copy(
+        update={"gmail": settings.gmail.model_copy(update={"send_enabled": False})}
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "build_gmail_email_sink",
+        lambda *a, **kw: pytest.fail("disabled mode constructed a real Gmail sink"),
+    )
+    session = LiveSession(
+        disabled, source=StubSource(ENQUIRY), extractor=ScriptedExtractor(ENQUIRY_EXTRACTION)
+    )
+    session.poll()
+    request = next(iter(session.requests.values()))
+    for action in (
+        lambda: session.approve_clarification(request_id=request.request_id, by=APPROVER),
+        lambda: session.decide(request.request_id, choice="approve", by=APPROVER),
+        lambda: session.send_manual_email(request.request_id, by=APPROVER, subject="s", body="b"),
+    ):
+        with pytest.raises(LiveSequenceError, match="Outbound Gmail is disabled"):
+            action()
+    assert request.awaiting_clarification_approval
+    assert request.state is RequestState.NEEDS_INFO
+    restarted = session_for(disabled, sink, emails=(), extractions=())
+    assert restarted.requests[request.request_id].awaiting_clarification_approval
+    assert not JsonFileStore(disabled.demo.state_dir).draft_claimed(request.request_id)
+    enabled_again = session_for(settings, sink, emails=(), extractions=())
+    enabled_again.poll()
+    assert enabled_again.requests[request.request_id].awaiting_clarification_approval
+    assert not sink.sent
+    blocked = DisabledEmailSink()
+    message = OutboundMessage(to_address=CLIENT, subject="test", body_text="test")
+    for send in (blocked.send, blocked.send_once):
+        with pytest.raises(PermanentFailure, match="Outbound Gmail is disabled"):
+            send(message)
+    assert bootstrap.hosted_required_scopes(disabled) == {
+        "https://www.googleapis.com/auth/gmail.readonly"
+    }
+
+
+def test_disabled_desk_prices_and_preserves_quotation(
+    settings: Settings, sink: CollectingEmailSink
+) -> None:
+    disabled = settings.model_copy(
+        update={"gmail": settings.gmail.model_copy(update={"send_enabled": False})}
+    )
+    complete = ENQUIRY_EXTRACTION.model_copy(
+        update={name: getattr(REPLY_EXTRACTION, name) for name in REPLY_EXTRACTION.model_fields_set}
+    )
+    session = session_for(disabled, sink, extractions=(complete,))
+    session.poll()
+    request = next(iter(session.requests.values()))
+    assert request.packet is not None
+    assert request.awaiting_quotation_decision
+    for _ in range(2):
+        with pytest.raises(LiveSequenceError, match="Outbound Gmail is disabled"):
+            session.decide(request.request_id, choice="approve", by=APPROVER)
+    assert request.awaiting_quotation_decision
+    assert request.decision is None
+    assert not sink.sent
+
+
+def test_disabled_startup_and_http_delivery_policy(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from translog_quote.interface.web.live_session import build_live_session
+
+    disabled = settings.model_copy(
+        update={"gmail": settings.gmail.model_copy(update={"send_enabled": False})}
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "build_gmail_email_sink",
+        lambda *a, **kw: pytest.fail("created a send transport"),
+    )
+    monkeypatch.setattr(bootstrap, "build_extractor", lambda _: ScriptedExtractor())
+    session = build_live_session(disabled)
+    instance = DemoServer(("127.0.0.1", 0), disabled, live_session=session)
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert call(instance, "GET", "/api/live/state")[0] == 200
+        for route in ("clarification/approve", "quotation/decide", "manual-review/send-email"):
+            status, result = call(
+                instance,
+                "POST",
+                "/api/live/" + route,
+                {"request_id": "synthetic", "by": APPROVER, "decision": "approve"},
+            )
+            assert status == 409
+            assert "Outbound Gmail is disabled" in str(result["error"])
+    finally:
+        instance.shutdown()
+        instance.server_close()
+        thread.join()

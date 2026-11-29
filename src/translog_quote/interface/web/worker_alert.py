@@ -104,6 +104,10 @@ class WorkerAlert:
 
     def observe(self, status: str, now: datetime.datetime) -> bool:
         """Note this poll's worker status. Returns whether an alert was sent."""
+        from translog_quote.pipeline.outbound import DisabledEmailSink
+
+        if isinstance(self._sink, DisabledEmailSink):
+            return False
         previous, self._last_status = self._last_status, status
         if status == WORKER_ONLINE:
             self._offline_since = None

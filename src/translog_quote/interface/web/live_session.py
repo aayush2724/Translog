@@ -506,7 +506,12 @@ class LiveSession:
         # When there is no account, call the builder exactly as before (no
         # ``account`` keyword) so existing stubs of it are unaffected; pass the
         # account only when there is one.
-        if sink is not None:
+        from translog_quote.pipeline.outbound import DisabledEmailSink
+
+        self._sink: EmailSink
+        if not settings.gmail.send_enabled:
+            self._sink = DisabledEmailSink()
+        elif sink is not None:
             self._sink = sink
         elif account is None:
             self._sink = bootstrap.build_gmail_email_sink(settings)
@@ -1101,6 +1106,10 @@ class LiveSession:
             return self._demonstration.current.last_poll_watermark
         return self._demonstration.current.started_at
 
+    def _require_outbound(self) -> None:
+        if not self._settings.gmail.send_enabled:
+            raise LiveSequenceError("Outbound Gmail is disabled. No email was sent.")
+
     def approve_clarification(
         self, *, by: str, request_id: str | None = None, body_text: str | None = None
     ) -> None:
@@ -1122,6 +1131,7 @@ class LiveSession:
         that meant clicking Approve on one request mailed a different client
         about a different shipment, in that client's own thread.
         """
+        self._require_outbound()
         who = by.strip()
         if not who:
             raise LiveSequenceError("A clarification can only be approved by a named person.")
@@ -1219,6 +1229,7 @@ class LiveSession:
         the packet; blank means the standard text. The subject, the recipient
         and the chosen rate are not affected by it.
         """
+        self._require_outbound()
         request = self.requests.get(request_id)
         if request is None:
             raise LiveSequenceError(f"There is no request {request_id}.")
@@ -1683,6 +1694,7 @@ class LiveSession:
         from translog_quote.domain.email import OutboundMessage
         from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 
+        self._require_outbound()
         who = by.strip()
         if not who:
             raise LiveSequenceError("A manual email must be sent by a named person.")
@@ -2780,6 +2792,7 @@ class LiveSession:
           a duplicate apology is the benign failure, and it is not bounded by a
           human gate the way the quotation send's identical window is.
         """
+        self._require_outbound()
         if request.final_reply_sent or request.state is RequestState.CLOSED_NO_RATES:
             return
         if not request.client_address:
@@ -3599,10 +3612,6 @@ def build_live_session(settings: Settings) -> LiveSession | MultiAccountSession:
     """
     if settings.openrouter.api_key is None:
         raise PermanentFailure("No OpenRouter API key. Set TRANSLOG_OPENROUTER__API_KEY in .env.")
-    if not settings.gmail.send_enabled:
-        raise PermanentFailure(
-            "Outbound Gmail is disabled. Set TRANSLOG_GMAIL__SEND_ENABLED=true in .env."
-        )
     if not settings.gmail.approver_address:
         raise PermanentFailure(
             "No internal approver address. Set TRANSLOG_GMAIL__APPROVER_ADDRESS in .env."

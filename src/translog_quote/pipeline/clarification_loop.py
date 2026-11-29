@@ -1015,6 +1015,10 @@ class ClarificationWorkflow:
         provider rejection. The live desk holds ambiguous delivery attempts for
         verification.
         """
+        from translog_quote.pipeline.outbound import DisabledEmailSink
+
+        if isinstance(self._sink, DisabledEmailSink):
+            self._sink.refuse()
         held = self._pending.get(request_id)
         if held is None:
             raise IllegalTransition(f"no clarification draft is awaiting approval for {request_id}")

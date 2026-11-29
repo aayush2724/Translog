@@ -317,7 +317,7 @@ class GmailSettings(BaseModel):
     """Master switch for outbound Gmail. Off unless explicitly turned on.
 
     Off is the safe default: with it off `build_gmail_email_sink` refuses, and
-    every demo falls back to the outbox sink that delivers nothing. Nobody
+    the live dashboard rejects delivery before approval or dispatch. Nobody
     mails a real client because a token file happened to be present.
     """
 

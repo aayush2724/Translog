@@ -150,6 +150,10 @@ class QuotationStage:
         produce the other's text, so the two audiences cannot be crossed by a
         mistaken flag.
         """
+        from translog_quote.pipeline.outbound import DisabledEmailSink
+
+        if isinstance(self._sink, DisabledEmailSink):
+            self._sink.refuse()
         request_id = packet.request_id
 
         # Guard 3, before anything else happens. A request that has already

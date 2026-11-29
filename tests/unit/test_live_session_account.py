@@ -63,6 +63,7 @@ def test_account_session_uses_account_source_sink_and_state_dir(
     account = _account()
     settings = Settings(
         gmail=GmailSettings(
+            send_enabled=True,
             accounts_dir=tmp_path / "config",  # multi-account mode -> nested state
             test_address="solo@example.com",
             approver_address="ops@example.com",
@@ -91,7 +92,9 @@ def test_no_account_session_preserves_root_state_and_settings(
     tmp_path: Path, captured: dict[str, Any]
 ) -> None:
     settings = Settings(
-        gmail=GmailSettings(test_address="solo@example.com", approver_address="ops@example.com"),
+        gmail=GmailSettings(
+            send_enabled=True, test_address="solo@example.com", approver_address="ops@example.com"
+        ),
         demo=DemoSettings(state_dir=tmp_path / "state"),
     )
 
@@ -107,3 +110,19 @@ def test_no_account_session_preserves_root_state_and_settings(
     assert session._durable.directory == root  # type: ignore[attr-defined]
     assert session.audit.path == root / "audit.jsonl"  # type: ignore[union-attr]
     assert session._demonstration.path == root / "demonstration.json"
+
+
+def test_new_account_inherits_disabled_delivery(tmp_path: Path, captured: dict[str, Any]) -> None:
+    from translog_quote.pipeline.outbound import DisabledEmailSink
+
+    account = _account()
+    settings = Settings(
+        gmail=GmailSettings(
+            send_enabled=False, accounts_dir=tmp_path / "config", approver_address="ops@example.com"
+        ),
+        demo=DemoSettings(state_dir=tmp_path / "state"),
+    )
+    session = LiveSession(settings, account=account, extractor=object())  # type: ignore[arg-type]
+    session._fetch(since=None)
+    assert captured == {"source_account": account}
+    assert isinstance(session._sink, DisabledEmailSink)
