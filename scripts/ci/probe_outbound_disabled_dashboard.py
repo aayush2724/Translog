@@ -67,8 +67,9 @@ def main() -> None:
 
     status, body, content_type = get("/login")
     assert status == 200 and "text/html" in content_type and b"Translog" in body
-    status, body = post("/login", {"password": TOKEN})
-    assert status == 200 and json.loads(body).get("ok") is True
+    if not args.expect_maintenance:
+        status, body = post("/login", {"password": TOKEN})
+        assert status == 200 and json.loads(body).get("ok") is True
     status, body, content_type = get("/")
     assert status == 200 and "text/html" in content_type, (status, content_type, body[:200])
 
