@@ -201,7 +201,7 @@ jobs:
           printf '%s\n' 'synthetic browser profile marker' \
             > "$RUNNER_TEMP/translog-ci-worker-profile/profile-marker"
           sha256sum "$RUNNER_TEMP/translog-ci-worker-profile/profile-marker" \
-            | cut -d' ' -f1 > "$RUNNER_TEMP/translog-ci-profile-before.sha256"
+            > "$RUNNER_TEMP/translog-ci-profile-before.sha256"
           docker run -d --name translog-ci-redis-tripwire --network translog-ci \
             --network-alias translog-ci-redis-tripwire \
             -v "$GITHUB_WORKSPACE/scripts/ci/redis_access_tripwire.py:/validation/tripwire.py:ro" \
