@@ -509,6 +509,9 @@ class DemoServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.session = DemoSession(settings)
         self.live = live_session
+        self.maintenance_read_only = bool(
+            settings is not None and settings.demo.maintenance_read_only
+        )
         # The admin console: the two rotatable secrets. It needs settings for
         # its store; the scripted POC without settings has no console (its
         # routes answer 404 there).
@@ -532,7 +535,11 @@ class DemoServer(ThreadingHTTPServer):
         # when an interval is given, so a test that wants to drive `poll()`
         # itself gets a server that reads nothing behind its back.
         self.poller: LivePoller | None = None
-        if live_session is not None and poll_interval_seconds is not None:
+        if (
+            live_session is not None
+            and poll_interval_seconds is not None
+            and not self.maintenance_read_only
+        ):
             self.poller = LivePoller(
                 live_session, lock=self.lock, interval_seconds=poll_interval_seconds
             )
@@ -1077,6 +1084,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         # callback. Public by design (the link is the credential), a closed
         # table, and absent entirely when onboarding is not configured.
         if path in _ONBOARD_FILES or path == "/onboard/callback":
+            if path == "/onboard/callback" and self._demo.maintenance_read_only:
+                self._send_json({"error": "maintenance mode: writes are disabled"}, status=503)
+                return
             self._do_onboard_get(path, query)
             return
 
@@ -1210,6 +1220,13 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - fixed by http.server
         path = self.path.split("?", 1)[0]
+
+        # This is intentionally before every route, including public login and
+        # OAuth setup routes. Railway private ingress reaches this same handler,
+        # so a private client cannot bypass the maintenance policy.
+        if self._demo.maintenance_read_only:
+            self._send_json({"error": "maintenance mode: writes are disabled"}, status=503)
+            return
 
         # Sign-in and sign-out come before the auth gate — one grants a session,
         # the other clears it — but still pass the same cross-site guard every
@@ -2103,11 +2120,13 @@ def run(
         _log.info("Admin console disabled: TRANSLOG_ADMIN_TOKEN is not set.")
 
     live_session = None
+    server_settings = settings
     interval: float | None = None
     if live:
         from translog_quote.config import WebCargoMode, load_settings
 
         live_settings = settings or load_settings()
+        server_settings = live_settings
         # A public (production) live bind must run the real WebCargo browser worker,
         # never a simulated provider in-process. Without this guard an unset or
         # mistaken TRANSLOG_WEBCARGO__MODE would silently serve invented rates to
@@ -2140,7 +2159,7 @@ def run(
 
     with DemoServer(
         (host, port),
-        settings,
+        server_settings,
         live_session=live_session,
         poll_interval_seconds=interval,
         onboarding=onboarding,

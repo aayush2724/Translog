@@ -139,6 +139,27 @@ def test_a_valid_request_is_accepted_with_a_job_id(monkeypatch: pytest.MonkeyPat
     assert len(seen) == 1  # exactly one enqueue for one POST
 
 
+def test_read_only_maintenance_rejects_enqueue_before_queue_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def exploding_enqueue(req: object, settings: object) -> tuple[str, bool]:
+        raise AssertionError("maintenance mode must reject before the queue is reached")
+
+    base = Settings(_env_file=None)  # type: ignore[call-arg]
+    maintenance = base.model_copy(
+        update={"demo": base.demo.model_copy(update={"maintenance_read_only": True})}
+    )
+    monkeypatch.delenv(app_module.API_TOKEN_VAR, raising=False)
+    app = app_module.create_app(maintenance, api_token=TOKEN)
+    monkeypatch.setattr(app_module, "enqueue_rate_search", exploding_enqueue)
+    api = TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"})
+
+    response = api.post("/api/rate-search", json=VALID)
+
+    assert response.status_code == 503
+    assert "maintenance mode" in response.json()["detail"]
+
+
 def test_a_repeated_request_joins_the_existing_job(monkeypatch: pytest.MonkeyPatch) -> None:
     """`created=False` is the idempotency contract answering, not an error."""
     response = client(

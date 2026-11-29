@@ -32,6 +32,22 @@ set -euo pipefail
 
 log() { printf 'worker-entrypoint: %s\n' "$*" >&2; }
 
+# Maintenance must park before touching the mounted WebCargo profile, importing
+# a profile archive, removing Chromium lock markers, or starting Xvfb. Python
+# repeats this guard before Redis/browser initialization as defense in depth.
+MAINTENANCE_MODE="${TRANSLOG_DEMO__MAINTENANCE_READ_ONLY:-}"
+MAINTENANCE_MODE="${MAINTENANCE_MODE,,}"
+MAINTENANCE_MODE="${MAINTENANCE_MODE#"${MAINTENANCE_MODE%%[![:space:]]*}"}"
+MAINTENANCE_MODE="${MAINTENANCE_MODE%"${MAINTENANCE_MODE##*[![:space:]]}"}"
+case "$MAINTENANCE_MODE" in
+  ""|false|0|no|off)
+    ;;
+  *)
+    log "read-only maintenance mode: worker is parked before volume or queue access"
+    exit 0
+    ;;
+esac
+
 PROFILE_DIR="${TRANSLOG_WEBCARGO__USER_DATA_DIR:-/data/webcargo-profile}"
 VOLUME_ROOT="$(dirname "$PROFILE_DIR")"
 PROFILE_TAR="$VOLUME_ROOT/webcargo-profile.tar"

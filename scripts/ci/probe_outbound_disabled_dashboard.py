@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener
 
@@ -17,10 +18,16 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--expect-send-disabled", action="store_true")
     mode.add_argument("--expect-send-enabled", action="store_true")
+    mode.add_argument("--expect-maintenance", action="store_true")
     args = parser.parse_args()
     base = args.base_url.rstrip("/")
     client = build_opener()
-    auth_cookie = ""
+    # The maintenance probe deliberately cannot use POST /login. This synthetic
+    # stateless cookie models an operator session already established before the
+    # freeze and lets us verify read-only dashboard access.
+    from translog_quote.interface.web.server import _mint_session
+
+    auth_cookie = f"translog_session={_mint_session(TOKEN)}" if args.expect_maintenance else ""
 
     def get(path: str) -> tuple[int, bytes, str]:
         headers = {"Cookie": auth_cookie} if auth_cookie else {}
@@ -75,6 +82,87 @@ def main() -> None:
     ]
     assert len(matches) == 1, "persisted synthetic request is missing from the dashboard"
     assert matches[0].get("awaiting_clarification") is True, "draft gate did not survive restart"
+
+    if args.expect_maintenance:
+        before = snapshot
+        blocked_posts = [
+            ("/login", {"password": TOKEN}),
+            ("/signup", {"password": "synthetic"}),
+            ("/logout", {}),
+            ("/admin/login", {"password": TOKEN}),
+            ("/admin/logout", {}),
+            ("/api/admin/secrets/rotate", {}),
+            ("/api/admin/users/add", {}),
+            ("/api/admin/users/reset", {}),
+            ("/onboard/inspect", {}),
+            ("/onboard/start", {}),
+            ("/api/action/reset", {}),
+            ("/api/live/quotation/preview", {"request_id": args.request_id}),
+        ]
+        from translog_quote.interface.web.server import (
+            _ACTIONS,
+            _ADMIN_ACTIONS,
+            _LIVE_ACTIONS,
+            _MAILBOX_ACTIONS,
+        )
+
+        blocked_posts.extend((f"/api/action/{name}", {}) for name in _ACTIONS)
+        blocked_posts.extend(
+            (
+                f"/api/live/{name}",
+                {"request_id": args.request_id, "by": "Synthetic CI operator"},
+            )
+            for name in _LIVE_ACTIONS
+        )
+        blocked_posts.extend((f"/api/admin/{name}", {}) for name in _ADMIN_ACTIONS)
+        blocked_posts.extend(
+            (f"/api/admin/mailboxes/{name}", {}) for name in _MAILBOX_ACTIONS
+        )
+        for path, value in blocked_posts:
+            status, body = post(path, value)
+            payload = json.loads(body)
+            assert status == 503 and "maintenance mode" in str(payload.get("error", "")), (
+                path,
+                status,
+                payload,
+            )
+
+        status, body, _ = get("/onboard/callback?code=synthetic&state=synthetic")
+        payload = json.loads(body)
+        assert status == 503 and "maintenance mode" in str(payload.get("error", ""))
+
+        # Exercise the actual FastAPI pricing API with a valid synthetic request.
+        # It must reject before its enqueue function reaches Redis/RQ.
+        from fastapi.testclient import TestClient
+
+        from translog_quote.config import load_settings
+        from translog_quote.interface.api.app import create_app
+
+        api = TestClient(create_app(load_settings(), api_token="synthetic-api-token"))
+        response = api.post(
+            "/api/rate-search",
+            headers={"Authorization": "Bearer synthetic-api-token"},
+            json={
+                "origin": "Bangalore",
+                "destination": "Manila",
+                "weight_kg": 500,
+                "dimensions_in": {"length": 34, "width": 24, "height": 6},
+                "pieces": 8,
+                "search_date": "2026-09-15",
+                "commodity": "General Cargo",
+                "goods_type": "0000 - General Cargo",
+            },
+        )
+        assert response.status_code == 503 and "maintenance mode" in response.text
+
+        status, body, _ = get("/api/live/state")
+        assert status == 200 and json.loads(body) == before, (
+            "dashboard request state changed during maintenance probes"
+        )
+        # A short CI poll interval makes an accidental poller start observable.
+        time.sleep(1.5)
+        print("Maintenance mode served reads and blocked all tested web/API writes.")
+        return
 
     if args.expect_send_disabled:
         status, body = post(

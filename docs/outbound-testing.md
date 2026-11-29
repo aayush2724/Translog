@@ -6,6 +6,19 @@ Hosted consent created while this setting is false requests Gmail read-only acce
 
 For an isolated testing runtime, use a separate Redis, state volume, OAuth client, and secret bundle. Do not mount the production Railway volume, production Redis URL, `TRANSLOG_SECRET_FILES_TGZ_B64`, hosted credential-encryption key, or send-token files. Use mock credentials/transports for tests; if real Gmail read access is needed, authorize a dedicated testing mailbox with a read-only grant and verify the returned scopes. Never use a production credential or backup on a developer workstation. Re-enabling send permission later does not replay pending clarification drafts or quotations; operators must authorize each existing item through its normal action.
 
+## Read-only maintenance mode
+
+For maintenance, set these variables together on each web and worker service, staged with the compatible image:
+
+```text
+TRANSLOG_GMAIL__SEND_ENABLED=false
+TRANSLOG_DEMO__MAINTENANCE_READ_ONLY=true
+```
+
+The web process continues to serve health and dashboard reads for sessions already established, rejects every POST with HTTP 503 before route handling (including login/admin/onboarding actions), blocks Gmail OAuth callback completion, and does not start its mailbox poller. The pricing API rejects enqueue requests. The worker exits before opening Redis, acquiring its lock, touching the WebCargo profile, opening WebCargo, or consuming queued jobs. The default is false, so normal operation is unchanged when maintenance mode is omitted. Use the same setting on every application instance; it is not a network firewall and does not restrict direct Redis clients, operator scripts, other services, or work already executing in a process.
+
+Concise cutover: (1) pause automation and settle active jobs; (2) verify the backup by restoring into isolated Redis; (3) verify send-capable credentials are absent from the runtime while Gmail read credentials remain usable; (4) stop the legacy web and worker, plus any API or scripts that can write; (5) stage both variables with the compatible image and start web read-only with the worker parked; (6) verify health, dashboard reads, durable records/watermarks/drafts, empty queues, and zero outbound requests. If the replacement fails, leave services stopped with sending disabled; do not restart the legacy image or re-enable sending. Removing maintenance mode and resuming automation require separate operator approval.
+
 The release branch's `Outbound-disabled Railway container validation` GitHub Actions workflow builds `deploy/railway/Dockerfile.web` and `deploy/railway/Dockerfile.worker` directly. Its smoke harness uses synthetic token JSON, an isolated Redis container, an internal-only Docker network, and a non-forwarding Gmail/OAuth capture proxy. The proxy records hostnames only. The web image is exercised as an application container; the worker image check runs its Python module help via an overridden entrypoint, because the Railway worker entrypoint intentionally ignores command overrides and starts the worker loop. This verifies the worker image's installed package and CLI import path, not a live pricing worker or WebCargo session. A passing run confirms the tested image digest and commit in the workflow summary; it does not establish production access controls or approve deployment.
 
 ## Operator cutover after separate approval

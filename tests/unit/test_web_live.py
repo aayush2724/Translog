@@ -636,12 +636,19 @@ def live_server(settings: Settings, sink: CollectingEmailSink) -> Iterator[DemoS
 
 
 def call(
-    server: DemoServer, method: str, path: str, body: dict[str, object] | None = None
+    server: DemoServer,
+    method: str,
+    path: str,
+    body: dict[str, object] | None = None,
+    *,
+    host: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
     try:
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {"Content-Type": "application/json"} if payload else {}
+        if host is not None:
+            headers["Host"] = host
         connection.request(method, path, body=payload, headers=headers)
         response = connection.getresponse()
         raw = response.read()
@@ -2744,6 +2751,62 @@ def test_disabled_startup_and_http_delivery_policy(
             )
             assert status == 409
             assert "Outbound Gmail is disabled" in str(result["error"])
+    finally:
+        instance.shutdown()
+        instance.server_close()
+        thread.join()
+
+
+def test_read_only_maintenance_serves_reads_but_rejects_all_posts(
+    settings: Settings, sink: CollectingEmailSink
+) -> None:
+    maintenance = settings.model_copy(
+        update={"demo": settings.demo.model_copy(update={"maintenance_read_only": True})}
+    )
+    session = session_for(maintenance, sink)
+    instance = DemoServer(
+        ("127.0.0.1", 0), maintenance, live_session=session, poll_interval_seconds=0.01
+    )
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert instance.poller is None
+        assert call(instance, "GET", "/health")[0] == 200
+        assert call(instance, "GET", "/api/live/state")[0] == 200
+
+        # All ingress hosts use the same handler; the gate is checked before
+        # auth, CSRF, approval, draft, or automation state can be touched.
+        for host in ("public.example", "translog-worker.railway.internal"):
+            status, result = call(
+                instance,
+                "POST",
+                "/api/live/clarification/approve",
+                {"request_id": "synthetic", "by": APPROVER},
+                host=host,
+            )
+            assert status == 503
+            assert "maintenance mode" in str(result["error"])
+        assert sink.sent == []
+        assert not session.requests
+    finally:
+        instance.shutdown()
+        instance.server_close()
+        thread.join()
+
+
+def test_read_only_maintenance_blocks_oauth_callback_completion(
+    settings: Settings,
+) -> None:
+    maintenance = settings.model_copy(
+        update={"demo": settings.demo.model_copy(update={"maintenance_read_only": True})}
+    )
+    instance = DemoServer(("127.0.0.1", 0), maintenance)
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, result = call(instance, "GET", "/onboard/callback?code=synthetic&state=synthetic")
+        assert status == 503
+        assert "maintenance mode" in str(result["error"])
     finally:
         instance.shutdown()
         instance.server_close()

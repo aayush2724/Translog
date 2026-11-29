@@ -72,6 +72,7 @@ jobs:
             -e TRANSLOG_DEMO__DURABLE_BACKEND=redis \
             -e TRANSLOG_DEMO__STARTUP_MODE=operations \
             -e TRANSLOG_DEMO__OPERATIONS_SINCE=2026-11-01T00:00:00+00:00 \
+            -e TRANSLOG_DEMO__POLL_INTERVAL_SECONDS=3600 \
             -e TRANSLOG_WEBCARGO__MODE=browser \
             -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \
             -v "$RUNNER_TEMP/translog-ci-secrets:/ci-secrets:ro" \
@@ -98,6 +99,7 @@ jobs:
             -e TRANSLOG_DEMO__DURABLE_BACKEND=redis \
             -e TRANSLOG_DEMO__STARTUP_MODE=operations \
             -e TRANSLOG_DEMO__OPERATIONS_SINCE=2026-11-01T00:00:00+00:00 \
+            -e TRANSLOG_DEMO__POLL_INTERVAL_SECONDS=3600 \
             -e TRANSLOG_WEBCARGO__MODE=browser \
             -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \
             -e HTTP_PROXY=http://translog-ci-gmail-capture:8877 \
@@ -108,6 +110,7 @@ jobs:
             -e no_proxy=localhost,127.0.0.1,translog-ci-redis \
             -v "$RUNNER_TEMP/translog-ci-secrets:/ci-secrets:ro" \
             -v "$GITHUB_WORKSPACE/scripts/ci/probe_outbound_disabled_dashboard.py:/validation/probe.py:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/ci/snapshot_redis_state.py:/validation/snapshot_redis_state.py:ro" \
             translog-web:ci
           for attempt in $(seq 1 90); do
             if docker exec translog-ci-web python -c \
@@ -139,10 +142,91 @@ jobs:
             --expect-send-disabled
           docker exec translog-ci-redis redis-cli HLEN translog:store:default:clarification-drafts | grep -qx 1
 
-      - name: Verify explicit re-enable does not dispatch the pending draft
+      - name: Verify read-only maintenance mode across app, API, and worker
         run: |
+          docker exec translog-ci-web python /validation/snapshot_redis_state.py \
+            > "$RUNNER_TEMP/translog-ci-state-before-maintenance.json"
           docker stop translog-ci-web
           docker rm translog-ci-web
+          docker run -d --name translog-ci-web-maintenance --network translog-ci \
+            -e HOST=0.0.0.0 -e PORT=8765 \
+            -e TRANSLOG_GMAIL__SEND_ENABLED=false \
+            -e TRANSLOG_GMAIL__TEST_ADDRESS=ci-mailbox@translog.invalid \
+            -e TRANSLOG_GMAIL__APPROVER_ADDRESS=ci-approver@translog.invalid \
+            -e TRANSLOG_GMAIL__TOKEN_PATH=/ci-secrets/read.json \
+            -e TRANSLOG_GMAIL__SEND_TOKEN_PATH=/ci-secrets/send.json \
+            -e TRANSLOG_GMAIL__SENDER_ADDRESS=ci-mailbox@translog.invalid \
+            -e TRANSLOG_OPENROUTER__API_KEY=synthetic-not-a-credential \
+            -e TRANSLOG_DASHBOARD_TOKEN=synthetic-dashboard-token-not-a-secret \
+            -e TRANSLOG_QUEUE__REDIS_URL=redis://translog-ci-redis:6379/0 \
+            -e TRANSLOG_DEMO__DURABLE_BACKEND=redis \
+            -e TRANSLOG_DEMO__STARTUP_MODE=operations \
+            -e TRANSLOG_DEMO__OPERATIONS_SINCE=2026-11-01T00:00:00+00:00 \
+            -e TRANSLOG_DEMO__MAINTENANCE_READ_ONLY=true \
+            -e TRANSLOG_DEMO__POLL_INTERVAL_SECONDS=0.1 \
+            -e TRANSLOG_WEBCARGO__MODE=browser \
+            -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \
+            -e HTTP_PROXY=http://translog-ci-gmail-capture:8877 \
+            -e HTTPS_PROXY=http://translog-ci-gmail-capture:8877 \
+            -e http_proxy=http://translog-ci-gmail-capture:8877 \
+            -e https_proxy=http://translog-ci-gmail-capture:8877 \
+            -e NO_PROXY=localhost,127.0.0.1,translog-ci-redis \
+            -e no_proxy=localhost,127.0.0.1,translog-ci-redis \
+            -v "$RUNNER_TEMP/translog-ci-secrets:/ci-secrets:ro" \
+            -v "$RUNNER_TEMP/translog-ci-state-before-maintenance.json:/validation/state-before.json:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/ci/probe_outbound_disabled_dashboard.py:/validation/probe.py:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/ci/snapshot_redis_state.py:/validation/snapshot_redis_state.py:ro" \
+            translog-web:ci
+          for attempt in $(seq 1 90); do
+            if docker exec translog-ci-web-maintenance python -c \
+              'from urllib.request import urlopen; urlopen("http://127.0.0.1:8765/health", timeout=2).read()' \
+              >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec translog-ci-web-maintenance python /validation/probe.py \
+            --base-url http://127.0.0.1:8765 \
+            --request-id "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" \
+            --expect-maintenance
+          docker exec translog-ci-web-maintenance python /validation/snapshot_redis_state.py \
+            --compare /validation/state-before.json --elapsed-ms 30000
+          sleep 2
+          docker exec translog-ci-gmail-capture python /assert_no_gmail_requests.py \
+            http://127.0.0.1:8877/__stats
+          docker exec translog-ci-redis redis-cli LLEN rq:queue:rate-search | grep -qx 0
+
+          # The tripwire has no Redis implementation. Any TCP connection from
+          # the worker would be logged; the maintenance entrypoint must exit
+          # before Redis, Xvfb, or the mounted browser profile is touched.
+          mkdir -p "$RUNNER_TEMP/translog-ci-worker-profile"
+          printf '%s\n' 'synthetic browser profile marker' \
+            > "$RUNNER_TEMP/translog-ci-worker-profile/profile-marker"
+          sha256sum "$RUNNER_TEMP/translog-ci-worker-profile/profile-marker" \
+            | cut -d' ' -f1 > "$RUNNER_TEMP/translog-ci-profile-before.sha256"
+          docker run -d --name translog-ci-redis-tripwire --network translog-ci \
+            --network-alias translog-ci-redis-tripwire \
+            -v "$GITHUB_WORKSPACE/scripts/ci/redis_access_tripwire.py:/validation/tripwire.py:ro" \
+            --entrypoint python translog-worker:ci /validation/tripwire.py
+          for attempt in $(seq 1 20); do
+            if docker logs translog-ci-redis-tripwire 2>&1 | grep -q REDIS_TRIPWIRE_READY; then break; fi
+            sleep 1
+          done
+          docker logs translog-ci-redis-tripwire 2>&1 | grep -qx REDIS_TRIPWIRE_READY
+          docker run --rm --network translog-ci \
+            -e TRANSLOG_DEMO__MAINTENANCE_READ_ONLY=true \
+            -e TRANSLOG_QUEUE__REDIS_URL=redis://translog-ci-redis-tripwire:6379/0 \
+            -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/data/webcargo-profile \
+            -v "$RUNNER_TEMP/translog-ci-worker-profile:/data" \
+            translog-worker:ci
+          sleep 1
+          test "$(docker logs translog-ci-redis-tripwire)" = REDIS_TRIPWIRE_READY
+          sha256sum -c "$RUNNER_TEMP/translog-ci-profile-before.sha256"
+          test ! -e "$RUNNER_TEMP/translog-ci-worker-profile/webcargo-profile"
+          docker rm -f translog-ci-redis-tripwire
+
+      - name: Verify explicit re-enable does not dispatch the pending draft
+        run: |
+          docker stop translog-ci-web-maintenance
+          docker rm translog-ci-web-maintenance
           docker run -d --name translog-ci-web-enabled --network translog-ci \
             -e HOST=0.0.0.0 -e PORT=8765 \
             -e TRANSLOG_GMAIL__SEND_ENABLED=true \
@@ -157,6 +241,7 @@ jobs:
             -e TRANSLOG_DEMO__DURABLE_BACKEND=redis \
             -e TRANSLOG_DEMO__STARTUP_MODE=operations \
             -e TRANSLOG_DEMO__OPERATIONS_SINCE=2026-11-01T00:00:00+00:00 \
+            -e TRANSLOG_DEMO__POLL_INTERVAL_SECONDS=3600 \
             -e TRANSLOG_WEBCARGO__MODE=browser \
             -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \
             -e HTTP_PROXY=http://translog-ci-gmail-capture:8877 \
@@ -199,6 +284,8 @@ jobs:
             '- Web image: built from `deploy/railway/Dockerfile.web`' \
             '- Worker image: built from `deploy/railway/Dockerfile.worker`' \
             '- Synthetic Redis draft survived restart and remained pending after send was enabled.' \
+            '- Read-only maintenance blocked tested web and pricing API writes, skipped polling, and preserved Redis state.' \
+            '- Maintenance worker exited before Redis access or browser-profile changes.' \
             '- Gmail/OAuth capture proxy observed zero requests.' \
             '- Rate-search queue remained empty.' \
             >> "$GITHUB_STEP_SUMMARY"

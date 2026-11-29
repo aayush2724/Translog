@@ -524,6 +524,15 @@ class GmailAccount(BaseModel):
 
 
 class DemoSettings(BaseModel):
+    maintenance_read_only: bool = False
+    """Serve health and dashboard reads while rejecting all workflow writes.
+
+    Also prevents mailbox polling from starting. The pricing worker observes
+    the same setting and exits before opening Redis or the browser. This is an
+    application-level maintenance control; direct Redis writers must be stopped
+    separately during a cutover.
+    """
+
     fixtures_dir: Path = Path("fixtures/scenarios")
     """Full end-to-end demo bundles (Phase 8): emails, cached model responses
     and rate sets, grouped per S1-S4 business scenario."""

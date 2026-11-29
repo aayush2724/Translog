@@ -13,6 +13,8 @@ All fakes — no Playwright, no Redis, no WebCargo.
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -122,3 +124,40 @@ def test_the_worker_entry_point_configures_application_logging_before_running(
 
     assert entry.main([]) == 0
     assert seen == [("DEBUG", "configured"), ("run", "ran")]
+
+
+def test_read_only_maintenance_worker_exits_before_opening_runtime_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from translog_quote.config import Settings
+    from translog_quote.interface.worker import main as worker_main
+
+    base = Settings(_env_file=None)
+    settings = base.model_copy(
+        update={"demo": base.demo.model_copy(update={"maintenance_read_only": True})}
+    )
+    monkeypatch.setattr(
+        worker_main,
+        "acquire_worker_lock",
+        lambda _: pytest.fail("maintenance worker must not open Redis or acquire its lock"),
+    )
+
+    assert worker_main.run_worker(settings) == 0
+
+
+@pytest.mark.parametrize("maintenance_value", ("true", "True", "1", "yes", " true ", "typo"))
+def test_worker_entrypoint_parks_before_touching_profile_or_starting_xvfb(
+    maintenance_value: str,
+) -> None:
+    entrypoint = Path(__file__).parents[2] / "deploy/railway/worker-entrypoint.sh"
+    env = {"TRANSLOG_DEMO__MAINTENANCE_READ_ONLY": maintenance_value, "PATH": ""}
+    result = subprocess.run(
+        ["/bin/bash", str(entrypoint)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0
+    assert "parked before volume or queue access" in result.stderr

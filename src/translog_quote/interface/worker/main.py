@@ -724,6 +724,10 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
     """
     from translog_quote.errors import WebCargoSessionLost, WebCargoUnreachable
 
+    if getattr(getattr(settings, "demo", None), "maintenance_read_only", False):
+        _log.warning("worker: maintenance read-only mode; queue consumption is disabled")
+        return 0
+
     # Fail closed before touching Redis or the browser: a simulated-mode worker on
     # the browser queue would serve invented rates for real jobs. Browser mode
     # passes straight through; mock/demo needs an explicit opt-in.
