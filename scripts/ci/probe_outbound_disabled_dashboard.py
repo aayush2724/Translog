@@ -31,8 +31,11 @@ def main() -> None:
 
     def get(path: str) -> tuple[int, bytes, str]:
         headers = {"Cookie": auth_cookie} if auth_cookie else {}
-        response = client.open(Request(base + path, headers=headers), timeout=8)
-        return response.status, response.read(), response.headers.get("Content-Type", "")
+        try:
+            response = client.open(Request(base + path, headers=headers), timeout=8)
+            return response.status, response.read(), response.headers.get("Content-Type", "")
+        except HTTPError as exc:
+            return exc.code, exc.read(), exc.headers.get("Content-Type", "")
 
     def post(path: str, value: dict[str, object]) -> tuple[int, bytes]:
         nonlocal auth_cookie
