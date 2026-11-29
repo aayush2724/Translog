@@ -1018,7 +1018,9 @@ def test_the_followup_deadline_survives_a_restart() -> None:
     store = InMemoryStore()
     wf, sink, _ = _followup_workflow(initial, ExtractionResult(), clock=clock, store=store)
     _drive_to_non_answer(wf, sink)
-    assert store.get_request(REQ).clarification_followup_sent_at is not None, "deadline written for sweep"  # type: ignore[union-attr]
+    saved_request = store.get_request(REQ)
+    assert saved_request is not None
+    assert saved_request.clarification_followup_sent_at is not None, "deadline written for sweep"
 
     # A fresh process: new workflow, empty in-memory rounds/pending, same store.
     clock.advance(FOLLOWUP_WINDOW + timedelta(seconds=1))

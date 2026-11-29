@@ -44,8 +44,8 @@ from translog_quote.config import Settings, WebCargoMode
 from translog_quote.domain.email import OutboundMessage
 from translog_quote.domain.extraction import ExtractedValue, ExtractionResult
 from translog_quote.domain.workflow import RequestState
-from translog_quote.errors import ContractViolation, OutboundUnavailable, TransientFailure
-from translog_quote.interface.web.live_session import OUTBOUND_RETRY_AFTER, LiveSession
+from translog_quote.errors import ContractViolation, TransientFailure
+from translog_quote.interface.web.live_session import LiveSession
 from translog_quote.pipeline.audit import AuditEventType
 
 
