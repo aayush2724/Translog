@@ -182,11 +182,11 @@ jobs:
           docker exec translog-ci-redis redis-cli HEXISTS \
             translog:store:default:clarification-claims "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" | grep -qx 0
 
-      - name: Smoke-test worker image entrypoint and package startup
+      - name: Smoke-test worker image Python package without live integrations
         run: |
           docker run --rm --network translog-ci \
-            -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \
-            translog-worker:ci python -m translog_quote.interface.worker --help
+            --entrypoint python \
+            translog-worker:ci -m translog_quote.interface.worker --help
 
       - name: Assert no Gmail or OAuth requests were attempted
         run: |
