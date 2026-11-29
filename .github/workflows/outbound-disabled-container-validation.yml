@@ -39,17 +39,21 @@ jobs:
           docker network create --internal translog-ci
           docker run -d --name translog-ci-redis --network translog-ci redis:7-alpine
           docker run -d --name translog-ci-gmail-capture --network translog-ci \
-            -p 127.0.0.1:8877:8877 translog-gmail-capture:ci
+            translog-gmail-capture:ci
           for attempt in $(seq 1 40); do
             if docker exec translog-ci-redis redis-cli ping | grep -q PONG; then break; fi
             sleep 1
           done
           docker exec translog-ci-redis redis-cli ping | grep -q PONG
           for attempt in $(seq 1 20); do
-            if curl --fail --silent http://127.0.0.1:8877/__stats >/dev/null; then break; fi
+            if docker exec translog-ci-gmail-capture python -c \
+              'from urllib.request import urlopen; urlopen("http://127.0.0.1:8877/__stats", timeout=2).read()' \
+              >/dev/null 2>&1; then break; fi
             sleep 1
           done
-          curl --fail --silent http://127.0.0.1:8877/__stats >/dev/null
+          docker exec translog-ci-gmail-capture python -c \
+            'from urllib.request import urlopen; urlopen("http://127.0.0.1:8877/__stats", timeout=2).read()' \
+            >/dev/null
           docker exec translog-ci-redis redis-cli SET translog:automation:paused \
             '{"by":"synthetic CI operator","at":"2026-11-29T00:00:00+00:00","reason":"isolated container validation"}'
           docker exec translog-ci-redis redis-cli LLEN rq:queue:rate-search | grep -qx 0
@@ -81,7 +85,6 @@ jobs:
       - name: Start the actual web image in fail-closed mode
         run: |
           docker run -d --name translog-ci-web --network translog-ci \
-            -p 127.0.0.1:8765:8765 \
             -e HOST=0.0.0.0 -e PORT=8765 \
             -e TRANSLOG_GMAIL__SEND_ENABLED=false \
             -e TRANSLOG_GMAIL__TEST_ADDRESS=ci-mailbox@translog.invalid \
@@ -104,16 +107,20 @@ jobs:
             -e NO_PROXY=localhost,127.0.0.1,translog-ci-redis \
             -e no_proxy=localhost,127.0.0.1,translog-ci-redis \
             -v "$RUNNER_TEMP/translog-ci-secrets:/ci-secrets:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/ci/probe_outbound_disabled_dashboard.py:/validation/probe.py:ro" \
             translog-web:ci
           for attempt in $(seq 1 90); do
-            if curl --fail --silent http://127.0.0.1:8765/health >/dev/null; then break; fi
+            if docker exec translog-ci-web python -c \
+              'from urllib.request import urlopen; urlopen("http://127.0.0.1:8765/health", timeout=2).read()' \
+              >/dev/null 2>&1; then break; fi
             sleep 2
           done
-          curl --fail --silent http://127.0.0.1:8765/health
+          docker exec translog-ci-web python -c \
+            'from urllib.request import urlopen; print(urlopen("http://127.0.0.1:8765/health", timeout=2).read().decode())'
 
       - name: Verify health, readiness, dashboard, blocked send, and restart persistence
         run: |
-          python scripts/ci/probe_outbound_disabled_dashboard.py \
+          docker exec translog-ci-web python /validation/probe.py \
             --base-url http://127.0.0.1:8765 \
             --request-id "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" \
             --expect-send-disabled
@@ -121,10 +128,12 @@ jobs:
             translog:store:default:clarification-claims "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" | grep -qx 0
           docker restart translog-ci-web
           for attempt in $(seq 1 90); do
-            if curl --fail --silent http://127.0.0.1:8765/health >/dev/null; then break; fi
+            if docker exec translog-ci-web python -c \
+              'from urllib.request import urlopen; urlopen("http://127.0.0.1:8765/health", timeout=2).read()' \
+              >/dev/null 2>&1; then break; fi
             sleep 2
           done
-          python scripts/ci/probe_outbound_disabled_dashboard.py \
+          docker exec translog-ci-web python /validation/probe.py \
             --base-url http://127.0.0.1:8765 \
             --request-id "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" \
             --expect-send-disabled
@@ -135,7 +144,6 @@ jobs:
           docker stop translog-ci-web
           docker rm translog-ci-web
           docker run -d --name translog-ci-web-enabled --network translog-ci \
-            -p 127.0.0.1:8766:8765 \
             -e HOST=0.0.0.0 -e PORT=8765 \
             -e TRANSLOG_GMAIL__SEND_ENABLED=true \
             -e TRANSLOG_GMAIL__TEST_ADDRESS=ci-mailbox@translog.invalid \
@@ -158,13 +166,16 @@ jobs:
             -e NO_PROXY=localhost,127.0.0.1,translog-ci-redis \
             -e no_proxy=localhost,127.0.0.1,translog-ci-redis \
             -v "$RUNNER_TEMP/translog-ci-secrets:/ci-secrets:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/ci/probe_outbound_disabled_dashboard.py:/validation/probe.py:ro" \
             translog-web:ci
           for attempt in $(seq 1 90); do
-            if curl --fail --silent http://127.0.0.1:8766/health >/dev/null; then break; fi
+            if docker exec translog-ci-web-enabled python -c \
+              'from urllib.request import urlopen; urlopen("http://127.0.0.1:8765/health", timeout=2).read()' \
+              >/dev/null 2>&1; then break; fi
             sleep 2
           done
-          python scripts/ci/probe_outbound_disabled_dashboard.py \
-            --base-url http://127.0.0.1:8766 \
+          docker exec translog-ci-web-enabled python /validation/probe.py \
+            --base-url http://127.0.0.1:8765 \
             --request-id "$(cat "$RUNNER_TEMP/translog-ci-draft-id")" \
             --expect-send-enabled
           docker exec translog-ci-redis redis-cli HLEN translog:store:default:clarification-drafts | grep -qx 1
@@ -179,7 +190,8 @@ jobs:
 
       - name: Assert no Gmail or OAuth requests were attempted
         run: |
-          python scripts/ci/assert_no_gmail_requests.py http://127.0.0.1:8877/__stats
+          docker exec translog-ci-gmail-capture python /assert_no_gmail_requests.py \
+            http://127.0.0.1:8877/__stats
           docker exec translog-ci-redis redis-cli LLEN rq:queue:rate-search | grep -qx 0
           {
             echo "## Outbound-disabled container validation"
