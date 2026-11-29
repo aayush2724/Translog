@@ -17,6 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -54,7 +55,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           git diff --check
-          git show --format= --check HEAD
+          git diff --check HEAD^ HEAD
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
