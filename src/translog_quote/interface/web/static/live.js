@@ -198,7 +198,7 @@ function kv(rows) {
    initial state and its state after every keystroke are decided by the same
    rule and cannot drift apart. */
 function canDecide() {
-  return !ui.busy && ui.approver.trim().length > 0;
+  return document.body.dataset.maintenance !== "true" && !ui.busy && ui.approver.trim().length > 0;
 }
 
 /* The approver field, and the controls whose availability depends on it.
@@ -327,6 +327,19 @@ async function readAndRender(force) {
       window.location.assign("/login");
       return;
     }
+    if (response.status === 503) {
+      const failure = await response.json();
+      if (failure.mailbox_unavailable) {
+        ui.snap = null;
+        document.getElementById("loading-msg").hidden = true;
+        document.getElementById("page-head").hidden = true;
+        document.getElementById("dashboard-list").textContent = failure.error;
+        document.getElementById("view-detail").hidden = true;
+        document.getElementById("view-dashboard").hidden = false;
+        document.getElementById("live-label").textContent = "Mailbox temporarily unavailable";
+        return;
+      }
+    }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     text = await response.text();
   } catch (err) {
@@ -372,6 +385,11 @@ function watchForChanges() {
 }
 
 async function post(action, body, label, requestId = ui.selected) {
+  if (document.body.dataset.maintenance === "true") {
+    ui.error = "Read-only maintenance. Operational actions are paused.";
+    render();
+    return;
+  }
   if (ui.busy) return;
   /* The click took the name; nobody is typing any more. Cleared here as well
      as on blur, because this view is about to be rebuilt — the field the blur
@@ -1036,6 +1054,10 @@ function profileTags(profile) {
    Null on an older server that sends no automation block, so the page is
    unchanged there. The server enforces all of it; these are only the buttons. */
 function automationPanel(automation) {
+  if (document.body.dataset.maintenance === "true") {
+    return el("p", { class: "banner banner-amber", role: "status" },
+      "Automated processing and email delivery are paused. Existing records are read-only.");
+  }
   if (!automation) return null;
   if (automation.state === "running") {
     const reason = el("input", {

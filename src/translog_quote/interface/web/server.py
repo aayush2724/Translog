@@ -132,6 +132,18 @@ _ADMIN_FILES: dict[str, tuple[str, str]] = {
 }
 _ADMIN_PAGE_PATHS: frozenset[str] = frozenset({"/admin", "/admin.html"})
 
+# These handlers only establish or clear a browser session. All other POSTs
+# remain blocked in maintenance, including any new routes added later.
+_MAINTENANCE_SESSION_POSTS = frozenset({"/login", "/logout", "/admin/login", "/admin/logout"})
+_MAINTENANCE_NOTICE = (
+    b'<p class="banner banner-amber" role="status">'
+    b"Read-only maintenance. Automated processing and email delivery are paused. "
+    b"You can review existing records and reports."
+    b" Mailbox histories that are unavailable are excluded from reports; "
+    b"report totals cover loaded mailboxes only."
+    b"</p>"
+)
+
 #: Every admin action: rotating one of the two secrets. It names the person
 #: making it and is audited; the validation lives in `AdminConsole`, never here.
 _ADMIN_ACTIONS: frozenset[str] = frozenset({"secrets/rotate"})
@@ -1118,6 +1130,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 return
             is_admin = self._is_admin_session()
             slot = self._session_slot()
+            if self._mailbox_unavailable(slot):
+                return
             poller = self._demo.poller
             # The poller publishes restored state before it starts mailbox I/O.
             # Apply the operator's access scope to every read of that snapshot.
@@ -1170,6 +1184,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 return
             is_admin = self._is_admin_session()
             slot = self._session_slot()
+            if self._mailbox_unavailable(slot):
+                return
             poller = self._demo.poller
             frozen = poller.frozen_session if poller is not None else None
             account_filter = None if is_admin else slot
@@ -1191,7 +1207,33 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "not found"}, status=404)
             return
         filename, content_type = static
-        self._send_bytes((_STATIC_DIR / filename).read_bytes(), content_type)
+        self._send_dashboard_asset(filename, content_type)
+
+    def _send_dashboard_asset(self, filename: str, content_type: str) -> None:
+        content = (_STATIC_DIR / filename).read_bytes()
+        if self._demo.maintenance_read_only and filename in {"live.html", "admin.html"}:
+            content = content.replace(b"<!-- maintenance-notice -->", _MAINTENANCE_NOTICE, 1)
+            content = content.replace(b"<body>", b'<body data-maintenance="true">', 1)
+        self._send_bytes(content, content_type)
+
+    def _mailbox_unavailable(self, slot: str | None) -> bool:
+        live = self._demo.live
+        if (
+            self._demo.maintenance_read_only
+            and slot is not None
+            and isinstance(live, MultiAccountSession)
+            and slot not in live.sessions
+        ):
+            self._send_json(
+                {
+                    "error": "Your mailbox history is temporarily unavailable during maintenance. "
+                    "Your records are preserved.",
+                    "mailbox_unavailable": True,
+                },
+                status=503,
+            )
+            return True
+        return False
 
     def _rejects_cross_site(self) -> bool:
         """Whether this request must be refused as not same-origin.
@@ -1221,10 +1263,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - fixed by http.server
         path = self.path.split("?", 1)[0]
 
-        # This is intentionally before every route, including public login and
-        # OAuth setup routes. Railway private ingress reaches this same handler,
-        # so a private client cannot bypass the maintenance policy.
-        if self._demo.maintenance_read_only:
+        # Railway private ingress reaches this same handler. The session
+        # handlers still apply their original credential and cross-site checks.
+        if self._demo.maintenance_read_only and path not in _MAINTENANCE_SESSION_POSTS:
             self._send_json({"error": "maintenance mode: writes are disabled"}, status=503)
             return
 
@@ -1550,7 +1591,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         static = _ADMIN_FILES.get(path)
         if static is not None:
             filename, content_type = static
-            self._send_bytes((_STATIC_DIR / filename).read_bytes(), content_type)
+            self._send_dashboard_asset(filename, content_type)
             return
         if path == "/api/admin/mailboxes":
             self._send_json(self._mailboxes_state())

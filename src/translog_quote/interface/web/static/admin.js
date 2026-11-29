@@ -66,6 +66,10 @@ async function load() {
 /* One admin action. The server answers with the whole state again, so the
    page never has to guess what changed. */
 async function post(action, body, successMessage) {
+  if (document.body.dataset.maintenance === "true") {
+    showError("Read-only maintenance. Administrative changes are paused.");
+    return null;
+  }
   if (admin.busy) return null;
   admin.busy = true;
   showError(null);
@@ -281,6 +285,10 @@ const MAILBOX_NOTICES = {
 };
 
 async function mailboxAction(action, slot, extra) {
+  if (document.body.dataset.maintenance === "true") {
+    showError("Read-only maintenance. Administrative changes are paused.");
+    return null;
+  }
   const by = (document.getElementById("mailbox-by").value || "").trim();
   if (!by) {
     showNotice(null);

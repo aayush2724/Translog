@@ -2757,7 +2757,7 @@ def test_disabled_startup_and_http_delivery_policy(
         thread.join()
 
 
-def test_read_only_maintenance_serves_reads_but_rejects_all_posts(
+def test_read_only_maintenance_serves_reads_but_rejects_workflow_posts(
     settings: Settings, sink: CollectingEmailSink
 ) -> None:
     maintenance = settings.model_copy(

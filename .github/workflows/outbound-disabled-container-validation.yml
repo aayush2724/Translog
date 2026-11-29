@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - release/outbound-disabled
+      - fix/maintenance-dashboard-access
     paths:
       - .github/workflows/outbound-disabled-container-validation.yml
       - .github/workflows/outbound-disabled-regression.yml
@@ -23,7 +24,7 @@ concurrency:
 
 jobs:
   validate-containers:
-    if: github.ref == 'refs/heads/release/outbound-disabled'
+    if: github.ref == 'refs/heads/release/outbound-disabled' || github.ref == 'refs/heads/fix/maintenance-dashboard-access'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -161,6 +162,7 @@ jobs:
             -e TRANSLOG_GMAIL__SENDER_ADDRESS=ci-mailbox@translog.invalid \
             -e TRANSLOG_OPENROUTER__API_KEY=synthetic-not-a-credential \
             -e TRANSLOG_DASHBOARD_TOKEN=synthetic-dashboard-token-not-a-secret \
+            -e TRANSLOG_ADMIN_TOKEN=synthetic-admin-token-not-a-secret \
             -e TRANSLOG_QUEUE__REDIS_URL=redis://translog-ci-redis:6379/0 \
             -e TRANSLOG_DEMO__DURABLE_BACKEND=redis \
             -e TRANSLOG_DEMO__STARTUP_MODE=operations \

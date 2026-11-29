@@ -9,6 +9,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, build_opener
 
 TOKEN = "synthetic-dashboard-token-not-a-secret"
+ADMIN_TOKEN = "synthetic-admin-token-not-a-secret"
+MAINTENANCE_NOTICE = b"Automated processing and email delivery are paused."
 
 
 def main() -> None:
@@ -22,12 +24,7 @@ def main() -> None:
     args = parser.parse_args()
     base = args.base_url.rstrip("/")
     client = build_opener()
-    # The maintenance probe deliberately cannot use POST /login. This synthetic
-    # stateless cookie models an operator session already established before the
-    # freeze and lets us verify read-only dashboard access.
-    from translog_quote.interface.web.server import _mint_session
-
-    auth_cookie = f"translog_session={_mint_session(TOKEN)}" if args.expect_maintenance else ""
+    auth_cookie = ""
 
     def get(path: str) -> tuple[int, bytes, str]:
         headers = {"Cookie": auth_cookie} if auth_cookie else {}
@@ -70,11 +67,11 @@ def main() -> None:
 
     status, body, content_type = get("/login")
     assert status == 200 and "text/html" in content_type and b"Translog" in body
-    if not args.expect_maintenance:
-        status, body = post("/login", {"password": TOKEN})
-        assert status == 200 and json.loads(body).get("ok") is True
+    status, body = post("/login", {"password": TOKEN})
+    assert status == 200 and json.loads(body).get("ok") is True
     status, body, content_type = get("/")
     assert status == 200 and "text/html" in content_type, (status, content_type, body[:200])
+    assert (MAINTENANCE_NOTICE in body) is args.expect_maintenance
 
     status, body, _ = get("/api/live/state")
     assert status == 200
@@ -89,12 +86,18 @@ def main() -> None:
 
     if args.expect_maintenance:
         before = snapshot
+        desk_cookie = auth_cookie
+        assert get("/api/admin/state")[0] == 401
+        assert post("/admin/login", {"password": ADMIN_TOKEN})[0] == 200
+        assert get("/api/admin/state")[0] == 200
+        assert get("/api/live/state")[0] == 401
+        status, body, _ = get("/admin")
+        assert status == 200 and MAINTENANCE_NOTICE in body
+        assert post("/admin/logout", {})[0] == 200
+        assert get("/api/admin/state")[0] == 401
+        auth_cookie = desk_cookie
         blocked_posts = [
-            ("/login", {"password": TOKEN}),
             ("/signup", {"password": "synthetic"}),
-            ("/logout", {}),
-            ("/admin/login", {"password": TOKEN}),
-            ("/admin/logout", {}),
             ("/api/admin/secrets/rotate", {}),
             ("/api/admin/users/add", {}),
             ("/api/admin/users/reset", {}),
@@ -119,9 +122,7 @@ def main() -> None:
             for name in _LIVE_ACTIONS
         )
         blocked_posts.extend((f"/api/admin/{name}", {}) for name in _ADMIN_ACTIONS)
-        blocked_posts.extend(
-            (f"/api/admin/mailboxes/{name}", {}) for name in _MAILBOX_ACTIONS
-        )
+        blocked_posts.extend((f"/api/admin/mailboxes/{name}", {}) for name in _MAILBOX_ACTIONS)
         for path, value in blocked_posts:
             status, body = post(path, value)
             payload = json.loads(body)
@@ -163,6 +164,8 @@ def main() -> None:
         assert status == 200 and json.loads(body) == before, (
             "dashboard request state changed during maintenance probes"
         )
+        assert post("/logout", {})[0] == 200
+        assert get("/api/live/state")[0] == 401
         # A short CI poll interval makes an accidental poller start observable.
         time.sleep(1.5)
         print("Maintenance mode served reads and blocked all tested web/API writes.")

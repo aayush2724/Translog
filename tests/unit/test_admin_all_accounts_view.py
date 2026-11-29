@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 from tests.unit.test_admin_routes import (
+    ENV_ADMIN,
     _cookie,
     call,
     offline,  # noqa: F401 - autouse fixture sets the desk/admin tokens and stubs bootstrap
@@ -132,6 +133,76 @@ def test_a_normal_operator_reads_only_their_slot_and_no_handler_column(
     status, archive, _ = call(server, "GET", "/api/live/archive?account=account-b", cookie=cookie)
     assert status == 200
     assert archive["total"] == 0
+
+
+def test_maintenance_login_keeps_existing_roles_and_blocks_workflow_writes(
+    server: DemoServer,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(USERS_VAR, ROSTER)
+    _seed_two_accounts_with_a_handler(server)
+    for name in ("opa@example.com", "boss@example.com"):
+        _signup_cookie(server, name)
+    server.maintenance_read_only = True
+
+    missing = server.live.sessions.pop("account-b")
+    status, _, header = call(
+        server, "POST", "/login", {"username": "boss@example.com", "password": GOOD_PASSWORD}
+    )
+    assert status == 200
+    for path in ("/api/live/state", "/api/live/archive"):
+        status, result, _ = call(server, "GET", path, cookie=_cookie(header))
+        assert status == 503 and result["mailbox_unavailable"] is True
+        assert "counts" not in result and "items" not in result
+    server.live.sessions["account-b"] = missing
+
+    assert call(server, "GET", "/api/live/state")[0] == 401
+    for name, expected_slot, allowed_archive in (
+        ("opa@example.com", "account-a", {"account-a"}),
+        ("boss@example.com", "account-b", {"account-a", "account-b"}),
+    ):
+        login = {"username": name, "password": GOOD_PASSWORD}
+        assert call(server, "POST", "/login", login, content_type="text/plain")[0] == 403
+        status, _, header = call(server, "POST", "/login", login)
+        assert status == 200
+        cookie = _cookie(header)
+        status, payload, _ = call(server, "GET", "/api/live/state", cookie=cookie)
+        assert status == 200
+        assert {row["account"] for row in payload["requests"]} == {expected_slot}
+        status, archive, _ = call(server, "GET", "/api/live/archive", cookie=cookie)
+        assert status == 200
+        assert {row["account"] for row in archive["items"]} == allowed_archive
+        assert call(server, "GET", "/api/admin/state", cookie=cookie)[0] == 401
+        page = call(server, "GET", "/", cookie=cookie)
+        assert page[0] == 200 and "email delivery are paused" in page[1]["raw"]
+        assert call(server, "POST", "/api/live/automation/resume", {}, cookie=cookie)[0] == 503
+        status, _, header = call(server, "POST", "/logout", {}, cookie=cookie)
+        assert status == 200 and "Max-Age=0" in (header or "")
+
+    assert call(server, "POST", "/login", {"password": "invalid"})[0] == 401
+    assert call(server, "POST", "/admin/login", {"password": "invalid"})[0] == 401
+    status, _, header = call(server, "POST", "/admin/login", {"password": ENV_ADMIN})
+    assert status == 200
+    admin = _cookie(header)
+    assert call(server, "GET", "/api/live/state", cookie=admin)[0] == 401
+    for path in ("/api/admin/state", "/api/admin/users", "/api/admin/handlers"):
+        assert call(server, "GET", path, cookie=admin)[0] == 200
+    page = call(server, "GET", "/admin", cookie=admin)
+    assert page[0] == 200 and "email delivery are paused" in page[1]["raw"]
+    for path in (
+        "/signup",
+        "/api/admin/secrets/rotate",
+        "/api/admin/users/add",
+        "/api/admin/users/reset",
+        "/api/admin/mailboxes/invite",
+        "/onboard/start",
+        "/api/live/clarification/approve",
+        "/api/live/quotation/decide",
+        "/api/live/manual-review/send-email",
+    ):
+        assert call(server, "POST", path, {}, cookie=admin)[0] == 503
+    status, _, header = call(server, "POST", "/admin/logout", {}, cookie=admin)
+    assert status == 200 and "Max-Age=0" in (header or "")
 
 
 @pytest.mark.parametrize("frozen", [False, True])

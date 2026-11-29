@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - release/outbound-disabled
+      - fix/maintenance-dashboard-access
 
 permissions:
   contents: read
