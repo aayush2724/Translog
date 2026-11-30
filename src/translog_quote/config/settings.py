@@ -368,8 +368,8 @@ class OnboardingSettings(BaseModel):
     travels inside a settings object that gets logged or dumped.
     """
 
-    reconnect_since: dict[str, datetime] = Field(default_factory=dict)
-    """Original connection times for a disconnected, non-polling dashboard."""
+    reconnect_only: bool = False
+    """Accept grants into quarantine on a disconnected, non-polling dashboard."""
 
     public_base_url: str | None = None
     """The HTTPS origin this deployment is reached at, e.g.

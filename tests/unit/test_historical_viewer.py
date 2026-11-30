@@ -746,7 +746,7 @@ def test_reconnection_website_with_zero_grants(tmp_path, monkeypatch):
             "google_client_id": "fixture",
             "google_client_secret": "fixture",
             "credentials_dir": tmp_path,
-            "reconnect_since": {row.slot: AT},
+            "reconnect_only": True,
         },
     )
 

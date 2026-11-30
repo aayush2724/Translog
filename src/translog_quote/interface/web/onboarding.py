@@ -176,7 +176,7 @@ class OnboardingService:
         public_base_url: str,
         required_scopes: frozenset[str],
         invite_ttl_hours: int = 72,
-        bindings: dict[str, tuple[str, datetime]] | None = None,
+        bindings: dict[str, str] | None = None,
         file_slots: frozenset[str] = frozenset(),
         file_addresses: frozenset[str] = frozenset(),
         reauth_slots: Callable[[], frozenset[str]] | None = None,
@@ -204,7 +204,7 @@ class OnboardingService:
     ) -> IssuedInvite:
         slot = self._checked_slot(slot)
         address = checked_address(address)
-        if self.bindings and (slot not in self.bindings or self.bindings[slot][0] != address):
+        if self.bindings and (slot not in self.bindings or self.bindings[slot] != address):
             raise OnboardingRefused("Address does not match this historical mailbox.")
         now = self._clock()
         connected = self._connected_address(slot)
@@ -373,9 +373,7 @@ class OnboardingService:
 
     def _finish(self, invite: Invite, code: str, verifier: str) -> CallbackResult:
         slot = invite.slot
-        if self.bindings and (
-            slot not in self.bindings or self.bindings[slot][0] != invite.address
-        ):
+        if self.bindings and (slot not in self.bindings or self.bindings[slot] != invite.address):
             return CallbackResult(Outcome.INVALID_STATE, slot)
         try:
             grant = self._consent.exchange_code(code=code, code_verifier=verifier)
@@ -431,7 +429,7 @@ class OnboardingService:
                     address=invite.address,
                     refresh_token=grant.refresh_token,
                     scopes=grant.scopes,
-                    connected_at=self.bindings[slot][1] if self.bindings else self._clock(),
+                    connected_at=self._clock(),
                 ),
             )
         except Exception as exc:  # noqa: BLE001 - nothing may escape with a token in hand
@@ -611,25 +609,25 @@ def build_reconnection_service(
     from translog_quote.interface.web.onboarding_store import FileOnboardingStore
 
     directory = settings.onboarding.credentials_dir
-    since = settings.onboarding.reconnect_since
-    bindings = {
-        row.slot: (row.address, since[row.slot])
-        for row in history.manifest.mailboxes
-        if row.kind == "hosted" and row.slot in since
-    }
+    bindings = {row.slot: row.address for row in history.manifest.mailboxes if row.kind == "hosted"}
     if (
         not settings.demo.history_only
         or not settings.demo.maintenance_read_only
         or settings.gmail.send_enabled
         or not bindings
-        or bindings.keys() != since.keys()
-        or any(stamp.tzinfo is None for _, stamp in bindings.values())
         or directory is None
         or not directory.is_absolute()
         or not directory.is_dir()
     ):
         raise ValueError("Invalid disconnected website configuration")
-    credentials = bootstrap.build_hosted_credential_store(settings)
+    # Ordinary live startup never discovers grants saved under this subdirectory.
+    # Promotion must restore the original intake boundary after replay verification.
+    quarantine = settings.onboarding.model_copy(
+        update={"credentials_dir": directory / "pending-grants"}
+    )
+    credentials = bootstrap.build_hosted_credential_store(
+        settings.model_copy(update={"onboarding": quarantine})
+    )
     consent = bootstrap.build_mailbox_consent(settings)
     if credentials is None or consent is None or settings.onboarding.public_base_url is None:
         raise ValueError("Hosted reconnection client and encryption key are required")

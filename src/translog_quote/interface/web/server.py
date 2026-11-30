@@ -525,7 +525,7 @@ class DemoServer(ThreadingHTTPServer):
         # Hosted Gmail onboarding; None when it is not configured, in which
         # case the /onboard routes and the admin mailbox actions answer 404.
         self.onboarding = onboarding
-        self.reconnection = bool(settings and settings.onboarding.reconnect_since and onboarding)
+        self.reconnection = bool(settings and settings.onboarding.reconnect_only and onboarding)
         self.lock = threading.Lock()
         self._session: DemoSession | None = None
         self.history = history
@@ -1740,7 +1740,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         rows = slots_payload(service.slot_table())
         if self._demo.reconnection:
             rows = [
-                dict(row, address=service.bindings[str(row["slot"])][0], reconnect_only=True)
+                dict(row, address=service.bindings[str(row["slot"])], reconnect_only=True)
                 for row in rows
                 if str(row["slot"]) in service.bindings
             ]
@@ -2326,7 +2326,7 @@ def run(
         historical_runtime = (
             live_settings.demo.maintenance_read_only or live_settings.demo.history_only
         )
-        if live_settings.onboarding.reconnect_since and not (
+        if live_settings.onboarding.reconnect_only and not (
             live_settings.demo.history_only
             and live_settings.demo.maintenance_read_only
             and not live_settings.gmail.send_enabled
@@ -2370,7 +2370,7 @@ def run(
             return 2
 
     onboarding = None
-    if live and history is not None and live_settings.onboarding.reconnect_since:
+    if live and history is not None and live_settings.onboarding.reconnect_only:
         from translog_quote.interface.web.onboarding import build_reconnection_service
 
         try:
