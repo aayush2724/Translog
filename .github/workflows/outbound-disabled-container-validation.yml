@@ -168,6 +168,7 @@ jobs:
             -e TRANSLOG_DEMO__STARTUP_MODE=operations \
             -e TRANSLOG_DEMO__OPERATIONS_SINCE=2026-11-01T00:00:00+00:00 \
             -e TRANSLOG_DEMO__MAINTENANCE_READ_ONLY=true \
+            -e 'TRANSLOG_DEMO__HISTORY_MANIFEST_JSON={"version":1,"mailboxes":[{"slot":"default","roster_slot":"default","address":"ci-mailbox@translog.invalid","namespace":"default","kind":"file","required":["clarification-drafts"]}]}' \
             -e TRANSLOG_DEMO__POLL_INTERVAL_SECONDS=0.1 \
             -e TRANSLOG_WEBCARGO__MODE=browser \
             -e TRANSLOG_WEBCARGO__USER_DATA_DIR=/tmp/synthetic-webcargo-profile \

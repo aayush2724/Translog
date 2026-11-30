@@ -524,6 +524,29 @@ class GmailAccount(BaseModel):
 
 
 class DemoSettings(BaseModel):
+    history_only: bool = False
+    """Serve the durable historical viewer without constructing live workflows.
+
+    Independent of maintenance: a permanent read-only deployment option. Uses
+    the same fail-closed HTTP mutation gate and needs no Gmail/model credentials.
+    Normal live deployments leave this false and overlay disconnected history.
+    """
+
+    history_manifest: Path | None = None
+    """Explicit mailbox identity → durable namespace manifest for read-only views.
+
+    Contains identity metadata only, never Gmail grants. Required for credential-
+    free historical startup. Active live sessions retain their normal workflow;
+    disconnected mapped mailboxes are served from durable Redis independently.
+    """
+
+    history_manifest_json: str | None = None
+    """Alternative inline manifest for platforms with service variables only.
+
+    Supply either this or history_manifest, never both. Contains mailbox
+    identity metadata only; no Gmail credential or encryption key is required.
+    """
+
     maintenance_read_only: bool = False
     """Serve health and dashboard reads while rejecting all workflow writes.
 

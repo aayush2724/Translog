@@ -167,6 +167,7 @@ admin.link = null;
 admin.confirming = null;
 
 function slotDetail(row) {
+  if (row.state === "historical") return `${row.address || "Mailbox"} · Gmail disconnected · ${row.history_available ? (row.history_complete ? "historical records available" : "historical records incomplete") : "history unavailable"}`;
   if (row.state === "connected") {
     const when = fmtStamp(row.connected_at);
     return [row.address, when ? `connected ${when}` : null].filter(Boolean).join(" · ");
@@ -192,6 +193,7 @@ function disconnectButton(row) {
 }
 
 function slotActions(row) {
+  if (document.body.dataset.maintenance === "true" || row.read_only || row.state === "historical") return [];
   if (row.state === "file") return [];
   if (row.state === "available") {
     const input = el("input", { type: "email", placeholder: "employee@gmail.com", autocomplete: "off", "aria-label": `Gmail address for slot ${row.slot}` });
@@ -211,7 +213,7 @@ function slotActions(row) {
 }
 
 function slotRow(row) {
-  const label = SLOT_LABELS[row.state] || { text: row.state, cls: "secret-env" };
+  const label = row.state === "historical" ? { text: "Historical · read only", cls: "secret-env" } : SLOT_LABELS[row.state] || { text: row.state, cls: "secret-env" };
   return el("li", { class: "mailbox-row" },
     el("span", { class: "mailbox-slot" }, row.slot.toUpperCase()),
     el("span", { class: "mailbox-main" },
@@ -236,6 +238,7 @@ function renderMailboxLink() {
 }
 
 function connectRow() {
+  if (document.body.dataset.maintenance === "true") return null;
   const available = admin.mailboxes.slots.filter((s) => s.state === "available");
   if (available.length === 0) return null;
   const input = el("input", { type: "email", placeholder: "employee@gmail.com", autocomplete: "off", "aria-label": "Gmail address for new slot" });
@@ -444,7 +447,10 @@ function renderHandlerRows() {
   ));
 }
 
-function renderHandlers(requests) {
+function renderHandlers(requests, availability) {
+  document.getElementById("handlers-empty").textContent = availability?.complete === false
+    ? "Historical request data is unavailable or incomplete."
+    : "No requests yet.";
   handlers.all = requests || [];
   handlers.activeFilter = null;
   if (handlers.all.length === 0) {
@@ -466,7 +472,7 @@ async function loadHandlers() {
   }
   if (!response.ok) return;
   const payload = await response.json();
-  renderHandlers(payload.requests || []);
+  renderHandlers(payload.requests || [], payload.history_availability);
 }
 
 /* ---- Operator access -------------------------------------------------------
@@ -485,6 +491,7 @@ async function resetPassword(email) {
 }
 
 function resetButton(email) {
+  if (document.body.dataset.maintenance === "true") return null;
   if (admin.confirmingReset === email) {
     const btn = el("button", { class: "btn btn-danger", type: "button" }, "Confirm reset");
     btn.addEventListener("click", () => resetPassword(email));
@@ -555,7 +562,13 @@ async function submitAddOperator(form) {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  wireRotationForm("admin-secret-form", "admin");
+  const maintenance = document.body.dataset.maintenance === "true";
+  if (maintenance) {
+    document.getElementById("admin-secret-form").hidden = true;
+    document.getElementById("roster-add-form").hidden = true;
+  } else {
+    wireRotationForm("admin-secret-form", "admin");
+  }
   document.getElementById("admin-logout").addEventListener("click", async () => {
     await fetch("/admin/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     window.location.assign("/admin/login");
@@ -563,7 +576,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("mailbox-link-copy").addEventListener("click", copyLink);
   document.getElementById("mailbox-link-hide").addEventListener("click", hideLink);
   const rosterForm = document.getElementById("roster-add-form");
-  if (rosterForm) {
+  if (rosterForm && !maintenance) {
     rosterForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const button = rosterForm.querySelector("button[type=submit]");

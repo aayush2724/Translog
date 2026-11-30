@@ -30,6 +30,11 @@ from translog_quote.errors import AutomationStateUnavailable, TranslogError
 from translog_quote.interface.web import live_serialize, serialize
 from translog_quote.interface.web.admin import AdminConsole, AdminRefused, Credential
 from translog_quote.interface.web.admin_store import checked_operator, hash_secret, verify_secret
+from translog_quote.interface.web.historical import (
+    HistoricalProvider,
+    HistoricalView,
+    build_historical_provider,
+)
 from translog_quote.interface.web.live_poller import LivePoller
 from translog_quote.interface.web.live_session import (
     LiveSequenceError,
@@ -512,6 +517,7 @@ class DemoServer(ThreadingHTTPServer):
         live_session: LiveSession | MultiAccountSession | None = None,
         poll_interval_seconds: float | None = None,
         onboarding: OnboardingService | None = None,
+        history: HistoricalProvider | None = None,
     ) -> None:
         super().__init__(address, DemoRequestHandler)
         self._settings = settings
@@ -519,10 +525,13 @@ class DemoServer(ThreadingHTTPServer):
         # case the /onboard routes and the admin mailbox actions answer 404.
         self.onboarding = onboarding
         self.lock = threading.Lock()
-        self.session = DemoSession(settings)
+        self._session: DemoSession | None = None
+        self.history = history
+        self._history_lock = threading.Lock()
         self.live = live_session
         self.maintenance_read_only = bool(
-            settings is not None and settings.demo.maintenance_read_only
+            settings is not None
+            and (settings.demo.maintenance_read_only or settings.demo.history_only)
         )
         # The admin console: the two rotatable secrets. It needs settings for
         # its store; the scripted POC without settings has no console (its
@@ -559,7 +568,22 @@ class DemoServer(ThreadingHTTPServer):
 
     @property
     def is_live(self) -> bool:
-        return self.live is not None
+        return self.live is not None or self.history is not None
+
+    @property
+    def session(self) -> DemoSession:
+        # Scripted workflows are created only for the scripted dashboard. A
+        # historical boot must not construct even a fixture workflow.
+        if self._session is None:
+            self._session = DemoSession(self._settings)
+        return self._session
+
+    def read_view(self) -> LiveSession | MultiAccountSession | HistoricalView | None:
+        active = (self.poller.frozen_session if self.poller is not None else None) or self.live
+        if self.history is not None:
+            with self._history_lock:
+                return self.history.view(active)
+        return active
 
     def full_roster(self) -> dict[str, dict[str, str]]:
         """Merged operator roster: TRANSLOG_USERS (static) + roster store (dynamic).
@@ -589,7 +613,7 @@ class DemoServer(ThreadingHTTPServer):
             self._roster_cache = None
 
     def reset_session(self) -> None:
-        self.session = DemoSession(self._settings)
+        self._session = DemoSession(self._settings)
 
     def server_close(self) -> None:
         """Stop polling and release the mailbox connections, then close.
@@ -601,6 +625,8 @@ class DemoServer(ThreadingHTTPServer):
             self.poller.stop()
         if self.live is not None:
             self.live.close()
+        if self.history is not None:
+            self.history.close()
         super().server_close()
 
 
@@ -987,6 +1013,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return slot
         # Roster uses "account-x" format; hosted accounts are keyed by bare letter "x".
         # If the slot doesn't match any session directly, try the bare form.
+        if self._demo.history is not None:
+            return self._demo.history.resolve_slot(slot)
         live = self._demo.live
         if isinstance(live, MultiAccountSession) and slot not in live.sessions:
             bare = slot.removeprefix("account-")
@@ -1118,25 +1146,34 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._reject_unauthenticated(path)
             return
 
+        if path == "/api/state" and self._demo.history is not None:
+            self._send_json({"error": "not found"}, status=404)
+            return
         if path == "/api/state":
             with self._demo.lock:
                 self._send_json(serialize.snapshot(self._demo.session))
             return
 
         if path == "/api/live/state":
-            live = self._demo.live
+            live = self._demo.read_view()
             if live is None:
                 self._send_json({"error": "not found"}, status=404)
                 return
             is_admin = self._is_admin_session()
             slot = self._session_slot()
-            if self._mailbox_unavailable(slot):
+            if self._mailbox_unavailable(slot, live):
                 return
             poller = self._demo.poller
             # The poller publishes restored state before it starts mailbox I/O.
             # Apply the operator's access scope to every read of that snapshot.
             selected = _selected(query)
-            frozen = poller.frozen_session if poller is not None else None
+            frozen = (
+                live
+                if isinstance(live, HistoricalView)
+                else poller.frozen_session
+                if poller is not None
+                else None
+            )
             if frozen is not None:
                 snap = live_serialize.snapshot(
                     frozen,
@@ -1166,6 +1203,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     if is_admin:
                         snap["admin_summary"] = live_serialize.admin_mailboxes_summary(live)
             snap["is_admin"] = is_admin
+            self._annotate_history(snap, live, slot)
             self._send_json(snap)
             return
 
@@ -1173,7 +1211,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # A read over every request the desk holds, however old. Same
             # sign-in as the state read; the filters are parsed and bounded,
             # and a malformed one is refused in words rather than guessed at.
-            live = self._demo.live
+            live = self._demo.read_view()
             if live is None:
                 self._send_json({"error": "not found"}, status=404)
                 return
@@ -1184,10 +1222,16 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 return
             is_admin = self._is_admin_session()
             slot = self._session_slot()
-            if self._mailbox_unavailable(slot):
+            if self._mailbox_unavailable(slot, live):
                 return
             poller = self._demo.poller
-            frozen = poller.frozen_session if poller is not None else None
+            frozen = (
+                live
+                if isinstance(live, HistoricalView)
+                else poller.frozen_session
+                if poller is not None
+                else None
+            )
             account_filter = None if is_admin else slot
             if frozen is not None:
                 result = live_serialize.archive(
@@ -1198,6 +1242,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     result = live_serialize.archive(
                         live, asked, show_handler=is_admin, account_filter=account_filter
                     )
+            self._annotate_history(result, live, account_filter)
             self._send_json(result)
             return
 
@@ -1216,17 +1261,53 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             content = content.replace(b"<body>", b'<body data-maintenance="true">', 1)
         self._send_bytes(content, content_type)
 
-    def _mailbox_unavailable(self, slot: str | None) -> bool:
-        live = self._demo.live
-        if (
-            self._demo.maintenance_read_only
-            and slot is not None
-            and isinstance(live, MultiAccountSession)
-            and slot not in live.sessions
-        ):
+    @staticmethod
+    def _annotate_history(
+        payload: dict[str, object],
+        view: LiveSession | MultiAccountSession | HistoricalView,
+        slot: str | None,
+    ) -> None:
+        if isinstance(view, HistoricalView):
+            metadata = view.metadata(slot)
+            payload["history_availability"] = metadata
+            summary = payload.get("admin_summary")
+            if isinstance(summary, dict):
+                summary["history_availability"] = view.metadata(None)
+            if metadata["read_only"] and "mode" in payload:
+                payload["mode"] = {
+                    "badge": "HISTORICAL RECORDS",
+                    "banner": None,
+                    "notes": {
+                        "inbound": "Stored records; Gmail disconnected",
+                        "outbound": "Disabled for historical records",
+                    },
+                    "approver_address": "",
+                }
+
+    def _mailbox_unavailable(
+        self,
+        slot: str | None,
+        live: LiveSession | MultiAccountSession | HistoricalView,
+    ) -> bool:
+        if isinstance(live, HistoricalView) and not live.sessions:
             self._send_json(
                 {
-                    "error": "Your mailbox history is temporarily unavailable during maintenance. "
+                    "error": "Mailbox history is unavailable. Records have not been changed.",
+                    "mailbox_unavailable": True,
+                },
+                status=503,
+            )
+            return True
+        if (
+            slot is not None
+            and isinstance(live, (MultiAccountSession, HistoricalView))
+            and (self._demo.maintenance_read_only or isinstance(live, HistoricalView))
+        ):
+            if slot in live.sessions:
+                return False
+            self._send_json(
+                {
+                    "error": "Your mailbox history is temporarily unavailable. "
                     "Your records are preserved.",
                     "mailbox_unavailable": True,
                 },
@@ -1312,6 +1393,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
 
         prefix = "/api/action/"
+        if self._demo.history is not None and path.startswith(prefix):
+            self._send_json({"error": "not found"}, status=404)
+            return
         if not path.startswith(prefix):
             self._send_json({"error": "not found"}, status=404)
             return
@@ -1600,12 +1684,14 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._do_roster_list()
             return
         if path == "/api/admin/handlers":
-            live = self._demo.live
-            if live is None:
-                self._send_json({"error": "not found"}, status=404)
-                return
             with self._demo.lock:
-                self._send_json(live_serialize.handlers_report(live))
+                live = self._demo.read_view()
+                if live is None:
+                    self._send_json({"error": "not found"}, status=404)
+                    return
+                report = live_serialize.handlers_report(live)
+                self._annotate_history(report, live, None)
+                self._send_json(report)
             return
         with self._demo.lock:
             self._send_json(console.state())
@@ -1613,6 +1699,24 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
     def _mailboxes_state(self) -> dict[str, object]:
         service = self._demo.onboarding
         if service is None:
+            if self._demo.history is not None:
+                with self._demo._history_lock:
+                    view = self._demo.history.view()
+                return {
+                    "configured": True,
+                    "slots": [
+                        {
+                            "slot": row["account"],
+                            "address": row["address"],
+                            "state": "historical",
+                            "read_only": True,
+                            "history_available": row["available"],
+                            "history_complete": row["complete"],
+                        }
+                        for row in view.availability
+                    ],
+                    "history_availability": view.metadata(None),
+                }
             return {"configured": False, "slots": []}
         return {"configured": True, "slots": slots_payload(service.slot_table())}
 
@@ -1923,6 +2027,24 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------- live --
 
+    def _live_history_scope_allows(
+        self,
+        live: LiveSession | MultiAccountSession,
+        slot: str | None,
+        request_id: str | None,
+    ) -> bool:
+        history = self._demo.history
+        if history is None:
+            return True
+        if request_id is not None and request_id not in live.requests:
+            return False
+        if isinstance(live, MultiAccountSession):
+            owner = live.account_of(request_id) if request_id is not None else slot
+            if owner is not None:
+                active = live.sessions.get(owner)
+                return active is not None and history.matches_live_identity(owner, active)
+        return True
+
     def _do_live_post(self, name: str) -> None:
         """The three live actions. Each is a person doing something.
 
@@ -1951,6 +2073,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         poller = self._demo.poller
         try:
             with self._demo.lock:
+                if not self._live_history_scope_allows(live, slot, request_id):
+                    self._send_json({"error": "Historical mailbox is read-only."}, status=409)
+                    return
                 _LIVE_ACTIONS[name](live, body)
                 snap = live_serialize.snapshot(
                     live,
@@ -2022,6 +2147,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             with self._demo.lock:
+                if not self._live_history_scope_allows(live, slot, request_id):
+                    self._send_json({"error": "Historical mailbox is read-only."}, status=409)
+                    return
                 preview = live.preview_quotation(
                     request_id,
                     option=_str_or_none(body.get("option")),
@@ -2161,6 +2289,7 @@ def run(
         _log.info("Admin console disabled: TRANSLOG_ADMIN_TOKEN is not set.")
 
     live_session = None
+    history = None
     server_settings = settings
     interval: float | None = None
     if live:
@@ -2168,12 +2297,19 @@ def run(
 
         live_settings = settings or load_settings()
         server_settings = live_settings
+        historical_runtime = (
+            live_settings.demo.maintenance_read_only or live_settings.demo.history_only
+        )
         # A public (production) live bind must run the real WebCargo browser worker,
         # never a simulated provider in-process. Without this guard an unset or
         # mistaken TRANSLOG_WEBCARGO__MODE would silently serve invented rates to
         # real clients — the default mode is `mock`. Loopback binds may still use
         # simulated modes for local development.
-        if _binds_publicly(host) and live_settings.webcargo.mode is not WebCargoMode.BROWSER:
+        if (
+            _binds_publicly(host)
+            and not historical_runtime
+            and live_settings.webcargo.mode is not WebCargoMode.BROWSER
+        ):
             print(
                 f"Refusing to serve a live dashboard on a non-loopback address ({host}) "
                 f"with WebCargo mode '{live_settings.webcargo.mode.value}': it would search "
@@ -2182,11 +2318,23 @@ def run(
             )
             return 2
         try:
-            live_session = build_live_session(live_settings)
+            if (
+                historical_runtime
+                or live_settings.demo.history_manifest
+                or live_settings.demo.history_manifest_json
+            ):
+                history = build_historical_provider(live_settings)
+            if not historical_runtime:
+                live_session = build_live_session(live_settings)
+                if history is not None:
+                    history.view(live_session)  # validate explicit live identities before binding
+                interval = live_settings.demo.poll_interval_seconds
         except TranslogError as exc:
             print(f"Cannot start the live demo: {exc}")
             return 2
-        interval = live_settings.demo.poll_interval_seconds
+        except (ValueError, OSError):
+            print("Cannot start historical dashboard: check the explicit namespace manifest.")
+            return 2
 
     onboarding = None
     if live_session is not None:
@@ -2204,8 +2352,12 @@ def run(
         live_session=live_session,
         poll_interval_seconds=interval,
         onboarding=onboarding,
+        history=history,
     ) as server:
-        if live_session is None or interval is None:
+        if history is not None and live_session is None:
+            print(f"Translog HISTORICAL — http://{host}:{port}/")
+            print("  Stored records only; no Gmail, extraction, pricing or outbound components.")
+        elif live_session is None or interval is None:
             # The scripted POC. Both are set together or not at all, so this
             # reads as one condition rather than two: there is no live session
             # without the poll that drives it.

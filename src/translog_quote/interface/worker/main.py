@@ -724,7 +724,8 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
     """
     from translog_quote.errors import WebCargoSessionLost, WebCargoUnreachable
 
-    if getattr(getattr(settings, "demo", None), "maintenance_read_only", False):
+    demo = getattr(settings, "demo", None)
+    if getattr(demo, "maintenance_read_only", False) or getattr(demo, "history_only", False):
         _log.warning("worker: maintenance read-only mode; queue consumption is disabled")
         return 0
 

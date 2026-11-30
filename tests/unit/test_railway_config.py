@@ -91,6 +91,41 @@ def test_scripts_are_executable_and_parse() -> None:
         pytest.skip("bash not available; syntax check skipped")
 
 
+@pytest.mark.parametrize("flag", ["true", "TRUE", "1", "yes", "on"])
+def test_historical_entrypoint_preserves_files_without_provisioning_gmail(
+    tmp_path: Path,
+    flag: str,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    # Exercise the unprivileged entrypoint regardless of the test runner UID.
+    identity = fake_bin / "id"
+    identity.write_text("#!/bin/sh\necho 1000\n")
+    identity.chmod(0o755)
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    marker = secrets / "preserved-marker"
+    marker.write_text("preserve existing volume contents")
+    accounts = tmp_path / "accounts"
+    env = {
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "TRANSLOG_DEMO__MAINTENANCE_READ_ONLY": flag,
+        "TRANSLOG_SECRET_FILES_DIR": str(secrets),
+        "TRANSLOG_GMAIL__ACCOUNTS_DIR": str(accounts),
+        "TRANSLOG_SECRET_FILES_TGZ_B64": "invalid-bundle-tripwire",
+    }
+    result = subprocess.run(
+        ["bash", str(RAILWAY / "web-entrypoint.sh"), "/bin/true"],
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker.read_text() == "preserve existing volume contents"
+    assert not accounts.exists()
+    assert list(secrets.iterdir()) == [marker]
+
+
 def test_dockerignore_keeps_secrets_and_sessions_out_of_the_image() -> None:
     lines = {
         line.strip() for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()

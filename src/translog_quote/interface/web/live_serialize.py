@@ -30,6 +30,7 @@ from translog_quote.domain.shipment_profile import ShipmentProfile, profile_of
 from translog_quote.domain.workflow import RequestState
 from translog_quote.interface.demo.formatting import FIELD_LABELS, render_transit
 from translog_quote.interface.demo.poc_demo import FIELD_TITLES
+from translog_quote.interface.web.historical import HistoricalMailbox, HistoricalView
 from translog_quote.interface.web.serialize import (
     _render_value as render_value,
 )
@@ -1010,7 +1011,7 @@ def _haystack(request: LiveRequest, account: str | None, handled_by: str | None)
 
 
 def archive(
-    session: LiveSession | MultiAccountSession,
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
     query: ArchiveQuery,
     *,
     show_handler: bool = True,
@@ -1028,8 +1029,8 @@ def archive(
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
-    owners: list[tuple[str | None, LiveSession]]
-    if isinstance(session, MultiAccountSession):
+    owners: list[tuple[str | None, LiveSession | HistoricalMailbox]]
+    if isinstance(session, (MultiAccountSession, HistoricalView)):
         owners = [
             (acc_id, sess)
             for acc_id, sess in session.sessions.items()
@@ -1041,7 +1042,9 @@ def archive(
     first_seen_of = {account: first_seen_by_request(sess.audit.events) for account, sess in owners}
     markers = {account: sea_markers_by_request(sess.audit.events) for account, sess in owners}
     handled_of = {account: handled_by_request(sess.audit.events) for account, sess in owners}
-    found: list[tuple[datetime | None, str | None, LiveSession, LiveRequest]] = []
+    found: list[
+        tuple[datetime | None, str | None, LiveSession | HistoricalMailbox, LiveRequest]
+    ] = []
     per_outcome = dict.fromkeys(OUTCOME_LABELS, 0)
     for account, sess in owners:
         if query.account and account != query.account:
@@ -1116,7 +1119,9 @@ def archive(
     }
 
 
-def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
+def handlers_report(
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
+) -> Json:
     """All requests with their handled_by info, for the admin console.
 
     Returns every enquiry across all accounts, with the person who last acted
@@ -1124,8 +1129,8 @@ def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
-    owners: list[tuple[str | None, LiveSession]]
-    if isinstance(session, MultiAccountSession):
+    owners: list[tuple[str | None, LiveSession | HistoricalMailbox]]
+    if isinstance(session, (MultiAccountSession, HistoricalView)):
         owners = list(session.sessions.items())
     else:
         owners = [(None, session)]
@@ -1149,12 +1154,14 @@ def handlers_report(session: LiveSession | MultiAccountSession) -> Json:
     return {"requests": rows}
 
 
-def admin_mailboxes_summary(session: LiveSession | MultiAccountSession) -> Json:
+def admin_mailboxes_summary(
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
+) -> Json:
     """Count the archive's enquiries by owning mailbox and desk stage."""
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
-    owners: list[tuple[str | None, LiveSession]]
-    if isinstance(session, MultiAccountSession):
+    owners: list[tuple[str | None, LiveSession | HistoricalMailbox]]
+    if isinstance(session, (MultiAccountSession, HistoricalView)):
         owners = sorted(session.sessions.items())
     else:
         owners = [(None, session)]
@@ -1191,7 +1198,7 @@ def admin_mailboxes_summary(session: LiveSession | MultiAccountSession) -> Json:
     }
 
 
-def _paused_notice(session: LiveSession, request: LiveRequest) -> str | None:
+def _paused_notice(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> str | None:
     """While automation is paused, say so on a request whose next step is the
     desk's own — a search still to queue, or a queued search whose result is
     not applied until the resume. A request waiting on a person (a draft, a
@@ -1231,7 +1238,7 @@ def automation_json(status: AutomationStatus) -> Json:
     }
 
 
-def _worker_notice(session: LiveSession, request: LiveRequest) -> str | None:
+def _worker_notice(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> str | None:
     """A note for a *pending* browser search when the worker is not running.
 
     Only for a request whose search is queued (`rate_search_pending`), and only
@@ -1253,7 +1260,9 @@ def _worker_notice(session: LiveSession, request: LiveRequest) -> str | None:
     return None
 
 
-def _sent_clarification_text(session: LiveSession, request: LiveRequest) -> str | None:
+def _sent_clarification_text(
+    session: LiveSession | HistoricalMailbox, request: LiveRequest
+) -> str | None:
     """The clarification as the approver rewrote it before sending, or ``None``
     when the composed draft went out as drafted.
 
@@ -1276,7 +1285,7 @@ def _sent_clarification_text(session: LiveSession, request: LiveRequest) -> str 
     return body if isinstance(body, str) and body else None
 
 
-def _goods_type_hold(session: LiveSession, request: LiveRequest) -> Json | None:
+def _goods_type_hold(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> Json | None:
     """When a request is held for an operator Goods Type pick: the client's own
     cargo facts to judge by (commodity, cargo type, chemical status) and the
     catalog to pick from — or a note that the catalog is not configured."""
@@ -1348,7 +1357,7 @@ def handled_by_request(events: Iterable[AuditEvent]) -> dict[str, str]:
 
 
 def _handled_by(
-    session: LiveSession,
+    session: LiveSession | HistoricalMailbox,
     request: LiveRequest,
     handled: Mapping[str, str] | None = None,
 ) -> str | None:
@@ -1360,7 +1369,7 @@ def _handled_by(
 
 
 def _first_seen(
-    session: LiveSession,
+    session: LiveSession | HistoricalMailbox,
     request: LiveRequest,
     first_seen: Mapping[str, datetime] | None = None,
 ) -> datetime | None:
@@ -1378,7 +1387,7 @@ def _first_seen(
 
 
 def _first_seen_at(
-    session: LiveSession,
+    session: LiveSession | HistoricalMailbox,
     request: LiveRequest,
     first_seen: Mapping[str, datetime] | None = None,
 ) -> str | None:
@@ -1387,7 +1396,7 @@ def _first_seen_at(
 
 
 def request_summary(
-    session: LiveSession,
+    session: LiveSession | HistoricalMailbox,
     request: LiveRequest,
     sea_markers: Mapping[str, tuple[str, ...]] | None = None,
     first_seen: Mapping[str, datetime] | None = None,
@@ -1411,6 +1420,8 @@ def request_summary(
         sea_markers = sea_markers_by_request(session.audit.events)
     return {
         "request_id": request.request_id,
+        "read_only": isinstance(session, HistoricalMailbox),
+        "data_source": "historical" if isinstance(session, HistoricalMailbox) else "live",
         # Import/Export, Sea/Air, LCL/FCL — decided from reviewed data only;
         # None means not determined, never a guess (domain/shipment_profile.py).
         "profile": shipment_profile(request, sea_markers).as_json(),
@@ -1484,7 +1495,7 @@ def cargo_warnings(request: LiveRequest) -> list[str]:
     return [issue.message for issue in request.validation.warnings]
 
 
-def _manual_email(session: LiveSession, request: LiveRequest) -> Json | None:
+def _manual_email(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> Json | None:
     """The manual-email composer's context, present only while a case is in
     manual review: the customer address to reply to, a default reply subject, and
     how many manual emails have already gone (so the card can confirm sends). The
@@ -1512,10 +1523,10 @@ def _manual_email(session: LiveSession, request: LiveRequest) -> Json | None:
     }
 
 
-def request_detail(session: LiveSession, request: LiveRequest) -> Json:
+def request_detail(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> Json:
     """One request, in full — the screen a presentation is driven from."""
     clarification = request.clarification
-    return {
+    result: Json = {
         "request_id": request.request_id,
         "headline": _headline(request),
         "subject": request.subject or None,
@@ -1607,6 +1618,42 @@ def request_detail(session: LiveSession, request: LiveRequest) -> Json:
         "decision": decision_json(request),
     }
 
+    if isinstance(session, HistoricalMailbox):
+        stored = session.stored
+        result.update(
+            read_only=True,
+            data_source="historical",
+            validation={"is_valid": None, "issues": [], "available": False},
+            cargo_warnings=[],
+            awaiting_decision=False,
+            # No current validation was run; missing fields cannot be labelled
+            # "not required" by the empty validation placeholder.
+            shipment=[
+                {**row, "status": "known" if row["value"] is not None else "unknown"}
+                for row in shipment_json(request)
+            ],
+            historical={
+                "notice": "Stored historical evidence. Gmail disconnected; actions disabled.",
+                "missing": [
+                    "Validation result and rate offers were not durably stored.",
+                    "Email bodies and subject are available only in persisted draft snapshots.",
+                    "Missing drafts are not regenerated.",
+                ],
+                "draft_present": request.request_id in stored.drafts,
+                "draft_matches_request": (
+                    stored.drafts[request.request_id].request
+                    == session.persisted_requests[request.request_id]
+                )
+                if request.request_id in stored.drafts
+                else None,
+                "delivery_claim_present": request.request_id in stored.claims,
+                "persisted_request": session.persisted_requests[request.request_id].model_dump(
+                    mode="json"
+                ),
+            },
+        )
+    return result
+
 
 #: A floor for a request that carries no live email (one restored from the store
 #: on startup), so it sorts to the end of the newest-first active list rather than
@@ -1661,7 +1708,7 @@ def _in_history_window(request: LiveRequest, now: datetime) -> bool:
 
 
 def snapshot(
-    session: LiveSession | MultiAccountSession,
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
     *,
     selected: str | None = None,
     now: datetime | None = None,
@@ -1702,7 +1749,7 @@ def snapshot(
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
-    if isinstance(session, MultiAccountSession):
+    if isinstance(session, (MultiAccountSession, HistoricalView)):
         return _multi_snapshot(
             session,
             selected=selected,
@@ -1820,11 +1867,11 @@ def snapshot(
 _REAUTH_ERRORS = frozenset({"GmailAuthorizationRevoked"})
 
 
-def _has_mailbox_problem(session: LiveSession) -> bool:
+def _has_mailbox_problem(session: LiveSession | HistoricalMailbox) -> bool:
     return bool(session.last_poll_error) or session.send_authorization_revoked
 
 
-def _mailbox_problem(account: str | None, session: LiveSession) -> Json:
+def _mailbox_problem(account: str | None, session: LiveSession | HistoricalMailbox) -> Json:
     """One mailbox whose last poll or last send failed: which, and whether a
     person must re-authorise it (it will not come back by itself) or it is
     retrying. A revoked SEND grant counts even while the read side polls fine."""
@@ -1837,7 +1884,7 @@ def _mailbox_problem(account: str | None, session: LiveSession) -> Json:
 
 
 def _multi_snapshot(
-    session: MultiAccountSession,
+    session: MultiAccountSession | HistoricalView,
     *,
     selected: str | None = None,
     now: datetime | None = None,
@@ -1975,7 +2022,12 @@ def _multi_snapshot(
         "requests": active_rows,
         "history": history_rows,
         "selected": chosen_detail,
-        "audit": audit_json(session.audit.events),
+        "audit": audit_json(
+            sorted(
+                [event for owner in _visible_sessions for event in owner.audit.events],
+                key=lambda event: event.at,
+            )
+        ),
         "poll": {
             "new_messages": session.last_poll_new,
             "skipped_internal": session.skipped_internal,

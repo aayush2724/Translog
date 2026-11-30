@@ -2578,6 +2578,31 @@ checkAsync("maintenance blocks operational fetches and suppresses resume control
   eq(/paused/.test(t.automationPanel({ state: "paused" }).textContent), true, "pause explained");
 });
 
+check("historical records are labelled separately from live Gmail", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request({ read_only: true })], { active: false });
+  t.ui.snap.history_availability = { read_only: true, complete: false,
+    mailboxes: [{ account: "e", address: "mailbox@example.invalid", complete: false,
+      problems: ["audit: malformed record"] }] };
+  t.renderDashboard();
+  eq(t.holderFor("live-label").textContent, "Historical records", "connectivity label");
+  const text = t.holderFor("dashboard-list").textContent;
+  eq(/Gmail disconnected/.test(text), true, "data source explicit");
+  eq(/incomplete/.test(text), true, "partial coverage explicit");
+  eq(/audit: malformed record/.test(text), true, "sanitized evidence problem");
+});
+
+checkAsync("history-only viewing blocks operational fetches after maintenance ends", async () => {
+  let calls = 0;
+  const t = load(() => { calls += 1; throw new Error("unexpected fetch"); });
+  t.ui.approver = "Operator";
+  t.ui.snap = snapshotWith([], {});
+  t.ui.snap.history_availability = { read_only: true, complete: true, mailboxes: [] };
+  eq(t.canDecide(), false, "history remains read only outside maintenance");
+  await t.post("clarification/approve", {});
+  eq(calls, 0, "no operational request");
+});
+
 (async () => {
   for (const [name, fn] of asyncChecks) {
     try {

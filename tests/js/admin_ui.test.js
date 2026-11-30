@@ -56,7 +56,7 @@ function load(fetchStub, assign) {
     setTimeout, clearTimeout, Date, Number, JSON, Math, Object, Array, String,
   });
   const source = fs.readFileSync(SOURCE, "utf8") +
-    "\n;globalThis.__t = { admin, render, post, submitRotation, renderMailboxes, mailboxAction, loadMailboxes, hideLink, document," +
+    "\n;globalThis.__t = { admin, render, post, submitRotation, renderMailboxes, mailboxAction, loadMailboxes, loadHandlers, hideLink, document," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
   return context.__t;
@@ -330,6 +330,26 @@ checkAsync("maintenance blocks admin and mailbox mutations before fetch", async 
   await t.post("users/add", {});
   await t.mailboxAction("invite", "a", {});
   eq(calls, 0, "no mutation requests");
+});
+
+check("disconnected historical mailbox rows have no onboarding actions", () => {
+  const t = load();
+  t.admin.mailboxes = { configured: true, slots: [{ slot: "e", state: "historical",
+    read_only: true, address: "mailbox@example.invalid", history_available: true,
+    history_complete: true }] };
+  t.renderMailboxes();
+  const row = t.holderFor("mailbox-list").children[0];
+  eq(/historical records available/.test(row.textContent), true, "saved data labelled");
+  eq(/Gmail disconnected/.test(row.textContent), true, "connectivity separate");
+  eq(row.children[2].children.length, 0, "no reconnect or send controls");
+});
+
+checkAsync("unavailable history does not look like an empty desk", async () => {
+  const t = load(() => okReply({ requests: [], history_availability: { complete: false } }));
+  await t.loadHandlers();
+  const empty = t.holderFor("handlers-empty");
+  eq(empty.hidden, false, "status visible");
+  eq(empty.textContent, "Historical request data is unavailable or incomplete.", "history status");
 });
 
 (async () => {

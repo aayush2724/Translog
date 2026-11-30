@@ -197,8 +197,13 @@ function kv(rows) {
 /* Whether a decision may be taken right now. One predicate, so the button's
    initial state and its state after every keystroke are decided by the same
    rule and cannot drift apart. */
+function historicalReadOnly() {
+  return Boolean(ui.snap && ((ui.snap.history_availability && ui.snap.history_availability.read_only)
+    || (ui.snap.selected && ui.snap.selected.read_only)));
+}
+
 function canDecide() {
-  return document.body.dataset.maintenance !== "true" && !ui.busy && ui.approver.trim().length > 0;
+  return !historicalReadOnly() && document.body.dataset.maintenance !== "true" && !ui.busy && ui.approver.trim().length > 0;
 }
 
 /* The approver field, and the controls whose availability depends on it.
@@ -385,8 +390,8 @@ function watchForChanges() {
 }
 
 async function post(action, body, label, requestId = ui.selected) {
-  if (document.body.dataset.maintenance === "true") {
-    ui.error = "Read-only maintenance. Operational actions are paused.";
+  if (document.body.dataset.maintenance === "true" || historicalReadOnly()) {
+    ui.error = "Read-only records. Operational actions are paused.";
     render();
     return;
   }
@@ -457,6 +462,12 @@ function renderLiveIndicator() {
     return;
   }
   if (!ui.snap) return;
+  if (ui.snap.history_availability && ui.snap.history_availability.read_only) {
+    indicator.className = "live live-paused";
+    document.getElementById("live-label").textContent = "Historical records";
+    indicator.setAttribute("title", "Saved Redis records. Gmail is disconnected; no new mail is being read.");
+    return;
+  }
   /* A paused desk is the one state that outranks the mailbox: nothing is being
      picked up by design, and the label must not read "Live". */
   const automation = ui.snap.automation;
@@ -527,8 +538,8 @@ function renderConnection() {
 function emptyState() {
   return el("div", { class: "empty" },
     el("span", { class: "empty-icon", "aria-hidden": "true" }, "\u2709"),
-    el("h1", { class: "empty-title" }, "Waiting for new enquiry"),
-    el("p", { class: "empty-sub" }, "New enquiries will appear here automatically."));
+    el("h1", { class: "empty-title" }, ui.snap?.history_availability?.read_only ? "No historical enquiries in this view" : "Waiting for new enquiry"),
+    el("p", { class: "empty-sub" }, ui.snap?.history_availability?.read_only ? "Use Completed and the existing filters to review saved records." : "New enquiries will appear here automatically."));
 }
 
 function renderDashboard() {
@@ -542,6 +553,16 @@ function renderDashboard() {
 
   /* A mailbox that stopped being read is the one fault an empty or quiet desk
      hides, so it is said at the top of the page, not only in a tooltip. */
+  const history = snap.history_availability;
+  const coverage = snap.admin_summary?.history_availability || history;
+  const historyNotice = history ? el("div", { class: "banner banner-amber", role: "status" },
+    history.read_only ? "Historical records · Gmail disconnected" : "Stored history and live mailboxes",
+    el("span", { class: "sub" },
+      "Historical viewing does not read Gmail or process enquiries. " +
+      (coverage.complete ? "All configured durable collections are available." :
+        "Some history is unavailable or incomplete. Totals cover readable records only.") +
+      (coverage.mailboxes || []).filter((m) => !m.complete).map((m) =>
+        ` ${m.address || m.account}: ${(m.problems || []).join("; ")}.`).join(""))) : null;
   const mailboxDown = mailboxDownBanner(snap.poll);
   /* The system-wide pause: its status and the one control that changes it. First
      on the page in every case, because a paused desk looks exactly like a quiet
@@ -600,7 +621,7 @@ function renderDashboard() {
     ...body);
 
   holder.replaceChildren(...[
-    automation, mailboxDown, requestSearch(), totals, bar, adminPendingNotice(snap), pendingSection, archive,
+    historyNotice, automation, mailboxDown, requestSearch(), totals, bar, adminPendingNotice(snap), pendingSection, archive,
   ].filter(Boolean));
 }
 
@@ -1336,15 +1357,16 @@ function sectionShipment(detail) {
   const rows = detail.shipment.map((row) =>
     el("tr", { class: `row-${row.status}` },
       el("th", { scope: "row" }, row.label),
-      el("td", null, row.value || (row.status === "missing" ? "— missing" : "— not required")),
+      el("td", null, row.value || (row.status === "missing" ? "— missing" : row.status === "unknown" ? "— not stored" : "— not required")),
       el("td", null, row.source === "reply" ? pill("from reply", "blue") : null)));
   /* Warnings never make a shipment incomplete: they are listed apart, as
      figures to check, not as fields to ask the client for. */
-  const blocking = detail.validation.issues.filter((issue) => issue.severity !== "warning");
+  const validation = detail.validation || { issues: [], is_valid: null };
+  const blocking = validation.issues.filter((issue) => issue.severity !== "warning");
   const warnings = detail.cargo_warnings || [];
   return card(
     [el("h2", null, "Extracted shipment"),
-     pill(detail.validation.is_valid ? "VALID" : "INCOMPLETE", detail.validation.is_valid ? "green" : "amber"),
+     pill(validation.is_valid === null ? "VALIDATION NOT STORED" : validation.is_valid ? "VALID" : "INCOMPLETE", validation.is_valid ? "green" : "amber"),
      warnings.length ? pill("CHECK FIGURES", "amber") : null],
     el("table", { class: "shipment-table" }, el("tbody", null, ...rows)),
     blocking.length
@@ -1370,6 +1392,13 @@ function cargoCheckBanner(warnings, title) {
 function sectionClarification(detail) {
   const clar = detail.clarification;
   if (!clar) return null;
+  if (detail.read_only) return card([el("h2", null, "Persisted clarification draft"), pill("READ ONLY", "gray")],
+    el("p", { class: "muted small" }, clar.subject),
+    el("pre", { class: "email-body" }, clar.body_text),
+    el("p", { class: "muted small" },
+      detail.historical && detail.historical.draft_matches_request === false
+        ? "Draft checkpoint differs from the current request. Preserved as evidence; not reconciled."
+        : "Saved draft preview. The persisted request status and audit trail determine delivery history."));
   /* The operator's rewrite of the draft, if any. One written over a draft the
      desk has since replaced (a later round, a restart) is never sent: the
      questions in it would be the old ones. */
@@ -2461,6 +2490,9 @@ function renderDetail() {
   renderTimeline(detail.timeline);
 
   const sections = [
+    detail.historical ? el("div", { class: "banner banner-amber", role: "status" },
+      detail.historical.notice,
+      el("span", { class: "sub" }, detail.historical.missing.join(" "))) : null,
     sectionEnquiry(detail),
     sectionShipment(detail),
     sectionClarification(detail),
