@@ -64,6 +64,10 @@ function renderChecking() {
     el("p", { class: "login-lead" }, "One moment."));
 }
 
+function reconnectOnly() {
+  return document.body.dataset.reconnectOnly === "true";
+}
+
 function renderReady() {
   const button = el("button", { id: "onboard-connect", class: "onboard-action", type: "button" }, "Connect with Google");
   button.addEventListener("click", connect);
@@ -72,15 +76,20 @@ function renderReady() {
     el("p", { class: "login-lead" }, "Translog Express will handle quote enquiries sent to this mailbox:"),
     el("p", { class: "onboard-address" }, ONBOARD.address),
     el("ul", { class: "onboard-permissions" },
-      el("li", null, "It reads incoming mail in this mailbox to find quote enquiries."),
-      el("li", null, "It sends replies from this mailbox — quotes and questions to the client — only after a person at Translog has approved them."),
+      el("li", null, reconnectOnly() ? "Google will ask for read-only Gmail access." : "It reads incoming mail in this mailbox to find quote enquiries."),
+      el("li", null, reconnectOnly() ? "Polling and customer email delivery remain paused after you connect." : "It sends replies from this mailbox — quotes and questions to the client — only after a person at Translog has approved them."),
       el("li", null, "Sign in with exactly the account shown above.")),
     button,
     permissionsNote());
 }
 
 function renderState(key) {
-  const state = Object.prototype.hasOwnProperty.call(STATES, key) ? STATES[key] : STATES.invalid;
+  let state = Object.prototype.hasOwnProperty.call(STATES, key) ? STATES[key] : STATES.invalid;
+  if (reconnectOnly() && key === "connected") {
+    state = { title: "Gmail authorization saved", body: "You can close this page. Polling and customer email delivery remain paused.", tone: "good" };
+  } else if (reconnectOnly() && key === "missing_scope") {
+    state = { title: "Read-only access required", body: "This connection accepts only read-only Gmail access. Contact your admin for help.", tone: "bad" };
+  }
   const good = state.tone === "good";
   const children = [
     el("h1", { id: "onboard-title", class: "login-title" }, state.title),

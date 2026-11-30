@@ -1965,7 +1965,10 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         static = _ONBOARD_FILES.get(path)
         if static is not None:
             filename, content_type = static
-            self._send_bytes((_STATIC_DIR / filename).read_bytes(), content_type)
+            content = (_STATIC_DIR / filename).read_bytes()
+            if self._demo.reconnection and filename == "onboard.html":
+                content = content.replace(b"<body ", b'<body data-reconnect-only="true" ', 1)
+            self._send_bytes(content, content_type)
             return
         client = "onboard:" + self._client_key()
         if _ONBOARD_LIMITER.retry_after(client):
