@@ -525,6 +525,7 @@ class DemoServer(ThreadingHTTPServer):
         # Hosted Gmail onboarding; None when it is not configured, in which
         # case the /onboard routes and the admin mailbox actions answer 404.
         self.onboarding = onboarding
+        self.reconnection = bool(settings and settings.onboarding.reconnect_since and onboarding)
         self.lock = threading.Lock()
         self._session: DemoSession | None = None
         self.history = history
@@ -1125,7 +1126,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         # callback. Public by design (the link is the credential), a closed
         # table, and absent entirely when onboarding is not configured.
         if path in _ONBOARD_FILES or path == "/onboard/callback":
-            if path == "/onboard/callback" and self._demo.maintenance_read_only:
+            if (
+                path == "/onboard/callback"
+                and self._demo.maintenance_read_only
+                and not self._demo.reconnection
+            ):
                 self._send_json({"error": "maintenance mode: writes are disabled"}, status=503)
                 return
             self._do_onboard_get(path, query)
@@ -1347,7 +1352,20 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
 
         # Railway private ingress reaches this same handler. The session
         # handlers still apply their original credential and cross-site checks.
-        if self._demo.maintenance_read_only and path not in _MAINTENANCE_SESSION_POSTS:
+        if (
+            self._demo.maintenance_read_only
+            and path not in _MAINTENANCE_SESSION_POSTS
+            and not (
+                self._demo.reconnection
+                and path
+                in {
+                    "/onboard/inspect",
+                    "/onboard/start",
+                    "/api/admin/mailboxes/invite",
+                    "/api/admin/mailboxes/reauth",
+                }
+            )
+        ):
             self._send_json({"error": "maintenance mode: writes are disabled"}, status=503)
             return
 
@@ -1719,7 +1737,14 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     "history_availability": view.metadata(None),
                 }
             return {"configured": False, "slots": []}
-        return {"configured": True, "slots": slots_payload(service.slot_table())}
+        rows = slots_payload(service.slot_table())
+        if self._demo.reconnection:
+            rows = [
+                dict(row, address=service.bindings[str(row["slot"])][0], reconnect_only=True)
+                for row in rows
+                if str(row["slot"]) in service.bindings
+            ]
+        return {"configured": True, "slots": rows}
 
     def _do_admin_post(self, name: str) -> None:
         """One admin action: a named person rotating a secret. The console
@@ -2301,6 +2326,13 @@ def run(
         historical_runtime = (
             live_settings.demo.maintenance_read_only or live_settings.demo.history_only
         )
+        if live_settings.onboarding.reconnect_since and not (
+            live_settings.demo.history_only
+            and live_settings.demo.maintenance_read_only
+            and not live_settings.gmail.send_enabled
+        ):
+            print("Disconnected onboarding requires historical read-only operation.")
+            return 2
         # A public (production) live bind must run the real WebCargo browser worker,
         # never a simulated provider in-process. Without this guard an unset or
         # mistaken TRANSLOG_WEBCARGO__MODE would silently serve invented rates to
@@ -2338,7 +2370,15 @@ def run(
             return 2
 
     onboarding = None
-    if live_session is not None:
+    if live and history is not None and live_settings.onboarding.reconnect_since:
+        from translog_quote.interface.web.onboarding import build_reconnection_service
+
+        try:
+            onboarding = build_reconnection_service(live_settings, history)
+        except (TranslogError, ValueError, OSError):
+            print("Cannot start disconnected onboarding: check identity, client and storage.")
+            return 2
+    elif live_session is not None:
         from translog_quote.interface.web.onboarding import build_onboarding_service
 
         try:

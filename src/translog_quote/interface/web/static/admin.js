@@ -193,6 +193,10 @@ function disconnectButton(row) {
 }
 
 function slotActions(row) {
+  if (row.reconnect_only) {
+    const action = ["available", "pending_connection"].includes(row.state) ? "invite" : "reauth";
+    return [actionButton("Create reconnection link", () => mailboxAction(action, row.slot, { address: row.address }))];
+  }
   if (document.body.dataset.maintenance === "true" || row.read_only || row.state === "historical") return [];
   if (row.state === "file") return [];
   if (row.state === "available") {
@@ -258,7 +262,7 @@ function renderMailboxes() {
   const section = document.getElementById("mailbox-section");
   section.hidden = !admin.mailboxes.configured;
   if (!admin.mailboxes.configured) return;
-  const active = admin.mailboxes.slots.filter((s) => s.state !== "available");
+  const active = admin.mailboxes.slots.filter((s) => s.reconnect_only || s.state !== "available");
   const rows = active.map(slotRow);
   const addRow = connectRow();
   if (addRow) rows.push(addRow);
@@ -288,7 +292,8 @@ const MAILBOX_NOTICES = {
 };
 
 async function mailboxAction(action, slot, extra) {
-  if (document.body.dataset.maintenance === "true") {
+  const reconnect = ["invite", "reauth"].includes(action) && admin.mailboxes.slots.some((row) => row.slot === slot && row.reconnect_only);
+  if (document.body.dataset.maintenance === "true" && !reconnect) {
     showError("Read-only maintenance. Administrative changes are paused.");
     return null;
   }

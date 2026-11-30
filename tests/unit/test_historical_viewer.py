@@ -717,3 +717,49 @@ def test_read_only_run_never_calls_operational_startup_with_zero_gmail_credentia
     assert run(host="127.0.0.1", port=0, settings=settings, live=True) == 0
     assert build_historical_provider(settings).resolve_slot("account-e") == "e"
     assert wire.attempted == []
+
+
+def test_reconnection_website_with_zero_grants(tmp_path, monkeypatch):
+    from translog_quote.adapters.credentials import new_key
+    from translog_quote.adapters.email.gmail import GMAIL_READONLY_SCOPE
+    from translog_quote.interface.web import server
+    from translog_quote.interface.web.onboarding_store import OnboardingRefused
+
+    row = mapping()
+    client = FakeRedis()
+    seed(client, row)
+    wire = ReadTripwire(client)
+    monkeypatch.setattr(bootstrap, "build_redis_client", lambda _: wire)
+    monkeypatch.setattr(server, "build_live_session", fail)
+    monkeypatch.setenv("TRANSLOG_TOKEN_ENCRYPTION_KEY", new_key(1))
+    settings = Settings(
+        _env_file=None,
+        demo={
+            "history_manifest_json": HistoryManifest(mailboxes=(row,)).model_dump_json(),
+            "durable_backend": "redis",
+            "maintenance_read_only": True,
+            "history_only": True,
+        },
+        gmail={"send_enabled": False},
+        onboarding={
+            "public_base_url": "https://desk.example",
+            "google_client_id": "fixture",
+            "google_client_secret": "fixture",
+            "credentials_dir": tmp_path,
+            "reconnect_since": {row.slot: AT},
+        },
+    )
+
+    def probe(instance):
+        assert instance.history.view().sessions[row.slot]
+        assert instance.reconnection and instance.live is None and instance.poller is None
+        service = instance.onboarding
+        assert service._on_connected is None and service._required == {GMAIL_READONLY_SCOPE}
+        with pytest.raises(OnboardingRefused):
+            service.create_invite(slot=row.slot, address="other@example.invalid", operator="Owner")
+        link = service.create_invite(slot=row.slot, address=row.address, operator="Owner")
+        assert service.inspect(link.url.split("#")[1]).address == row.address
+
+    monkeypatch.setattr(DemoServer, "serve_forever", probe)
+    assert run(host="127.0.0.1", port=0, settings=settings, live=True) == 0
+    assert wire.attempted == []
