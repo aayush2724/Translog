@@ -303,8 +303,7 @@ def account_state_dir(settings: Settings, account_id: str) -> Path:
     """
     if not is_valid_account_id(account_id):
         raise ValueError(
-            f"account_id {account_id!r} is not a safe slug; "
-            "refusing to build a state path from it."
+            f"account_id {account_id!r} is not a safe slug; refusing to build a state path from it."
         )
     base = settings.demo.state_dir
     if settings.gmail.accounts_dir is None:
@@ -706,6 +705,7 @@ def build_quotation_stage(
     sink: EmailSink,
     approval: ApprovalPort,
     store: StorePort | None = None,
+    delivery_store: DraftStorePort,
     audit: AuditSink | None = None,
     clock: ClockPort | None = None,
 ) -> QuotationStage:
@@ -742,6 +742,7 @@ def build_quotation_stage(
         clock=clock or build_fixed_clock(),
         approver_address=approver_address,
         store=store,
+        delivery_store=delivery_store,
         audit=audit,
         branding=branding,
     )

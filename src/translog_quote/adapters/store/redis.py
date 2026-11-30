@@ -59,6 +59,7 @@ class RedisStore:
     def __init__(self, client: Any, *, account_id: str | None = None) -> None:
         self._client = client
         account = account_id or "default"
+        self._delivery_key = f"{STORE_NAMESPACE}:{account}:delivery-intents"
         self._drafts_key = f"{STORE_NAMESPACE}:{account}:clarification-drafts"
         self._claims_key = f"{STORE_NAMESPACE}:{account}:clarification-claims"
         self._requests_key = f"{STORE_NAMESPACE}:{account}:requests"
@@ -130,6 +131,14 @@ class RedisStore:
         self._requests[request.request_id] = request
         if thread is not None:
             self._threads[thread.request_id] = thread
+
+    def claim_delivery(self, intent: str, evidence: str) -> str | None:
+        if self._client.hsetnx(self._delivery_key, intent, evidence):
+            return None
+        return _text(self._client.hget(self._delivery_key, intent))
+
+    def confirm_delivery(self, intent: str, evidence: str) -> None:
+        self._client.hset(self._delivery_key, intent, evidence)
 
     def all_drafts(self) -> tuple[DraftSnapshot, ...]:
         return tuple(

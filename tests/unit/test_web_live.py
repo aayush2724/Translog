@@ -328,7 +328,7 @@ def test_a_decision_cannot_be_recorded_anonymously(
 
 
 @pytest.mark.parametrize("choice", ["approve", "decline"])
-def test_a_decision_is_not_stuck_after_the_review_email_fails_to_send(
+def test_a_review_send_error_holds_repeated_decisions_before_dispatch(
     after_reply: LiveSession,
     sink: CollectingEmailSink,
     monkeypatch: pytest.MonkeyPatch,
@@ -348,12 +348,15 @@ def test_a_decision_is_not_stuck_after_the_review_email_fails_to_send(
 
     monkeypatch.setattr(sink, "send", send_fails_once)
 
-    with pytest.raises(PermanentFailure, match="invalid_grant"):
+    from translog_quote.pipeline.outbound import DeliveryHeld
+
+    with pytest.raises(DeliveryHeld, match="unconfirmed"):
         after_reply.decide(request_id, choice=choice, by=APPROVER)
 
-    # Not "A decision is already waiting to be applied": the retry goes through.
-    request = after_reply.decide(request_id, choice=choice, by=APPROVER)
-    assert request.quotation_sent is (choice == "approve")
+    with pytest.raises(DeliveryHeld, match="Prior delivery intent"):
+        after_reply.decide(request_id, choice=choice, by=APPROVER)
+    assert calls["n"] == 1
+    assert after_reply._gate.has_decision is False
 
 
 def test_a_failed_client_send_neither_sticks_the_gate_nor_sends_twice(
@@ -373,7 +376,9 @@ def test_a_failed_client_send_neither_sticks_the_gate_nor_sends_twice(
 
     monkeypatch.setattr(sink, "send", client_send_fails)
 
-    with pytest.raises(PermanentFailure, match="invalid_grant"):
+    from translog_quote.pipeline.outbound import DeliveryHeld
+
+    with pytest.raises(DeliveryHeld, match="unconfirmed"):
         after_reply.decide(request_id, choice="approve", by=APPROVER)
     sent_after_failure = len(sink.sent)
 

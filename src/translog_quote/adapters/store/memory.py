@@ -6,6 +6,7 @@ is correct for a demonstration and would be a defect anywhere else.
 
 from __future__ import annotations
 
+from threading import Lock
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -20,6 +21,8 @@ class InMemoryStore:
     def __init__(self) -> None:
         self._requests: dict[str, QuotationRequest] = {}
         self._drafts: dict[str, DraftSnapshot] = {}
+        self._delivery_lock = Lock()
+        self._delivery: dict[str, str] = {}
         self._claims: set[str] = set()
         self._threads: dict[str, Thread] = {}
 
@@ -37,6 +40,16 @@ class InMemoryStore:
 
     def save_thread(self, thread: Thread) -> None:
         self._threads[thread.request_id] = thread
+
+    def claim_delivery(self, intent: str, evidence: str) -> str | None:
+        with self._delivery_lock:
+            previous = self._delivery.get(intent)
+            self._delivery.setdefault(intent, evidence)
+            return previous
+
+    def confirm_delivery(self, intent: str, evidence: str) -> None:
+        with self._delivery_lock:
+            self._delivery[intent] = evidence
 
     def all_drafts(self) -> tuple[DraftSnapshot, ...]:
         return tuple(self._drafts.values())

@@ -551,6 +551,7 @@ class LiveSession:
             settings,
             sink=self._sink,
             approval=self._gate,
+            delivery_store=self._durable,
             store=self._working,
             audit=self.audit,
             clock=self._clock,
@@ -1721,14 +1722,20 @@ class LiveSession:
             )
         # The account-scoped sink and the client's thread: the same path the
         # automated replies use, so the right mailbox sends and the thread holds.
-        self._sink.send(
+        from translog_quote.pipeline.outbound import deliver_once
+
+        deliver_once(
+            self._sink,
+            self._durable,
+            "manual",
             OutboundMessage(
                 request_id=request_id,
                 to_address=recipient,
                 subject=subject_text,
                 body_text=body_text,
                 in_reply_to=request.last_message_id,
-            )
+            ),
+            operator=who,
         )
         request.last_manual_email = fingerprint
         self._remember_final_reply(request, body_text)

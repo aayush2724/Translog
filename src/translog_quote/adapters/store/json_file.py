@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import tempfile
 from typing import TYPE_CHECKING, Any
 
@@ -152,6 +153,29 @@ class JsonFileStore:
             self._threads_path,
             {key: value.model_dump(mode="json") for key, value in self._threads.items()},
         )
+
+    def _delivery_db(self) -> sqlite3.Connection:
+        # A uniqueness constraint coordinates overlapping processes on this mailbox directory.
+        self._directory.mkdir(parents=True, exist_ok=True)
+        return sqlite3.connect(self._directory / "delivery-intents.sqlite3")
+
+    def claim_delivery(self, intent: str, evidence: str) -> str | None:
+        with contextlib.closing(self._delivery_db()) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS intents (id TEXT PRIMARY KEY, record TEXT NOT NULL)"
+            )
+            inserted = db.execute("INSERT OR IGNORE INTO intents VALUES (?, ?)", (intent, evidence))
+            if inserted.rowcount:
+                return None
+            return str(db.execute("SELECT record FROM intents WHERE id=?", (intent,)).fetchone()[0])
+
+    def confirm_delivery(self, intent: str, evidence: str) -> None:
+        with contextlib.closing(self._delivery_db()) as db, db:
+            if (
+                db.execute("UPDATE intents SET record=? WHERE id=?", (evidence, intent)).rowcount
+                != 1
+            ):
+                raise ContractViolation("Missing outbound delivery intent.")
 
     def all_drafts(self) -> tuple[DraftSnapshot, ...]:
         return tuple(

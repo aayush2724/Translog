@@ -52,6 +52,7 @@ from translog_quote.interface.web.user_store import (
     build_user_store,
 )
 from translog_quote.observability import get_logger
+from translog_quote.pipeline.outbound import DeliveryHeld
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -2091,7 +2092,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
 
                     poller.frozen_session = _make_frozen(live)
             self._send_json(snap)
-        except (LiveSequenceError, NotADecision) as exc:
+        except (LiveSequenceError, NotADecision, DeliveryHeld) as exc:
             # A client error: the operator asked for something out of order, or
             # sent something that is not a decision. Its text is written for a
             # person and carries no provider detail.

@@ -28,3 +28,19 @@ The release branch's `Outbound-disabled Railway container validation` GitHub Act
 3. In Railway, stage `TRANSLOG_GMAIL__SEND_ENABLED=false` for both services and confirm it is part of the same pending deployment as the candidate; do not separately restart the legacy release with this variable. Keep automation paused and outbound network restrictions in place. Deploy only the approved candidate commit to each service. Verify the effective variable, image/commit, readiness, per-mailbox state, and provider activity before restoring any access.
 4. If the candidate fails startup, keep sending false, automation paused, and workflow access restricted. Do not restart the legacy binary with sending false: it refuses startup. Do not roll back to that binary as an availability fix. Recover only by deploying a previously verified image that starts with sending false; if none is available, leave the service stopped under the write and outbound gates until a corrected compatible image is approved. Never re-enable sending to recover availability.
 5. Reopening access, reconnecting mailboxes, enabling pricing and enabling customer delivery are separate operator decisions.
+
+### Reconciling a held quotation or manual email
+
+Each mailbox keeps a separate `translog:store:<namespace>:delivery-intents` Redis hash.
+The live writer requires HSETNX, HGET and HSET on this key. Preserve it in backups,
+restores and rollbacks. The viewer does not need access. File-backed desks use
+`delivery-intents.sqlite3` in the mailbox's state directory.
+
+A pending record means Translog acquired the intent. Gmail might already have
+accepted it, even if no successful send was logged. An accepted record means
+Gmail acknowledged the POST; the subsequent business-state commit may still
+have failed. Neither record expires. On a hold, check the sending mailbox's
+Sent folder, request, recipient, thread, time and audit evidence. Distinguish
+the internal review message from the customer quotation. Escalate unresolved
+cases for operator reconciliation. Do not clear claims, edit the message to
+force a retry, or treat an empty Sent search as proof of non-delivery.
