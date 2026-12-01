@@ -2585,9 +2585,9 @@ check("historical records are labelled separately from live Gmail", () => {
     mailboxes: [{ account: "e", address: "mailbox@example.invalid", complete: false,
       problems: ["audit: malformed record"] }] };
   t.renderDashboard();
-  eq(t.holderFor("live-label").textContent, "Historical records", "connectivity label");
-  const text = t.holderFor("dashboard-list").textContent;
-  eq(/Gmail disconnected/.test(text), true, "data source explicit");
+  eq(t.holderFor("live-label").textContent, "Maintenance", "connectivity label");
+  const text = t.holderFor("maintenance-notice").textContent;
+  eq(/Gmail processing and email delivery are paused/.test(text), true, "maintenance status explicit");
   eq(/incomplete/.test(text), true, "partial coverage explicit");
   eq(/audit: malformed record/.test(text), true, "sanitized evidence problem");
 });

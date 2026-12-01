@@ -1254,3 +1254,20 @@ h1 { font-size: 1.3rem; font-weight: 600; }
 .archive-updating { margin: 0 0 0.6rem; }
 
 .completed-reply p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow-y: auto; }
+
+/* Compact maintenance status above the dashboard and request detail. */
+body[data-maintenance="true"] .container { padding-top: 1.25rem; }
+.maintenance-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.65rem;
+}
+.maintenance-banner strong { font-weight: 700; }
+.maintenance-banner span { font-weight: 400; }
+.maintenance-warning { flex-basis: 100%; }
+
+@media (max-width: 480px) {
+  .topbar { flex-wrap: wrap; row-gap: 0.65rem; }
+  .live { flex-wrap: wrap; }
+}

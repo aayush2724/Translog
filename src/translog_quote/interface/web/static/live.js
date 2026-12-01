@@ -462,9 +462,9 @@ function renderLiveIndicator() {
     return;
   }
   if (!ui.snap) return;
-  if (ui.snap.history_availability && ui.snap.history_availability.read_only) {
-    indicator.className = "live live-paused";
-    document.getElementById("live-label").textContent = "Historical records";
+  if (document.body.dataset.maintenance === "true" || ui.snap.history_availability?.read_only) {
+    indicator.className = "live live-stalled";
+    document.getElementById("live-label").textContent = "Maintenance";
     indicator.setAttribute("title", "Saved Redis records. Gmail is disconnected; no new mail is being read.");
     return;
   }
@@ -555,7 +555,21 @@ function renderDashboard() {
      hides, so it is said at the top of the page, not only in a tooltip. */
   const history = snap.history_availability;
   const coverage = snap.admin_summary?.history_availability || history;
-  const historyNotice = history ? el("div", { class: "banner banner-amber", role: "status" },
+  const maintenance = document.body.dataset.maintenance === "true" || Boolean(history?.read_only);
+  const notice = document.getElementById("maintenance-notice");
+  if (maintenance) {
+    const incomplete = coverage && coverage.complete === false;
+    notice.replaceChildren(el("div", { class: "banner banner-amber maintenance-banner", role: "status" },
+      el("strong", null, "Maintenance mode"),
+      el("span", null, "Historical records are available. Gmail processing and email delivery are paused."),
+      incomplete ? el("span", { class: "maintenance-warning" },
+        "Some history is unavailable or incomplete. Totals cover readable records only." +
+        (coverage.mailboxes || []).filter((m) => m.complete === false).map((m) =>
+          ` ${m.address || m.account}: ${(m.problems || []).join("; ")}.`).join("")) : null));
+  } else {
+    notice.replaceChildren();
+  }
+  const historyNotice = history && !maintenance ? el("div", { class: "banner banner-amber", role: "status" },
     history.read_only ? "Historical records · Gmail disconnected" : "Stored history and live mailboxes",
     el("span", { class: "sub" },
       "Historical viewing does not read Gmail or process enquiries. " +
@@ -563,11 +577,11 @@ function renderDashboard() {
         "Some history is unavailable or incomplete. Totals cover readable records only.") +
       (coverage.mailboxes || []).filter((m) => !m.complete).map((m) =>
         ` ${m.address || m.account}: ${(m.problems || []).join("; ")}.`).join(""))) : null;
-  const mailboxDown = mailboxDownBanner(snap.poll);
+  const mailboxDown = maintenance ? null : mailboxDownBanner(snap.poll);
   /* The system-wide pause: its status and the one control that changes it. First
      on the page in every case, because a paused desk looks exactly like a quiet
      one otherwise. */
-  const automation = automationPanel(snap.automation);
+  const automation = maintenance ? null : automationPanel(snap.automation);
 
   /* The desk's totals and their bifurcation, over every enquiry the desk holds
      (not only the ones listed below). Null on an older server or an empty desk. */
