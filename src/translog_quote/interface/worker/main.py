@@ -750,10 +750,10 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
         ):
             _log.error("worker: verification configuration rejected")
             return 1
-        provider = build_provider(settings)
+        verification_provider = build_provider(settings)
         try:
             _authenticate_with_retry(
-                provider,
+                verification_provider,
                 interactive=False,
                 unreachable_max_wait=settings.webcargo.startup_unreachable_max_wait_seconds,
             )
@@ -766,7 +766,9 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
             _log.error("worker: verification provider unreachable")
             return EXIT_UNREACHABLE
         finally:
-            provider.close()
+            close = getattr(verification_provider, "close", None)
+            if callable(close):
+                close()
 
     lock = acquire_worker_lock(settings)
     heartbeat: LockHeartbeat | None = None
