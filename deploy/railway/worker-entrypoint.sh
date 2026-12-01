@@ -48,6 +48,19 @@ case "$MAINTENANCE_MODE" in
     ;;
 esac
 
+# Verification uses one explicitly approved private Redis endpoint and never
+# enters login mode. Reject before profile, display, browser or Redis access.
+if [ "${TRANSLOG_WORKER_VERIFY:-0}" = "1" ]; then
+  if [ "${TRANSLOG_WORKER_LOGIN:-}" != "0" ] ||
+     [ "${TRANSLOG_QUEUE__REDIS_URL:-}" != "${TRANSLOG_WORKER_VERIFY_REDIS_URL:-}" ] ||
+     [ "${TRANSLOG_WORKER_VERIFY_REDIS_URL:-}" != "redis://translog-worker-test-redis.railway.internal:6379/0" ] ||
+     [ "${TRANSLOG_WEBCARGO__MODE:-}" != "browser" ] ||
+     [ "${TRANSLOG_GMAIL__SEND_ENABLED:-}" != "false" ]; then
+    log "verification configuration rejected"
+    exit 1
+  fi
+fi
+
 PROFILE_DIR="${TRANSLOG_WEBCARGO__USER_DATA_DIR:-/data/webcargo-profile}"
 VOLUME_ROOT="$(dirname "$PROFILE_DIR")"
 PROFILE_TAR="$VOLUME_ROOT/webcargo-profile.tar"
