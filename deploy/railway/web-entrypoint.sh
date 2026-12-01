@@ -47,6 +47,17 @@ for historical_runtime in "${TRANSLOG_DEMO__MAINTENANCE_READ_ONLY:-false}" \
   esac
 done
 
+# Hosted recovery stages account metadata from the preserved identity manifest.
+# The encrypted active grant store is read in place and is never copied.
+if [ "${TRANSLOG_HOSTED_ROSTER_STAGING:-false}" = "true" ]; then
+  if [ -n "${TRANSLOG_SECRET_FILES_TGZ_B64:-}" ]; then
+    log "ERROR: hosted roster staging rejects legacy secret bundles"
+    exit 78
+  fi
+  python -m translog_quote.interface.web.stage_hosted_roster
+  exec "$@"
+fi
+
 # 1. Secret files from the one variable. Absent variable = single-account
 #    mode with token paths supplied some other way; not an error here, the
 #    server reports missing credentials itself.
