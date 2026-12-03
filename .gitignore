@@ -1,0 +1,45 @@
+# Environment / secrets
+.env
+.env.*
+!.env.example
+# Gmail OAuth client file and authorized-user token (Phase 10.3). Never committed.
+.secrets/
+# Persistent WebCargo browser profile — holds the authenticated session
+# (cookies/storage). Never committed.
+.browser/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Demo run artifacts
+outbox/
+runs/
+*.log
+
+# OS / editor
+.DS_Store
+.idea/
+
+# Client-provided evaluation data. Real customer correspondence — never committed.
+# The ZIP as delivered, anything extracted from it, and any report derived from it.
+testcases.zip
+test cases.zip
+evaluation/client_cases/
+evaluation/text/
+evaluation/reports/
+evaluation/ground_truth.json
+
+# Personal documentation
+docs/ai/
+
+# Render is retired; Railway (deploy/railway/) is the only deployment.
+render.yaml
+config.bat
+node_modules

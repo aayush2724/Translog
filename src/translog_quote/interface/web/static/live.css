@@ -1,0 +1,1273 @@
+/* Live view — additions to app.css, not a replacement for it.
+   Only what the scripted POC has no element for: the live badge, the request
+   list, the approval card and the activity timeline. */
+
+/* The live indicator. Small, quiet, and the only status on the page: a dot
+   and a word. Amber when the background poll last failed, because a desk that
+   has stopped receiving mail must not look like a desk with no mail. */
+.live {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 550;
+  color: #5f6b7d;
+}
+
+.live-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: #16a34a;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.14);
+}
+
+.live-stalled { color: #b45309; }
+.live-stalled .live-dot {
+  background: #d97706;
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.16);
+}
+
+.request-list { display: grid; gap: 0.9rem; }
+
+.request-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.request-row .route { margin: 0.35rem 0 0; }
+
+.empty-state {
+  padding: 2.5rem 1.5rem;
+  text-align: center;
+  color: #64748b;
+}
+
+/* Nothing has arrived yet. No card, no border, no counters — a desk that is
+   ready rather than a screen that failed to load. */
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 6rem 1.5rem 7rem;
+}
+
+.empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 4rem;
+  height: 4rem;
+  margin-bottom: 1.6rem;
+  border-radius: 50%;
+  background: var(--wc-accent-soft, #efe9fc);
+  color: var(--wc-accent, #6d28d9);
+  font-size: 1.5rem;
+  line-height: 1;
+}
+
+.empty-title {
+  margin: 0 0 0.5rem;
+  font-size: 1.3rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: #1f2937;
+}
+
+.empty-sub {
+  margin: 0;
+  font-size: 0.9rem;
+  color: #7a8598;
+}
+
+/* The simulated-rate disclosure. Deliberately loud, and repeated at every
+   place a simulated figure is shown rather than once at the top of the page. */
+.sim-banner {
+  display: block;
+  margin: 0.75rem 0;
+  padding: 0.6rem 0.85rem;
+  border-radius: 0.5rem;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  color: #78350f;
+  font-weight: 700;
+  font-size: 0.8rem;
+  letter-spacing: 0.04em;
+}
+
+.sim-banner .sub {
+  display: block;
+  margin-top: 0.3rem;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.approval-card { border: 2px solid #f59e0b; }
+.approval-card .card-head { background: #fffbeb; }
+
+.approval-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 1.25rem;
+}
+
+.decision-actions { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
+.resolution-input { flex: 1 1 16rem; min-height: 2.4rem; font: inherit; padding: 0.4rem 0.55rem; border: 1px solid #cfd5e4; border-radius: 8px; }
+.resolution-note { white-space: pre-wrap; color: #3d4663; }
+
+.btn-decline {
+  background: #fff;
+  color: #b91c1c;
+  border: 1px solid #fca5a5;
+}
+.btn-decline:hover:not(:disabled) { background: #fef2f2; }
+
+.approver-input {
+  padding: 0.5rem 0.7rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 0.4rem;
+  font: inherit;
+  min-width: 15rem;
+}
+
+.timeline { display: grid; gap: 0.35rem; }
+
+.timeline-row {
+  display: grid;
+  grid-template-columns: 12rem 1fr;
+  gap: 0.75rem;
+  padding: 0.4rem 0.6rem;
+  border-left: 2px solid #e2e8f0;
+  font-size: 0.82rem;
+}
+
+.timeline-row .event { font-weight: 600; color: #0f172a; }
+.timeline-row .detail { color: #475569; word-break: break-word; }
+.timeline-row.gate { border-left-color: #f59e0b; background: #fffbeb; }
+.timeline-row.sent { border-left-color: #16a34a; background: #f0fdf4; }
+
+
+@media (max-width: 640px) {
+  .timeline-row { grid-template-columns: 1fr; }
+}
+
+
+/* --- the request card ----------------------------------------------------- */
+
+.request-main { flex: 1 1 16rem; min-width: min(16rem, 100%); }
+.request-side { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+.request-title { margin: 0.15rem 0 0.3rem; font-size: 1.15rem; }
+
+/* The source-mailbox badge (multi-account mode only). Deliberately shaped
+   unlike the status pill — a two-part key/value chip — so "which mailbox" and
+   "what state" never read as the same kind of tag at a glance. */
+.detail-head-side { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+.mailbox-tag {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--stone);
+  border-radius: 999px;
+  overflow: hidden;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.mailbox-tag-key {
+  background: #ece8de;
+  color: var(--muted);
+  padding: 0.28rem 0.55rem;
+  text-transform: uppercase;
+}
+.mailbox-tag-id {
+  background: var(--teal-soft);
+  color: var(--teal-ink);
+  padding: 0.28rem 0.6rem;
+}
+.request-card .kv { margin-top: 0.9rem; }
+
+/* --- the vertical activity timeline --------------------------------------- */
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: minmax(16rem, 20rem) 1fr;
+  gap: 1.5rem;
+  align-items: start;
+}
+
+.timeline-steps {
+  position: sticky;
+  top: 1rem;
+  list-style: none;
+  margin: 0;
+  padding: 1.1rem 1rem;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.6rem;
+}
+
+.tl {
+  display: flex;
+  gap: 0.7rem;
+  padding: 0.45rem 0;
+  position: relative;
+}
+
+/* The connecting rule. Drawn on the item rather than between items so the
+   last row has no dangling tail. */
+.tl:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 0.52rem;
+  top: 1.5rem;
+  bottom: -0.15rem;
+  width: 1px;
+  background: #e2e8f0;
+}
+
+.tl-mark {
+  flex: none;
+  width: 1.1rem;
+  text-align: center;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  z-index: 1;
+  background: #fff;
+}
+
+.tl-body { display: flex; flex-direction: column; }
+.tl-label { font-size: 0.85rem; }
+.tl-when { font-size: 0.75rem; color: #64748b; }
+
+.tl-done .tl-mark { color: #16a34a; }
+.tl-done .tl-label { color: #0f172a; font-weight: 600; }
+
+.tl-current .tl-mark { color: #d97706; }
+.tl-current .tl-label { color: #b45309; font-weight: 700; }
+.tl-current .tl-when { color: #b45309; }
+
+.tl-pending .tl-mark { color: #cbd5e1; }
+.tl-pending .tl-label { color: #94a3b8; }
+.tl-pending .tl-when { color: #cbd5e1; }
+
+@media (max-width: 900px) {
+  .detail-grid { grid-template-columns: 1fr; }
+  .timeline-steps { position: static; }
+}
+
+/* --- dashboard grouping --------------------------------------------------- */
+
+/* The one subheading the dashboard has, and only when there is a second band
+   to name. The request counts that used to sit beside it were bookkeeping. */
+.group-head {
+  margin: 2rem 0 0.9rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #8a93a5;
+}
+
+/* Muted, never hidden. An unrecognised message stays readable and openable —
+   the operator has to be able to check the classification, not trust it. */
+.request-muted { opacity: 0.72; border-style: dashed; }
+.request-muted:hover { opacity: 1; }
+
+.not-enquiry {
+  margin: 0.75rem 0 0;
+  padding: 0.5rem 0.7rem;
+  border-radius: 0.4rem;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  color: #475569;
+  font-size: 0.78rem;
+}
+
+/* --- work in progress ------------------------------------------------------
+   A poll makes one live model call per unread message, so half a minute of
+   apparent silence is normal. Saying so is the difference between "slow" and
+   "broken" for whoever is standing in front of an audience. */
+
+.busy-banner {
+  margin: 0;
+  padding: 0.55rem 1.5rem;
+  background: #eff6ff;
+  border-bottom: 1px solid #bfdbfe;
+  color: #1e40af;
+  font-size: 0.82rem;
+}
+
+.spinner {
+  display: inline-block;
+  width: 0.85rem;
+  height: 0.85rem;
+  margin-right: 0.45rem;
+  vertical-align: -0.1rem;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+.working { display: flex; align-items: center; justify-content: center; gap: 0.1rem; }
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Motion is decoration: a reduced-motion viewer still gets the label, which
+   is where the information actually is. */
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation: none; border-right-color: currentColor; opacity: 0.5; }
+}
+
+/* A reply that has arrived but cannot be merged until the clarification it
+   answers has been sent. The request is waiting on the operator, not the
+   client, and the card has to say which. */
+.waiting-note {
+  margin: 0.5rem 0 0;
+  padding: 0.35rem 0.6rem;
+  border-radius: 0.35rem;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 0.78rem;
+}
+
+/* Cargo plausibility warnings: a title, the findings, then what to do — stacked,
+   not squeezed into the banner's single row. */
+.cargo-check { flex-direction: column; align-items: flex-start; }
+.cargo-check .issue-list { margin: 0; padding-left: 1.1rem; font-weight: 400; }
+
+/* ==================================================================== */
+/* Marketplace layer — the live view styled like the rate platforms the  */
+/* room already knows: cool slate workspace, indigo action colour, rate  */
+/* comparison cards, lifted hover states, animated arrivals. Purely a    */
+/* skin over the same DOM; the scripted POC (app.css alone) is untouched.*/
+/* ==================================================================== */
+
+:root {
+  --wc-bg: #fafafb;
+  --wc-card: #ffffff;
+  --wc-ink: #1a2233;
+  --wc-accent: #6d28d9;
+  --wc-accent-deep: #5b21b6;
+  --wc-accent-soft: #efe9fc;
+  --wc-line: #e8eaf0;
+  --wc-shadow: 0 1px 2px rgba(22, 32, 58, 0.04);
+  --wc-shadow-lift: 0 1px 3px rgba(22, 32, 58, 0.07), 0 6px 16px rgba(22, 32, 58, 0.05);
+}
+
+body { background: var(--wc-bg); color: var(--wc-ink); }
+
+/* A light header. The dark violet slab read as a product banner; an internal
+   desk wants a hairline and its own name, with the accent kept for the mark
+   and the actions rather than spent on a full-width gradient. */
+.topbar {
+  padding: 0.9rem 2rem;
+  background: var(--wc-card);
+  border-bottom: 1px solid var(--wc-line);
+  color: var(--wc-ink);
+}
+.brand-mark {
+  background: var(--wc-accent);
+  border-radius: 9px;
+  width: 2.1rem;
+  height: 2.1rem;
+  font-size: 0.82rem;
+}
+.brand-name { color: var(--wc-ink); font-size: 1rem; font-weight: 600; }
+.brand-sub { color: #8a93a5; font-size: 0.66rem; letter-spacing: 0.16em; }
+
+.container { max-width: 1560px; padding: 2.25rem 1.5rem 4rem; }
+
+.card {
+  background: var(--wc-card);
+  border: 1px solid var(--wc-line);
+  box-shadow: var(--wc-shadow);
+  border-radius: 12px;
+  padding: 1.4rem 1.6rem;
+  transition: box-shadow 0.2s var(--ease-out), border-color 0.2s var(--ease-out);
+}
+.request-card:hover { box-shadow: var(--wc-shadow-lift); border-color: #d9dce6; }
+
+.btn-primary {
+  background: var(--wc-accent);
+  transition: background 0.2s;
+}
+.btn-primary:hover:not(:disabled) { background: var(--wc-accent-deep); }
+:focus-visible { outline-color: var(--wc-accent); }
+
+h1 { font-size: 1.3rem; font-weight: 600; }
+.page-head { margin-bottom: 1.25rem; }
+.request-title { font-size: 1.05rem; font-weight: 600; }
+.eyebrow { color: #98a1b2; letter-spacing: 0.08em; }
+#view-dashboard .page-head h1 {
+  font-size: clamp(1.55rem, 2.6vw, 2.25rem);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+}
+#dashboard-list .request-card {
+  padding: clamp(0.85rem, 1.4vw, 1.25rem);
+  overflow-wrap: anywhere;
+}
+#dashboard-list .request-title { line-height: 1.35; }
+#dashboard-list .eyebrow { color: #677487; }
+.pending-you .request-card { border-inline-start: 3px solid #d79d39; }
+.pending-client .request-card { border-inline-start: 3px solid #72a3d7; }
+.pending-desk .request-card { border-inline-start: 3px solid #a0aaba; }
+#dashboard-list .next-step {
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.5rem;
+  background: #f2f5f9;
+}
+#dashboard-list .next-step-action { background: #fff6e3; }
+
+/* ------------------------------------------------ the search strip */
+
+.search-strip {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 0.7rem 1rem;
+  margin: 0.75rem 0;
+  border-radius: 10px;
+  background: #fbfaff;
+  border: 1px solid var(--wc-accent-soft);
+}
+.search-leg { display: inline-flex; align-items: center; gap: 0.6rem; font-weight: 650; color: var(--wc-ink); }
+.search-arrow { color: var(--wc-accent); font-size: 1rem; }
+.search-meta {
+  font-size: 0.82rem;
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  background: #fff;
+  border: 1px solid var(--wc-line);
+  color: #4a5675;
+}
+.strategy-note { margin: 0.1rem 0 0.6rem; font-size: 0.8rem; color: #6a7490; }
+
+/* Carrier mark, used by the excluded-rate rows. (The old list of every rate
+   was removed; the approval card's three columns replace it.) */
+.carrier-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.3rem;
+  height: 2.3rem;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  font-weight: 750;
+  color: #fff;
+  flex: none;
+}
+.hue-0 { background: #6d28d9; } .hue-1 { background: #7c3aed; }
+.hue-2 { background: #0e9488; } .hue-3 { background: #db6414; }
+.hue-4 { background: #c2337e; } .hue-5 { background: #4c5b8f; }
+.avatar-dim { opacity: 0.45; width: 1.9rem; height: 1.9rem; font-size: 0.68rem; }
+
+/* ------------------------------------------------ the excluded fold */
+
+.excluded-fold {
+  margin-top: 0.4rem;
+  border: 1px dashed var(--wc-line);
+  border-radius: 10px;
+  padding: 0.4rem 0.8rem;
+  background: #fafbfe;
+}
+.excluded-fold summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #4a5675;
+  padding: 0.25rem 0;
+}
+.excluded-fold summary:hover { color: var(--wc-accent-deep); }
+.excluded-rows { display: grid; gap: 0.45rem; padding: 0.5rem 0 0.3rem; }
+.excluded-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  padding: 0.35rem 0.4rem;
+  border-radius: 8px;
+}
+.excluded-row:hover { background: #f1f3fa; }
+.excluded-name { font-weight: 600; color: #5a6584; font-size: 0.85rem; }
+.reason-chip {
+  padding: 0.1rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: #fdeaea;
+  color: #9c4238;
+}
+.reason-chip.reason-service_not_available { background: #fdf1e2; color: #96570f; }
+.reason-chip.reason-unrankable_no_transit { background: #eef0f6; color: #5a6584; }
+.excluded-detail { flex-basis: 100%; padding-left: 2.5rem; }
+.excluded-rate { flex-basis: 100%; padding-left: 2.5rem; color: #3d4663; font-variant-numeric: tabular-nums; }
+
+/* ------------------------------------------------ timeline as a stepper */
+
+/* The timeline as a plain stepper. The pulsing current marker was motion for
+   its own sake: the row is already the only one in accent colour and bold. */
+#timeline .tl { position: relative; }
+#timeline .tl-current .tl-mark { color: var(--wc-accent); }
+#timeline .tl-done .tl-mark { color: var(--wc-accent-deep); }
+
+/* ------------------------------------------------ busy + errors */
+
+.busy-banner {
+  padding: 0.5rem 2rem;
+  background: var(--wc-accent-soft);
+  border: none;
+  border-bottom: 1px solid #e3daf8;
+  color: var(--wc-accent-deep);
+  font-size: 0.8rem;
+}
+
+/* The only motion left on the page is the spinner on an action the operator
+   started, and it already has a reduced-motion rule of its own. */
+
+/* The desk server could not be reached: what is on screen is the last update
+   that arrived, and must not read as current. Dimmed, never hidden — the
+   operator can still see what they were looking at. */
+.top-banner {
+  box-sizing: border-box;
+  width: calc(100% - 3rem);
+  max-width: calc(1560px - 3rem); /* the request column: .container less its padding */
+  margin: 0.75rem auto 0;
+}
+@media (max-width: 720px) {
+  .top-banner { width: calc(100% - 1.6rem); }
+}
+.is-stale { opacity: 0.65; }
+
+/* What the operator does next with a request, or that nobody needs to. */
+.next-step {
+  margin: 0.5rem 0 0;
+  font-size: 0.82rem;
+  color: #1e293b;
+}
+.next-step-key {
+  display: inline-block;
+  margin-right: 0.45rem;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #64748b;
+}
+.next-step-action { font-weight: 600; color: #92400e; }
+.next-step-wait { color: #475569; }
+
+/* The hidden attribute must always win: .banner sets display, which would
+   otherwise resurrect an empty #action-error strip when there is no error. */
+[hidden] { display: none !important; }
+
+/* Choosing the rate to quote: CHEAPEST | FASTEST | OTHER RATES. Three columns
+   when the card is wide enough, stacked when it is not (a container query, so
+   it follows the card's own width rather than the window's). */
+.preference-note { margin: 0.2rem 0 0.6rem; font-size: 0.9rem; }
+.rate-choice-section { margin-top: 1rem; }
+.rate-compare { container-type: inline-size; margin: 0.4rem 0 0.8rem; }
+.rate-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+  align-items: start;
+}
+.rate-col { display: grid; gap: 0.5rem; min-width: 0; }
+.rate-col-shared { grid-column: span 2; }
+.rate-col-title {
+  margin: 0;
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #6b7385;
+}
+.rate-col-list { display: grid; gap: 0.5rem; max-height: 34rem; overflow-y: auto; padding-right: 2px; }
+.rate-col-empty {
+  border: 1px dashed var(--wc-line);
+  border-radius: 8px;
+  padding: 0.7rem 0.75rem;
+  background: var(--wc-card);
+}
+.rate-col-empty p { margin: 0.25rem 0 0; }
+.rate-choice {
+  display: block;
+  border: 1px solid var(--wc-line);
+  background: var(--wc-card);
+  border-radius: 8px;
+  padding: 0.6rem 0.7rem;
+  cursor: pointer;
+  min-width: 0;
+}
+.rate-choice:hover { border-color: #cfd3df; box-shadow: var(--wc-shadow-lift); }
+/* Recommended: the accent border and a soft fill, visible before anyone clicks. */
+.rate-choice-recommended { border: 2px solid var(--wc-accent); background: var(--wc-accent-soft); }
+/* Selected: what APPROVE will send. A heavier ring, so it reads as the choice
+   even when it is not the recommendation. */
+.rate-choice-selected { border: 2px solid #0f766e; box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.2); }
+.rate-choice-head { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; }
+.rate-choice-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+  background: #eef0f5;
+  color: var(--wc-ink);
+}
+.rate-choice-flag { font-size: 0.64rem; font-weight: 700; letter-spacing: 0.05em; padding: 0.1rem 0.4rem; border-radius: 999px; }
+.flag-recommended { background: var(--wc-accent); color: #fff; }
+.flag-selected { background: #0f766e; color: #fff; }
+.rate-choice-price { font-size: 1.05rem; font-weight: 700; margin: 0.35rem 0 0.2rem; }
+.rate-choice-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.1rem 0.5rem;
+  margin: 0;
+  font-size: 0.8rem;
+}
+.rate-choice-facts dt { color: #6b7385; }
+.rate-choice-facts dd { margin: 0; overflow-wrap: anywhere; }
+.rate-choice-why { margin: 0.35rem 0 0; }
+.rate-choice-also { margin: 0.35rem 0 0; }
+.rate-choice .nowrap { white-space: nowrap; }
+/* One airline at one price, offered several ways: the shared facts once, then
+   a row per variant naming what differs. */
+.rate-family { border: 1px solid var(--wc-line); background: var(--wc-card); border-radius: 8px; padding: 0.6rem 0.7rem; }
+.rate-family-selected { border: 2px solid #0f766e; box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.2); }
+.rate-family-airline { font-size: 0.82rem; font-weight: 600; }
+.rate-family-note { margin: 0.25rem 0 0.4rem; }
+.rate-variants { display: grid; gap: 0.3rem; }
+.rate-variant {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0.4rem;
+  align-items: start;
+  padding: 0.35rem 0.4rem;
+  border: 1px solid var(--wc-line);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.8rem;
+}
+.rate-variant:hover { border-color: #cfd3df; }
+.rate-variant-selected { border-color: #0f766e; background: rgba(15, 118, 110, 0.08); }
+.rate-variant-facts { display: grid; gap: 0.05rem; min-width: 0; }
+.rate-variant-service { font-weight: 600; }
+.rate-variant .nowrap { white-space: nowrap; }
+@container (max-width: 520px) {
+  .rate-compare-grid { grid-template-columns: 1fr; }
+  .rate-col-shared { grid-column: auto; }
+  .rate-col-list { max-height: none; overflow: visible; }
+}
+
+/* Per-kg rate under the price, as WebCargo printed it. */
+.rate-choice-perkg { margin: -0.1rem 0 0.25rem; }
+/* "Show N more" inside an airline-and-price family. */
+.variant-toggle {
+  margin-top: 0.35rem;
+  padding: 0.2rem 0.5rem;
+  border: 1px dashed var(--wc-line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wc-accent-deep);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+/* Manual-review email composer and the resolve controls: two quiet sections
+   under a hairline, so replying to the customer and finishing the case read as
+   distinct steps on the one card. */
+.manual-email, .manual-resolve {
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--wc-line);
+}
+.manual-email h3, .manual-resolve h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.manual-email .note-label { display: grid; gap: 0.25rem; margin-bottom: 0.6rem; }
+
+/* Optional notes and the client email preview, just above the decision. */
+.notes-section { margin-top: 1rem; display: grid; gap: 0.6rem; }
+.note-field { display: grid; gap: 0.25rem; }
+.note-label { font-size: 0.82rem; font-weight: 600; }
+.note-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--wc-line);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 0.86rem;
+  resize: vertical;
+}
+.note-count { justify-self: end; }
+.preview-panel { display: grid; gap: 0.4rem; }
+.preview-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.email-preview { border: 1px solid var(--wc-line); border-radius: 8px; padding: 0.6rem 0.75rem; background: #fbfbfd; }
+.email-preview-head { margin: 0 0 0.2rem; color: #4a5675; }
+.email-preview-body {
+  margin: 0.4rem 0 0;
+  white-space: pre-wrap;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  max-height: 26rem;
+  overflow: auto;
+}
+.preview-stale { margin: 0 0 0.4rem; color: #92400e; font-size: 0.8rem; }
+/* The preview turned into a text box: what is typed is what the client gets. */
+.email-edit { display: grid; gap: 0.3rem; margin-top: 0.4rem; }
+.email-edit-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--wc-line);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  resize: vertical;
+  background: #fff;
+}
+.preview-error { color: #b42318; font-size: 0.82rem; }
+/* The decision stays in reach while the columns are scrolled. */
+.approval-card .decision-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  padding: 0.6rem 0;
+  background: var(--wc-card);
+  border-top: 1px solid var(--wc-line);
+}
+
+/* ------------------------------------------------ automation pause */
+
+/* The header indicator while the desk is paused: red, because nothing is being
+   picked up by design and that must not read as a quiet morning. */
+.live-paused { color: #b91c1c; }
+.live-paused .live-dot {
+  background: #dc2626;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.16);
+}
+
+/* The running-state control row: a name, an optional reason, one button. */
+.automation-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 1rem;
+  font-size: 0.82rem;
+  color: #475569;
+}
+.automation-controls .automation-label { font-weight: 600; color: #166534; }
+
+/* The paused / unknown banner: stacked, with the resume controls on their own row. */
+.automation-panel {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.5rem;
+  margin: 0 0 1rem;
+}
+.automation-panel .automation-head { margin: 0; }
+.automation-panel .sub { margin: 0; }
+.automation-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.reason-input {
+  padding: 0.5rem 0.7rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 0.4rem;
+  font: inherit;
+  min-width: 18rem;
+  flex: 1 1 18rem;
+}
+
+/* A request the pause is holding: the waiting note, in the pause's colour. */
+.waiting-paused {
+  background: #fee2e2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+/* The door to the admin console, beside the live indicator. */
+.live .admin-link { margin-left: 0.9rem; color: #5f6b7d; font-weight: 500; }
+
+/* --- the desk totals and their bifurcation --------------------------------- */
+
+.totals-band { margin: 0 0 1.5rem; }
+.count-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.75rem; }
+.count-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.15rem;
+  padding: 0.9rem 1rem;
+  background: var(--wc-card);
+  border: 1px solid var(--wc-line);
+  border-radius: 0.6rem;
+  box-shadow: var(--wc-shadow);
+  /* The tiles are filter buttons; strip the browser button chrome and make
+     the whole tile read and behave as one clickable surface. */
+  width: 100%;
+  font: inherit;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
+}
+.count-tile:hover { border-color: var(--wc-accent); }
+.count-tile:focus-visible { outline: 2px solid var(--wc-accent); outline-offset: 2px; }
+.count-tile-on {
+  border-color: var(--wc-accent);
+  background: var(--wc-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--wc-accent), var(--wc-shadow);
+}
+.count-num {
+  font-size: 1.9rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  color: var(--wc-ink);
+}
+.count-label { font-size: 0.78rem; letter-spacing: 0.04em; color: var(--muted); }
+.count-pending .count-num { color: var(--amber-ink); }
+.count-quoted .count-num { color: var(--success-ink); }
+.count-note { margin: 0.5rem 0 0.9rem; }
+.profile-tags { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.15rem 0 0.35rem; }
+.profile-tag {
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  background: #ece8de;
+  color: var(--muted);
+  border: 1px solid var(--stone);
+}
+.profile-export, .profile-import, .profile-domestic { background: var(--teal-soft); color: var(--teal-ink); border-color: #bcd9d4; }
+.profile-sea, .profile-load { background: var(--amber-soft); color: var(--amber-ink); border-color: var(--amber-border); }
+@media (max-width: 34rem) {
+  .count-tiles { gap: 0.5rem; }
+  .count-tile { padding: 0.7rem; }
+  .count-num { font-size: 1.5rem; }
+}
+
+/* --- Admin: "Handled by" column as an all-mailbox Completed/Pending table --- */
+.facet-hb-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 2.6rem 3.2rem;
+  gap: 0.4rem;
+  align-items: baseline;
+  padding: 0.2rem 0;
+  font-size: 0.85rem;
+}
+.facet-hb-head {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-bottom: 1px solid var(--wc-line);
+  padding-bottom: 0.25rem;
+  margin-bottom: 0.1rem;
+}
+.facet-hb-name { color: var(--text); overflow-wrap: anywhere; text-align: left; }
+.facet-hb-done,
+.facet-hb-pend { text-align: right; font-variant-numeric: tabular-nums; }
+.facet-hb-head .facet-hb-done,
+.facet-hb-head .facet-hb-pend { padding-right: 0.25rem; }
+.facet-hb-done { color: var(--wc-accent); font-weight: 600; }
+.facet-hb-pend { color: var(--muted); }
+/* The two numbers are each a button: strip chrome, keep them right-aligned,
+   underline-on-hover so they read as clickable, highlight the active one. */
+.facet-hb-num {
+  font: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0.05rem 0.25rem;
+  border-radius: 0.25rem;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.facet-hb-num:hover { background: var(--wc-accent-soft); text-decoration: underline; }
+.facet-hb-num:focus-visible { outline: 2px solid var(--wc-accent); outline-offset: 1px; }
+.facet-hb-on { background: var(--wc-accent-soft); color: var(--wc-accent); font-weight: 700; }
+.facet-hb-total {
+  border-top: 1px solid var(--wc-line);
+  margin-top: 0.15rem;
+  padding-top: 0.35rem;
+  font-weight: 700;
+}
+.facet-hb-total .facet-hb-pend { color: var(--text); }
+
+/* The in-progress notice shown when a Pending number is clicked. */
+.hb-pending-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin: 0 0 1.25rem;
+  padding: 0.7rem 1rem;
+  background: var(--wc-accent-soft);
+  border: 1px solid var(--wc-line);
+  border-left: 3px solid var(--wc-accent);
+  border-radius: 0.5rem;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+.hb-pending-text { flex: 1 1 18rem; }
+
+/* --- Active leads the page ------------------------------------------------- */
+
+/* The one panel the desk is for: boxed and headed, with the count and how many
+   of its requests are waiting on a person. The bands below it (History, Past
+   requests) are folds in muted type so the eye lands here first. */
+.active-band {
+  margin: 1.75rem 0 0;
+  padding: 1rem 1.1rem 1.1rem;
+  border: 1px solid var(--wc-accent-soft);
+  border-left: 4px solid var(--wc-accent);
+  border-radius: 0.75rem;
+  background: var(--wc-card);
+  box-shadow: var(--wc-shadow);
+}
+.active-head { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 1rem; }
+.active-head .group-head {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  color: var(--wc-ink);
+}
+.active-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.7rem;
+  height: 1.7rem;
+  padding: 0 0.55rem;
+  border-radius: 999px;
+  background: var(--wc-accent);
+  color: #fff;
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+.active-attention {
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+/* --- Past requests ------------------------------------------------------- */
+
+/* Always open, boxed like Active but in the desk's neutral line rather than
+   its accent: the second panel on the page, never a fold. Results sit under
+   one heading per outcome, each with the count over the whole match. */
+.archive-band {
+  margin: 1.75rem 0 0;
+  padding: 1rem 1.1rem 1.1rem;
+  border: 1px solid var(--wc-line);
+  border-left: 4px solid #8a93a5;
+  border-radius: 0.75rem;
+  background: var(--wc-card);
+  box-shadow: var(--wc-shadow);
+}
+.archive-head {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--wc-ink);
+}
+.archive-count { background: #5f6b7d; }
+.request-search {
+  margin: 0 0 1rem;
+  padding: clamp(1rem, 2.1vw, 1.65rem);
+  border: 1px solid #e5dcf5;
+  border-radius: 1rem;
+  color: var(--wc-ink);
+  background: #f6f2fc;
+  box-shadow: var(--wc-shadow);
+}
+.request-search-label {
+  display: block;
+  margin-bottom: 0.6rem;
+  font-size: 1.1rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+.request-search-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 0.6rem;
+}
+.request-search-controls .archive-search {
+  min-height: 2.8rem;
+  padding-inline: 0.85rem;
+  color: var(--wc-ink);
+  border: 1px solid #d8cbe9;
+  border-radius: 0.6rem;
+}
+.request-search-controls .btn { min-height: 2.8rem; border-radius: 0.6rem; }
+.request-search-controls .btn-secondary {
+  color: var(--wc-accent-deep);
+  background: var(--wc-card);
+  border-color: #d8cbe9;
+}
+.request-search-controls .btn-secondary:hover:not(:disabled) { background: var(--wc-accent-soft); }
+.request-search-controls :focus-visible { outline: 2px solid var(--wc-accent); outline-offset: 3px; }
+.archive-search,
+.archive-select {
+  padding: 0.5rem 0.7rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 0.4rem;
+  font: inherit;
+  background: var(--wc-card);
+  min-width: 0;
+}
+.archive-results { display: grid; gap: 1rem; }
+.archive-select { max-width: 100%; margin-bottom: 0.5rem; }
+.outcome-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.4rem;
+  height: 1.4rem;
+  padding: 0 0.45rem;
+  border-radius: 999px;
+  background: var(--wc-accent-soft);
+  color: var(--wc-accent-deep);
+  font-size: 0.78rem;
+  letter-spacing: 0;
+}
+@media (max-width: 720px) {
+  .request-search-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .request-search-controls .archive-search { grid-column: 1 / -1; }
+  .request-search-controls .btn:only-of-type { grid-column: 1 / -1; }
+}
+
+/* --- the filter bar ------------------------------------------------------ */
+
+/* Five fixed columns of plain rows, the count on the right; the one that is on
+   carries a left accent bar. Nothing is a pill and nothing shouts, so the bar
+   reads the same each time and the eye goes to the numbers. */
+.filter-bar {
+  margin: 0 0 1.5rem;
+  padding: 0.9rem 1.1rem 0.9rem;
+  border: 1px solid var(--wc-line);
+  border-radius: 0.75rem;
+  background: var(--wc-card);
+  box-shadow: var(--wc-shadow);
+}
+.facets {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+  gap: 0.75rem 1.5rem;
+  margin-top: 0.4rem;
+}
+@media (min-width: 1180px) {
+  .facets { grid-template-columns: 0.9fr 0.7fr 0.8fr 1.6fr 1fr; }
+  .facets:has(.facet-group-hb) {
+    grid-template-columns: 0.9fr 0.7fr 0.8fr 1.4fr 1.25fr;
+  }
+}
+.facet-group { min-width: 0; }
+.facet-title {
+  margin: 0 0 0.3rem;
+  padding: 0 0.5rem 0.3rem;
+  border-bottom: 1px solid var(--wc-line);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #8a93a5;
+}
+.facet {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.28rem 0.5rem;
+  border: 0;
+  border-left: 3px solid transparent;
+  border-radius: 0.3rem;
+  background: transparent;
+  color: var(--wc-ink);
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 500;
+  letter-spacing: normal;
+  text-transform: none;
+  text-align: left;
+  cursor: pointer;
+}
+.facet:hover { background: #f3f4f8; }
+.facet-on {
+  background: var(--wc-accent-soft);
+  border-left-color: var(--wc-accent);
+  color: var(--wc-accent-deep);
+  font-weight: 700;
+}
+.facet-zero { color: #9aa3b2; }
+.facet-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.facet-count { flex: none; font-variant-numeric: tabular-nums; font-weight: 600; color: #4b5563; }
+.facet-on .facet-count { color: var(--wc-accent-deep); }
+.facet-zero .facet-count { color: #b7bec9; font-weight: 500; }
+
+/* --- fixed skeleton: the pending groups ----------------------------------- */
+
+.pending-group { margin: 0 0 1rem; }
+.pending-sub-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 0.6rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--wc-line);
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #4b5563;
+}
+.pending-empty .pending-sub-head { color: #8a93a5; border-bottom-style: dashed; }
+.pending-empty .outcome-count { background: #eef0f4; color: #8a93a5; }
+@media (max-width: 720px) {
+  .count-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* --- use the width: on a desktop the desk is two columns ------------------ */
+
+/* Pending (the operator's work) on the left, Completed on the right, the
+   totals and the filter bar across both. One column again below 1180px, so a
+   laptop or a phone reads top to bottom as before. */
+@media (min-width: 1180px) {
+  #dashboard-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 1.5rem;
+    align-items: start;
+  }
+  #dashboard-list > * { grid-column: 1 / -1; min-width: 0; }
+  #dashboard-list > .active-band { grid-column: 1; }
+  #dashboard-list > .archive-band { grid-column: 2; margin-top: 1.75rem; }
+}
+
+/* --- facets folded, the outcome line, the pager ---------------------------- */
+
+.facet-more {
+  display: block;
+  margin: 0.1rem 0 0;
+  padding: 0.2rem 0.5rem 0.2rem calc(0.5rem + 3px);
+  border: 0;
+  background: transparent;
+  color: #8a93a5;
+  font: inherit;
+  font-size: 0.8rem;
+  letter-spacing: normal;
+  text-transform: none;
+  text-align: left;
+  cursor: pointer;
+}
+.facet-more:hover { color: var(--wc-accent-deep); }
+.outcome-summary { display: flex; flex-wrap: wrap; gap: 0.3rem 1.2rem; margin: 0 0 0.9rem; }
+.outcome-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.15rem 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: #4b5563;
+  font: inherit;
+  font-size: 0.88rem;
+  font-weight: 500;
+  letter-spacing: normal;
+  text-transform: none;
+  cursor: pointer;
+}
+.outcome-link:hover { color: var(--wc-accent-deep); }
+.outcome-on { color: var(--wc-accent-deep); border-bottom-color: var(--wc-accent); font-weight: 700; }
+.pager { display: flex; align-items: center; justify-content: space-between; gap: 0.8rem; margin-top: 1rem; }
+.pager-status { font-variant-numeric: tabular-nums; }
+
+/* --- a little colour per section, all of it quiet ---------------------------- */
+
+/* Tiles: a wash in the tile's own meaning (amber = waiting, green = sent). */
+.count-received { background: #f4f6fb; border-color: #e3e8f2; }
+.count-pending { background: #fff8e8; border-color: #f6e7c3; }
+.count-quoted { background: #eef8f1; border-color: #d3ecdb; }
+.count-closed { background: #f6f6f8; border-color: #e6e6ec; }
+
+/* The bar: the faintest lavender, so it reads as controls, not content. */
+.filter-bar { background: #fbfaff; border-color: #ebe6f9; }
+.facet-title { color: #8b84a8; border-bottom-color: #ebe6f9; }
+
+/* Pending: the accent it already has, plus one colour per group — amber for
+   the operator's own list, blue for the client, slate for the desk. */
+.active-band { background: #fdfcff; }
+.pending-sub-head { border-left: 3px solid #cbd5e1; padding-left: 0.5rem; }
+.pending-you .pending-sub-head { border-left-color: #f59e0b; color: #92400e; }
+.pending-client .pending-sub-head { border-left-color: #60a5fa; color: #1e40af; }
+.pending-desk .pending-sub-head { border-left-color: #94a3b8; color: #475569; }
+.pending-you .outcome-count { background: #fef3c7; color: #92400e; }
+.pending-client .outcome-count { background: #dbeafe; color: #1e40af; }
+.pending-empty .pending-sub-head { color: #8a93a5; border-left-color: #e2e8f0; }
+
+/* Completed: a cool slate-teal edge against Pending's violet, and the outcome
+   line tinted by what each outcome means. */
+.archive-band { background: #fbfdfe; border-left-color: #6b9bb0; }
+.archive-count { background: #6b9bb0; }
+.outcome-quotation_sent .outcome-count, .outcome-accepted .outcome-count { background: #e3f2e8; color: #1d6b3a; }
+.outcome-manual_review .outcome-count { background: #fef3c7; color: #92400e; }
+.outcome-declined .outcome-count, .outcome-client_declined .outcome-count, .outcome-failed .outcome-count { background: #fbe9ea; color: #9f2a2a; }
+.outcome-no_rates .outcome-count { background: #e8edf2; color: #475569; }
+.outcome-in_progress .outcome-count { background: var(--wc-accent-soft); color: var(--wc-accent-deep); }
+
+/* While Completed is answering, what is shown is the previous answer. */
+.is-updating .request-list,
+.is-updating .pager,
+.is-updating .outcome-summary { opacity: 0.45; transition: opacity 0.2s; }
+.archive-updating { margin: 0 0 0.6rem; }
+
+.completed-reply p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow-y: auto; }
+
+/* Compact maintenance status above the dashboard and request detail. */
+body[data-maintenance="true"] .container { padding-top: 1.25rem; }
+.maintenance-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.65rem;
+}
+.maintenance-banner strong { font-weight: 700; }
+.maintenance-banner span { font-weight: 400; }
+.maintenance-warning { flex-basis: 100%; }
+
+@media (max-width: 480px) {
+  .topbar { flex-wrap: wrap; row-gap: 0.65rem; }
+  .live { flex-wrap: wrap; }
+}

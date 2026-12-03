@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+# Translog dashboard ("translog-web" on Railway).
+#
+# Mirrors the Render service: `pip install '.[api]'` then
+# `python -m translog_quote.interface.web --live`. The entrypoint stands in for
+# Render's Secret Files: it materialises the account configs and OAuth tokens
+# from ONE Railway variable into /etc/secrets, stages the account-*.json files
+# into TRANSLOG_GMAIL__ACCOUNTS_DIR exactly like render.yaml's startCommand, and
+# only then drops to an unprivileged user and starts the server.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    # Railway routes to the container's external interface; the server binds
+    # loopback unless told otherwise (and then refuses --live without a token).
+    HOST=0.0.0.0
+
+# Unprivileged runtime user. /etc/secrets is where the entrypoint writes the
+# decoded secret files (same path Render mounts them at, so the committed
+# account templates' token paths work unchanged). /var/lib/translog is the
+# volume mount: the accounts-config staging dir and the state dir live there.
+RUN useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin translog \
+    && mkdir -p /etc/secrets /var/lib/translog \
+    && chown translog:translog /etc/secrets /var/lib/translog \
+    && chmod 700 /etc/secrets
+
+WORKDIR /app
+COPY pyproject.toml README.md deploy/railway/constraints.txt ./
+COPY src ./src
+# The api extra brings redis/rq for enqueueing and polling rate searches; a
+# plain `pip install .` would break enqueue at runtime (see the operator doc).
+# constraints.txt pins rq/redis to the versions the worker image runs, so the
+# two ends of the queue cannot drift apart on a rebuild.
+# Retried as a whole, like the worker's: pip's own retries do not cover a
+# download that arrives cut short (see Dockerfile.worker). Bounded: three
+# attempts, then the build fails as before.
+ENV PIP_RETRIES=10 \
+    PIP_DEFAULT_TIMEOUT=60
+RUN for attempt in 1 2 3; do \
+        pip install -c constraints.txt '.[api]' && exit 0; \
+        echo "pip install failed (attempt ${attempt} of 3); retrying in 15s" >&2; \
+        sleep 15; \
+    done; \
+    echo "pip install failed 3 times; giving up" >&2; \
+    exit 1
+
+COPY deploy/railway/web-entrypoint.sh /usr/local/bin/translog-web-entrypoint
+RUN chmod 755 /usr/local/bin/translog-web-entrypoint
+
+# Railway supplies PORT; the server reads it. EXPOSE is documentation only.
+EXPOSE 8765
+ENTRYPOINT ["translog-web-entrypoint"]
+CMD ["python", "-m", "translog_quote.interface.web", "--live"]

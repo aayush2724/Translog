@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Translog Express — Admin console</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">TE</span>
+      <span class="brand-text">
+        <span class="brand-name">Translog Express</span>
+        <span class="brand-sub">Admin console</span>
+      </span>
+    </div>
+    <nav class="admin-nav">
+      <a href="/">Quotation desk</a>
+      <button id="admin-logout" class="btn btn-secondary" type="button">Sign out</button>
+    </nav>
+  </header>
+
+  <main class="container admin">
+    <!-- maintenance-notice -->
+    <p id="admin-error" class="banner banner-amber" role="alert" aria-live="assertive" hidden></p>
+    <p id="admin-notice" class="banner banner-green" role="status" aria-live="polite" hidden></p>
+
+    <section class="admin-intro">
+      <h1>Access control</h1>
+      <p>Change the secret that opens this console. The change needs the current admin secret and
+         your name for the record.</p>
+    </section>
+
+    <div class="admin-grid">
+      <section class="admin-card" aria-labelledby="admin-secret-title">
+        <h2 id="admin-secret-title">Admin console secret</h2>
+        <p class="card-lead">Opens this console only. Changing it renews your own session under the
+           new secret; anyone else signed in here is signed out.</p>
+        <p id="admin-secret-status" class="secret-status"></p>
+        <form id="admin-secret-form" class="admin-form" novalidate>
+          <label>Current admin secret
+            <input name="current" type="password" autocomplete="current-password" required>
+          </label>
+          <label>New admin secret
+            <input name="new" type="password" autocomplete="new-password" minlength="20" required>
+            <span class="hint">At least 20 characters. It must differ from the secrets in use.</span>
+          </label>
+          <label>Confirm new admin secret
+            <input name="confirm" type="password" autocomplete="new-password" minlength="20" required>
+          </label>
+          <label>Your name, for the record
+            <input name="by" type="text" autocomplete="name" required>
+          </label>
+          <button class="btn btn-primary" type="submit">Change admin secret</button>
+        </form>
+      </section>
+    </div>
+
+    <section id="mailbox-section" class="admin-card mailbox-card" aria-labelledby="mailbox-title" hidden>
+      <h2 id="mailbox-title">Employee mailboxes</h2>
+      <p class="card-lead">Connect a Gmail mailbox without touching the server: create a one-time link
+         for a slot, send it to the employee, and they sign in with Google on their own device.
+         Nothing is shown to you except the link, once.</p>
+      <p class="hint">While Translog’s Google app is in Testing mode, add the employee’s address as a
+         Test user in Google Cloud first, or Google will refuse the sign-in.</p>
+      <label class="mailbox-by">Your name, for the record
+        <input id="mailbox-by" name="by" type="text" autocomplete="name" required>
+      </label>
+      <div id="mailbox-link" class="mailbox-link" hidden>
+        <p class="mailbox-link-title">One-time link for <strong id="mailbox-link-slot"></strong> — shown only now</p>
+        <input id="mailbox-link-value" type="text" readonly aria-label="One-time connection link">
+        <button id="mailbox-link-copy" class="btn" type="button">Copy link</button>
+        <button id="mailbox-link-hide" class="btn" type="button">Hide link</button>
+        <p class="hint" id="mailbox-link-expiry"></p>
+      </div>
+      <ul id="mailbox-list" class="mailbox-list"></ul>
+    </section>
+
+    <section id="roster-section" class="admin-card" aria-labelledby="roster-title">
+      <h2 id="roster-title">Operator access</h2>
+      <p class="card-lead">Who can sign in to the quotation desk and which mailbox they see. Static entries come from Railway environment variables; dynamic entries are added here. Adding an operator only grants permission to sign up — they still choose their own password at <code>/signup</code>.</p>
+      <table class="handlers-table">
+        <thead><tr><th>Email</th><th>Mailbox slot</th><th>Source</th><th>Password</th></tr></thead>
+        <tbody id="roster-body"></tbody>
+      </table>
+      <p id="roster-empty" hidden>No operators configured.</p>
+      <h3 style="margin-top:1.5rem">Add an operator</h3>
+      <form id="roster-add-form" class="admin-form" novalidate>
+        <label>Operator email
+          <input name="email" type="email" autocomplete="off" required placeholder="operator@example.com">
+        </label>
+        <label>Your name, for the record
+          <input name="by" type="text" autocomplete="name" required>
+        </label>
+        <button class="btn btn-primary" type="submit">Add operator</button>
+      </form>
+    </section>
+
+    <section class="admin-card" aria-labelledby="handlers-title">
+      <h2 id="handlers-title">Who handled what</h2>
+      <p class="card-lead">Every enquiry on the desk and the last operator to act on it. Visible here only.</p>
+      <div id="handler-pills" class="handler-pills" role="group" aria-label="Filter by handler"></div>
+      <table id="handlers-table" class="handlers-table">
+        <thead><tr><th>Request</th><th>Account</th><th>Subject</th><th>Status</th><th>Handled by</th></tr></thead>
+        <tbody id="handlers-body"></tbody>
+      </table>
+      <p id="handlers-empty" hidden>No requests yet.</p>
+    </section>
+
+    <section class="admin-card audit-card" aria-labelledby="audit-title">
+      <h2 id="audit-title">Recent changes</h2>
+      <p class="card-lead">Every change made here, newest first, with who made it. Values are never recorded.</p>
+      <ol id="audit-list" class="audit-list"></ol>
+    </section>
+  </main>
+</body>
+</html>
