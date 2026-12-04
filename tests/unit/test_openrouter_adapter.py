@@ -247,6 +247,16 @@ def test_an_invalid_delivery_type_enum_is_rejected() -> None:
         adapter.extract_shipment("body")
 
 
+@pytest.mark.parametrize(
+    ("wording", "expected"),
+    [(" Airport ", "airport"), ("airport-to-airport", "airport"), ("D2D", "door")],
+)
+def test_documented_delivery_wording_is_canonicalized(wording: str, expected: str) -> None:
+    payload = {"delivery_type": {"status": "stated", "value": wording}}
+    adapter, _ = adapter_for(envelope(json.dumps(payload)))
+    assert adapter.extract_shipment("body").delivery_type.value == expected
+
+
 def test_an_impossible_weight_becomes_an_invalid_field() -> None:
     """A stated -500 kg is understood and correctable — it is marked INVALID (so
     it drives a clarification) rather than failing the contract and handing the

@@ -562,6 +562,16 @@ class DemoSettings(BaseModel):
     separately during a cutover.
     """
 
+    unsent_reply_recovery: str = Field(
+        default="", pattern=r"^(?:[a-z0-9][a-z0-9_.-]*:[0-9a-f]{64}|all)?$"
+    )
+    """Enable verified replies to unsent drafts in Redis operations mode.
+
+    Empty leaves the historic defer behavior in place. A slot and SHA-256 of
+    one RFC Message-ID allow an attended recovery without draining the backlog.
+    Set to `all` only after reviewing the waiting replies.
+    """
+
     fixtures_dir: Path = Path("fixtures/scenarios")
     """Full end-to-end demo bundles (Phase 8): emails, cached model responses
     and rate sets, grouped per S1-S4 business scenario."""

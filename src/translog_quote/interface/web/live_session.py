@@ -36,6 +36,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from translog_quote import bootstrap
@@ -628,13 +629,7 @@ class LiveSession:
     # ------------------------------------------------------------- actions --
 
     def poll(self) -> None:
-        """Read the mailbox and process whatever is new. Sends nothing.
-
-        Stops at a held clarification rather than pushing past it: the
-        transition table permits no way out of NEEDS_INFO except
-        CLARIFICATION_SENT, so a reply cannot be processed until the question
-        it answers has actually gone out — and only a person can send it.
-        """
+        """Read the mailbox and apply eligible inbound messages."""
         # The desk-wide pause, read from shared state before anything else so
         # every web instance and the worker agree. Paused — or unreadable,
         # which holds the same way — means this poll reads no mail, routes
@@ -713,7 +708,10 @@ class LiveSession:
                 # exactly what blocks the reply behind it, so a map captured before
                 # the loop would still be empty when it mattered.
                 blocking = self._blocked_request_for(email, self._ids_awaiting_clarification())
-                if blocking is not None:
+                unsent_reply_to = (
+                    blocking if blocking and self._can_apply_unsent_reply(email, blocking) else None
+                )
+                if blocking is not None and unsent_reply_to is None:
                     # Deferred without extracting. The costly version of this is
                     # letting it through and catching the refusal below: the
                     # clarification loop calls the model *before* it checks the
@@ -733,7 +731,10 @@ class LiveSession:
                     # the provider side. Unrecorded, so the watermark still holds.
                     continue
                 try:
-                    self._route(email)
+                    if unsent_reply_to is None:
+                        self._route(email)
+                    else:
+                        self._route(email, unsent_reply_to=unsent_reply_to)
                 except ExtractionUnavailable as exc:
                     # The model could not be called for *this* message. It is left
                     # unrecorded — not consumed, not a request — so the watermark
@@ -747,20 +748,10 @@ class LiveSession:
                     # of this poll still runs.
                     self._hold_after_outbound_failure(email, exc)
                 except IllegalTransition:
-                    # This message belongs to a request that is holding a
-                    # clarification draft. The table permits no way out of
-                    # NEEDS_INFO except CLARIFICATION_SENT, so it cannot be
-                    # processed until a person sends that clarification.
-                    #
-                    # Skipped rather than fatal, and skipped *individually*: this
-                    # guard used to stop the whole loop, which meant one ordinary
-                    # inbox message holding a draft blocked every other message
-                    # behind it. Requests are independent, so the block is too.
-                    #
-                    # Nothing is recorded for it, so the next poll — after the
-                    # clarification has gone out — picks it up normally.
+                    # A draft or uncertain association still holds this message.
+                    # Leave it unrecorded and continue with unrelated requests.
                     self.blocked_messages += 1
-                    _log.info("Message deferred: its request is awaiting a clarification send")
+                    _log.info("Message deferred: clarification reply could not be applied")
                 else:
                     self._routed.add(email.message_id)
                     self._deferred_replies.pop(email.message_id, None)
@@ -1934,6 +1925,11 @@ class LiveSession:
         return self._settings.gmail.test_address or None
 
     @property
+    def webcargo_mode(self) -> WebCargoMode:
+        """The configured provider mode, without exposing connection settings."""
+        return self._settings.webcargo.mode
+
+    @property
     def general_cargo_label(self) -> str:
         """The configured General Cargo label, so the hold card can tell when the
         operator is about to pick it for cargo the client declared dangerous."""
@@ -2200,8 +2196,28 @@ class LiveSession:
         commit = bootstrap.commit_thread if thread_only else bootstrap.commit_request
         commit(self._working, self._durable, request_id)
 
-    def _route(self, email: RawEmail) -> None:
-        routed = self._router.route(email)
+    def _can_apply_unsent_reply(self, email: RawEmail, request_id: str) -> bool:
+        account = self.account
+        if account is None or account.credential_source != "hosted" or not self.operations_mode:
+            return False
+        slot = account.account_id
+        if not request_id.startswith(f"{slot}:"):
+            return False
+        selected = self._settings.demo.unsent_reply_recovery
+        message_digest = sha256(email.message_id.encode()).hexdigest()
+        if selected not in ("all", f"{slot}:{message_digest}"):
+            return False
+        request = self.requests[request_id]
+        return (
+            request_id in self._draft_snapshots
+            and not request.clarification_delivery_uncertain
+            and email.from_address.strip().casefold() == request.client_address.strip().casefold()
+            and callable(getattr(self._durable, "apply_unsent_reply", None))
+            and not self._durable.draft_claimed(request_id)
+        )
+
+    def _route(self, email: RawEmail, *, unsent_reply_to: str | None = None) -> None:
+        routed = self._router.route(email, unsent_reply_to=unsent_reply_to)
         preference_changed = False
         if (
             routed.outcome is not None
@@ -2267,7 +2283,9 @@ class LiveSession:
         self.requests[routed.request_id] = request
         self._note_rate_preference(request, email)
 
-        if request.awaiting_clarification_approval:
+        if unsent_reply_to is not None:
+            self._persist_ingested(email, partial(self._persist_unsent_reply, request))
+        elif request.awaiting_clarification_approval:
             self._persist_draft(request, checkpoint_at=self._checkpoint_time(email))
         else:
             self._persist_ingested(
@@ -2279,6 +2297,34 @@ class LiveSession:
                     include=True,
                 ),
             )
+
+    def _persist_unsent_reply(self, request: LiveRequest) -> None:
+        request_id = request.request_id
+        previous = self._draft_snapshots[request_id]
+        stored = self._working.get_request(request_id)
+        thread = next(t for t in self._working.all_threads() if t.request_id == request_id)
+        assert stored is not None
+        replacement = None
+        if request.awaiting_clarification_approval:
+            draft, round_number = self._router.draft_envelope(request_id)
+            replacement = previous.model_copy(
+                update={
+                    "request": stored,
+                    "thread": thread,
+                    "draft": draft,
+                    "round_number": round_number,
+                }
+            )
+        apply = getattr(self._durable, "apply_unsent_reply", None)
+        assert callable(apply)
+        if not apply(previous, replacement, stored, thread):
+            # Leave this write pending. A stale or claimed draft cannot advance
+            # the watermark or reach pricing while this poll checkpoint fails.
+            raise LiveSequenceError("The unsent draft changed before its reply could be saved.")
+        if replacement is None:
+            self._draft_snapshots.pop(request_id)
+        else:
+            self._draft_snapshots[request_id] = replacement
 
     def _note_rate_preference(self, request: LiveRequest, email: RawEmail) -> None:
         """Read the client's speed-or-price wording from this message and keep it.
@@ -3353,6 +3399,7 @@ class LiveSession:
         self._drafts_to_save.discard(request_id)
 
     def _claim_draft(self, request: LiveRequest) -> None:
+        self._flush_intake_writes()
         request_id = request.request_id
         if request_id in self._drafts_to_save:
             self._save_draft(request_id)

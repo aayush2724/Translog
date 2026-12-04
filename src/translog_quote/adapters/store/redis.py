@@ -151,6 +151,50 @@ class RedisStore:
             self._drafts_key, snapshot.request.request_id, snapshot.model_dump_json()
         )
 
+    def apply_unsent_reply(
+        self,
+        previous: DraftSnapshot,
+        replacement: DraftSnapshot | None,
+        request: QuotationRequest,
+        thread: Thread,
+    ) -> bool:
+        """Replace an unclaimed draft or commit its completed request and thread."""
+        applied = self._client.eval(
+            """
+            local current = redis.call('HGET', KEYS[1], ARGV[1])
+            if current ~= ARGV[2] then
+                if ARGV[3] ~= '' and current == ARGV[3] then return 1 end
+                if ARGV[3] == '' and not current
+                    and redis.call('HGET', KEYS[3], ARGV[1]) == ARGV[4]
+                    and redis.call('HGET', KEYS[4], ARGV[1]) == ARGV[5] then return 1 end
+                return 0
+            end
+            if redis.call('HGET', KEYS[2], ARGV[1]) then return 0 end
+            if ARGV[3] ~= '' then
+                redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+            else
+                redis.call('HSET', KEYS[3], ARGV[1], ARGV[4])
+                redis.call('HSET', KEYS[4], ARGV[1], ARGV[5])
+                redis.call('HDEL', KEYS[1], ARGV[1])
+            end
+            return 1
+            """,
+            4,
+            self._drafts_key,
+            self._claims_key,
+            self._requests_key,
+            self._threads_key,
+            request.request_id,
+            previous.model_dump_json(),
+            replacement.model_dump_json() if replacement else "",
+            request.model_dump_json(),
+            thread.model_dump_json(),
+        )
+        if applied and replacement is None:
+            self._requests[request.request_id] = request
+            self._threads[thread.request_id] = thread
+        return bool(applied)
+
     def claim_draft(self, snapshot: DraftSnapshot) -> bool:
         # A stale approval from an overlapping process cannot claim an already
         # completed draft or attach its send to a newer round on the same request.

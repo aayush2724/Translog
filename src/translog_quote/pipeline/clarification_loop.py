@@ -236,7 +236,9 @@ class ClarificationWorkflow:
 
     # ------------------------------------------------------------------ api --
 
-    def handle(self, request_id: str, email: RawEmail) -> TurnOutcome:
+    def handle(
+        self, request_id: str, email: RawEmail, *, unsent_reply: bool = False
+    ) -> TurnOutcome:
         """Process one client message for one request.
 
         The first call for a ``request_id`` starts the shipment; every later
@@ -249,6 +251,9 @@ class ClarificationWorkflow:
         existing = self._store.get_request(request_id)
         record = existing.record if existing else self._blank(request_id)
         state = existing.state if existing else RequestState.RECEIVED
+        held = self._pending.get(request_id) if unsent_reply else None
+        if unsent_reply and (held is None or state is not RequestState.NEEDS_INFO):
+            raise IllegalTransition("The selected request has no unsent clarification draft")
 
         # A thread that has not converged after this many asks will not converge
         # by asking *again* — but the reply in hand might be the one that finally
@@ -262,19 +267,12 @@ class ClarificationWorkflow:
             and self._rounds.get(request_id, 0) >= self._max_rounds
         )
 
-        # A reply is only worth a model call if the request can take it. The
-        # table says which states can: the ones that may move to EXTRACTED. A
-        # request still holding an unsent draft (NEEDS_INFO) will be able to once
-        # a person sends it, so it is refused exactly as `_advance` would refuse
-        # it — `IllegalTransition`, which the caller defers without recording —
-        # but *before* the model is paid rather than after. Every other state
-        # (validated, quoted, closed, with a person) can never take one: such a
-        # reply is acknowledged without extraction and recorded by the caller,
-        # instead of being re-extracted on every poll forever, which is what
-        # drained the OpenRouter key on 2026-09-23.
+        # An unsent draft may accept a verified unsolicited reply. Other
+        # NEEDS_INFO messages defer before extraction. Replies to requests
+        # past clarification are recorded without merging their data.
+        if state is RequestState.NEEDS_INFO and not unsent_reply:
+            raise IllegalTransition("The reply requires verification against its unsent draft")
         if existing is not None and not _accepts_client_reply(state):
-            if state is RequestState.NEEDS_INFO:
-                self._machine.assert_transition(state, RequestState.EXTRACTED)
             return self._reply_not_accepted(request_id, record, state)
 
         # A reply is correlated by its In-Reply-To/References headers alone, and
@@ -323,6 +321,10 @@ class ClarificationWorkflow:
             )
             raise ExtractionUnavailable(str(exc), permanent=permanent) from exc
         except ContractViolation as exc:
+            if unsent_reply:
+                # The previous draft remains usable. A malformed reply
+                # extraction must never consume it or the reply.
+                raise ExtractionUnavailable(_violation_kind(exc), permanent=True) from exc
             # The model's output could not be read into the extraction contract —
             # malformed JSON, or an impossible value the contract rejects (a
             # non-positive weight or piece count, a zero dimension). That is one
@@ -521,6 +523,19 @@ class ClarificationWorkflow:
             )
 
         analysis = identify_unresolved(validation, extraction, merge.conflicts)
+        if held is not None:
+            previous = {item.field: item for item in held.message.unresolved}
+            analysis = analysis.model_copy(
+                update={
+                    "unresolved": tuple(
+                        previous[item.field]
+                        if item.field in previous
+                        and getattr(extraction, item.field.value).status is FieldStatus.NOT_STATED
+                        else item
+                        for item in analysis.unresolved
+                    )
+                }
+            )
 
         # An explicit client denial of a *required* field is the second way a
         # thread has nowhere to go: nothing to ask (they answered) and nothing
@@ -596,7 +611,9 @@ class ClarificationWorkflow:
                 analysis, asked_places = self._with_unresolved_places(
                     request_id, merge.record, analysis
                 )
-                state, clarification = self._decide(request_id, state, email, analysis)
+                state, clarification = self._decide(
+                    request_id, state, email, analysis, revise_unsent=unsent_reply
+                )
 
         # A question asking the client which of two values they gave is correct
         # leaves that field open in the stored record — the same way the location
@@ -629,6 +646,8 @@ class ClarificationWorkflow:
                 client_address=existing.client_address if existing else email.from_address,
             )
         )
+        if unsent_reply and clarification is None:
+            self._pending.pop(request_id, None)
 
         return TurnOutcome(
             request_id=request_id,
@@ -729,6 +748,8 @@ class ClarificationWorkflow:
         state: RequestState,
         email: RawEmail,
         analysis: UnresolvedAnalysis,
+        *,
+        revise_unsent: bool = False,
     ) -> tuple[RequestState, ClarificationMessage | None]:
         if not analysis.needs_clarification:
             # Nothing left unresolved. A client denial of a required field
@@ -753,7 +774,8 @@ class ClarificationWorkflow:
             subject=_reply_subject(email.subject, clarification.subject),
             in_reply_to=email.message_id,
         )
-        self._rounds[request_id] = self._rounds.get(request_id, 0) + 1
+        if not revise_unsent:
+            self._rounds[request_id] = self._rounds.get(request_id, 0) + 1
         self._emit(
             request_id,
             AuditEventType.CLARIFICATION_DRAFTED,

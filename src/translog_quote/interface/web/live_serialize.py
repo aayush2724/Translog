@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from translog_quote import bootstrap
+from translog_quote.config import WebCargoMode
 from translog_quote.domain.goods_type import dangerous_goods_declared
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
@@ -1707,6 +1708,14 @@ def _in_history_window(request: LiveRequest, now: datetime) -> bool:
     return settled is not None and now - settled < HISTORY_RETENTION
 
 
+def _rate_mode(mode: WebCargoMode | None) -> tuple[str | None, str]:
+    if mode is WebCargoMode.BROWSER:
+        return None, "WebCargo browser worker configured"
+    if mode is None:
+        return None, "Rate search unavailable in this view"
+    return SIMULATED_BANNER, f"{SIMULATED_BANNER} — no provider is contacted"
+
+
 def snapshot(
     session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
     *,
@@ -1795,6 +1804,9 @@ def snapshot(
         add_to_desk_counts(counts, request, sea_markers, handled)
     if not show_handler:
         counts["handler"] = {}
+    rate_banner, rate_note = _rate_mode(
+        None if isinstance(session, HistoricalMailbox) else session.webcargo_mode
+    )
     return {
         "counts": counts,
         "demonstration": {
@@ -1812,13 +1824,13 @@ def snapshot(
         },
         "mode": {
             "badge": "LIVE — REAL GMAIL",
-            "banner": SIMULATED_BANNER,
+            "banner": rate_banner,
             "notes": {
                 "inbound": "Real Gmail, read-only credential",
                 "outbound": "Real Gmail, separate send-only credential",
                 "extraction": "Live model call",
                 "validation": "Real — deterministic business rules",
-                "rates": f"{SIMULATED_BANNER} — no provider is contacted",
+                "rates": rate_note,
                 "approval": "Human — explicit, named, no default and no timeout",
             },
             "approver_address": session.approver_address,
@@ -1993,6 +2005,10 @@ def _multi_snapshot(
         (s.last_poll_error for s in _visible_sessions if s.last_poll_error),
         session.last_poll_error,
     )
+    configured_mode = next(
+        (s.webcargo_mode for s in _visible_sessions if not isinstance(s, HistoricalMailbox)), None
+    )
+    rate_banner, rate_note = _rate_mode(configured_mode)
 
     return {
         "counts": counts,
@@ -2007,13 +2023,13 @@ def _multi_snapshot(
         },
         "mode": {
             "badge": "LIVE — REAL GMAIL",
-            "banner": SIMULATED_BANNER,
+            "banner": rate_banner,
             "notes": {
                 "inbound": "Real Gmail, read-only credential",
                 "outbound": "Real Gmail, separate send-only credential",
                 "extraction": "Live model call",
                 "validation": "Real — deterministic business rules",
-                "rates": f"{SIMULATED_BANNER} — no provider is contacted",
+                "rates": rate_note,
                 "approval": "Human — explicit, named, no default and no timeout",
             },
             "approver_address": session.approver_address,

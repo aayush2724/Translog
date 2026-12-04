@@ -88,10 +88,11 @@ TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
             RequestState.MANUAL_REVIEW,
         }
     ),
-    # Two exits, both a named person's: send the draft, or close the request
-    # without sending it (a draft that should not go out — an out-of-scope or
-    # duplicate enquiry — would otherwise hold the request in Active forever).
-    RequestState.NEEDS_INFO: frozenset({RequestState.CLARIFICATION_SENT, RequestState.RESOLVED}),
+    # A verified unsolicited customer reply can reopen extraction while the
+    # clarification remains unsent. Approval and closure still require a person.
+    RequestState.NEEDS_INFO: frozenset(
+        {RequestState.CLARIFICATION_SENT, RequestState.RESOLVED, RequestState.EXTRACTED}
+    ),
     # The one loop in scope. A request may traverse it any number of times while
     # information is still missing.
     RequestState.CLARIFICATION_SENT: frozenset(
