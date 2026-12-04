@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     )
     from translog_quote.pipeline.audit import AuditSink
     from translog_quote.ports import ApprovalPort, ClockPort, EmailSink, StorePort
+    from translog_quote.ports.store import DraftStorePort
 
 
 #: States that mean the gate has already run for a request. Both are the
@@ -102,6 +103,7 @@ class QuotationStage:
         clock: ClockPort,
         approver_address: str,
         store: StorePort | None = None,
+        delivery_store: DraftStorePort | None = None,
         audit: AuditSink | None = None,
         branding: QuotationBranding | None = None,
     ) -> None:
@@ -116,6 +118,7 @@ class QuotationStage:
         self._approval = approval
         self._clock = clock
         self._approver_address = approver_address
+        self._delivery_store = delivery_store
         self._store = store
         self._audit = audit
         self._branding = branding
@@ -150,6 +153,10 @@ class QuotationStage:
         produce the other's text, so the two audiences cannot be crossed by a
         mistaken flag.
         """
+        from translog_quote.pipeline.outbound import DisabledEmailSink
+
+        if isinstance(self._sink, DisabledEmailSink):
+            self._sink.refuse()
         request_id = packet.request_id
 
         # Guard 3, before anything else happens. A request that has already
@@ -172,11 +179,15 @@ class QuotationStage:
 
         # The human's copy. Sent before the gate is opened, because the point
         # of the gate is that a person read this first.
-        self._sink.send(
-            compose_review_request(
-                packet, approver_address=self._approver_address, is_simulated=is_simulated
-            )
+        review = compose_review_request(
+            packet, approver_address=self._approver_address, is_simulated=is_simulated
         )
+        if self._delivery_store is None:
+            self._sink.send(review)
+        else:
+            from translog_quote.pipeline.outbound import deliver_once
+
+            deliver_once(self._sink, self._delivery_store, "review", review)
         self._emit(
             request_id,
             AuditEventType.APPROVAL_REQUESTED,
@@ -243,9 +254,19 @@ class QuotationStage:
                 f"a quotation for {quotation.request_id} was already sent "
                 f"(approved by {already.by}); refusing to send it twice"
             )
-        self._sink.send(
-            quotation_message(quotation, to_address=to_address, in_reply_to=in_reply_to)
-        )
+        message = quotation_message(quotation, to_address=to_address, in_reply_to=in_reply_to)
+        if self._delivery_store is None:
+            self._sink.send(message)
+        else:
+            from translog_quote.pipeline.outbound import deliver_once
+
+            deliver_once(
+                self._sink,
+                self._delivery_store,
+                "quotation",
+                message,
+                operator=quotation.approved.by,
+            )
         self._dispatched[quotation.request_id] = quotation.approved
 
     def _refuse_if_already_settled(self, request_id: str) -> None:

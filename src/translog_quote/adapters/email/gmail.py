@@ -34,7 +34,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from email.utils import parseaddr, parsedate_to_datetime
+from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
@@ -46,6 +46,7 @@ from translog_quote.adapters.extraction.transport import (
     MAX_RETRY_WAIT_SECONDS,
     _parse_retry_after,
 )
+from translog_quote.domain.conversation import HeaderChainCorrelation
 from translog_quote.domain.email import RawEmail
 from translog_quote.errors import (
     ContractViolation,
@@ -56,10 +57,14 @@ from translog_quote.errors import (
 from translog_quote.observability import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Mapping
     from pathlib import Path
 
+    from translog_quote.domain.conversation import Thread
+
 _log = get_logger("adapters.email.gmail")
+
+MAX_TERMINAL_SKIP_RECORDS = 12_000
 
 #: Fixed API endpoints. Constants on purpose: no configuration value, setting,
 #: or message content can redirect a request anywhere else.
@@ -81,6 +86,15 @@ _GMAIL_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 #: operations path. Ids only, so a page is cheap; larger pages mean fewer round
 #: trips draining a backlog.
 _LIST_PAGE_SIZE = 100
+
+#: Maximum recursion depth for epoch-window subdivision.  2^24 seconds ≈ 190
+#: days; well beyond any realistic backlog.  A safety sentinel so a 1-second
+#: dense-timestamp edge case falls through to the dense-page fallback.
+_MAX_SUBDIVISION_DEPTH = 24
+
+#: Maximum ids to collect in the dense-timestamp last-resort path (a window of
+#: ≤1 second that still exceeds _LIST_ID_CAP).  100 pages × _LIST_PAGE_SIZE.
+_DENSE_PAGE_CAP = _LIST_PAGE_SIZE * 100  # 10 000 ids
 
 #: A safety ceiling on how many ids the date-bounded listing will page through
 #: in one poll, so an absurd window (a watermark set far in the past) cannot
@@ -671,6 +685,7 @@ class GmailMessageMetadata:
 
     gmail_id: str
     thread_id: str | None
+    internal_at: datetime | None = None
 
 
 class GmailEmailSource:
@@ -698,6 +713,9 @@ class GmailEmailSource:
         is_internal: Callable[[RawEmail], bool] | None = None,
         sent_by_us: Callable[[], Collection[str]] | None = None,
         seen: Callable[[str], bool] | None = None,
+        get_budget: int | None = None,
+        quarantined_ids: frozenset[str] | None = None,
+        terminal_skips: Mapping[str, tuple[str, datetime | None, datetime]] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if not mailbox_address:
@@ -718,6 +736,12 @@ class GmailEmailSource:
         # spending the per-poll client budget, so an old unresolved draft that
         # pins the watermark cannot indefinitely starve newer mail behind it.
         self._seen = seen
+        self._get_budget: int | None = get_budget
+        # Gmail ids that failed to parse in a previous session, loaded from
+        # the durable quarantine store. Skipped pre-get (like _unparseable)
+        # so they never re-spend the per-poll budget on restart.
+        self._quarantined_ids: frozenset[str] = quarantined_ids or frozenset()
+        self.mailbox_revision: str | None = None
         self._metadata: dict[str, GmailMessageMetadata] = {}
         # Gmail ids whose full message could not be parsed into a RawEmail this
         # session (a ContractViolation from parse_gmail_message — e.g. a message
@@ -729,6 +753,10 @@ class GmailEmailSource:
         # re-quarantine), and a message that stays in the query window is only
         # re-fetched until the watermark clears it.
         self._unparseable: set[str] = set()
+        # internalDate timestamp for each quarantined id, used by _fetch_since
+        # to compute last_quarantine_hold so _advance_watermark can keep the
+        # watermark behind a parse-failed message across service restarts.
+        self._unparseable_timestamps: dict[str, datetime] = {}
         # Gmail id -> the Message-ID its full download carried, remembered only
         # so an already-handled message need not be downloaded again on every
         # poll (each download spends Gmail quota). Purely an optimisation and
@@ -737,11 +765,42 @@ class GmailEmailSource:
         # the full-download path exactly as before. In memory, per source (so
         # per account), never persisted — a restart simply downloads once.
         self._message_id_by_gmail_id: dict[str, str] = {}
+        # Terminal decisions for this source and query. Keep them while Gmail
+        # still lists the id, even if a pending draft holds the replay window.
+        self._skipped_by_gmail_id: dict[str, str] = {}
+        self._examined_at_by_gmail_id: dict[str, datetime] = {}
+        self._skipped_first_seen: dict[str, datetime] = {}
+        for gmail_id, (reason, internal_at, first_seen) in (terminal_skips or {}).items():
+            if reason in {"internal", "outbound", "sent_by_us"}:
+                if len(self._skipped_by_gmail_id) >= MAX_TERMINAL_SKIP_RECORDS:
+                    raise ContractViolation("Persisted terminal Gmail skip state exceeds its cap")
+                self._skipped_by_gmail_id[gmail_id] = reason
+                self._skipped_first_seen[gmail_id] = first_seen
+                if internal_at is not None:
+                    self._examined_at_by_gmail_id[gmail_id] = internal_at
+        self._vanished_until: dict[str, float] = {}
+        self.last_scan_incomplete = False
+        self.last_pages = 0
+        self.last_gets = 0
+        self.last_listed = 0
+        self.last_skips: dict[str, int] = {}
+        self.last_checkpoint_unsafe = False
         # When Gmail last refused this mailbox for quota, reads pause until this
         # monotonic instant rather than retrying every poll. Per source, so one
         # mailbox's hold never pauses another.
         self._monotonic = monotonic
         self._quota_hold_until: float | None = None
+        # Per-poll state: reset at the top of every ``_fetch_since`` call and
+        # read by the caller (``_advance_watermark``) to decide how far to move
+        # the checkpoint.
+        self.last_examined_ceiling: datetime | None = None
+        self.last_budget_exhausted: bool = False
+        # True only when window subdivision itself could not fully drain a
+        # sub-window (1-second dense-timestamp edge case; practically impossible
+        # in real inboxes).  When False after a successful subdivision the outer
+        # _advance_watermark truncation guard does NOT fire — subdivision is the
+        # normal path, not a failure signal.
+        self.last_list_truncated: bool = False
 
     def close(self) -> None:
         """Release the transport's pooled connection, if it has one.
@@ -757,6 +816,89 @@ class GmailEmailSource:
     def provider_metadata(self, message_id: str) -> GmailMessageMetadata | None:
         """Gmail's own ids for a message this source returned, if any."""
         return self._metadata.get(message_id)
+
+    def enquiry_thread(self, message_id: str) -> str | None:
+        metadata = self.provider_metadata(message_id)
+        if metadata and metadata.thread_id:
+            return metadata.thread_id
+        # Restored requests have the original RFC Message-ID but no Gmail ID.
+        if not re.fullmatch(r"<[^<>\s]+>", message_id):
+            return None
+        result = self._transport.get_json(
+            "messages", {"q": f"rfc822msgid:{message_id[1:-1]}", "maxResults": "2"}
+        )
+        matches = result.get("messages", [])
+        if len(matches) != 1 or result.get("nextPageToken"):
+            return None
+        thread_id = matches[0].get("threadId")
+        if not isinstance(thread_id, str) or not _GMAIL_ID.fullmatch(thread_id):
+            return None
+        self._metadata[message_id] = GmailMessageMetadata(_ref_id(matches[0]), thread_id)
+        return thread_id
+
+    def find_sent_reply_in_thread(
+        self,
+        thread_id: str,
+        after_timestamp: float,
+        *,
+        before_timestamp: float | None = None,
+        original: str,
+        client: str,
+        request_id: str,
+        threads: tuple[Thread, ...],
+    ) -> str | None:
+        """Return the newest matched reply text, or None when no reply qualifies."""
+        if not _GMAIL_ID.fullmatch(thread_id):
+            return None
+        try:
+            data = self._transport.get_json(f"threads/{thread_id}", {"format": "metadata"})
+        except _NotFound:
+            return None
+        messages = data.get("messages", [])
+        origin_times = []
+        candidates = []
+        for msg in messages:
+            stamp = msg.get("internalDate", "")
+            if not isinstance(stamp, str) or not stamp.isdecimal():
+                continue
+            headers = _header_map(msg.get("payload", {}))
+            labels = msg.get("labelIds", [])
+            if headers.get("message-id") == original and "SENT" not in labels:
+                origin_times.append(int(stamp))
+            if (
+                "SENT" not in labels
+                or "DRAFT" in labels
+                or "x-translog-request-id" in headers
+                or self._sent_by_us(msg.get("id", ""))
+            ):
+                continue
+            recipients = getaddresses([headers.get("to", ""), headers.get("cc", "")])
+            if client.casefold() not in {addr.casefold() for _, addr in recipients}:
+                continue
+            owner = HeaderChainCorrelation().correlate_headers(
+                headers.get("in-reply-to"), tuple(headers.get("references", "").split()), threads
+            )
+            if owner == request_id:
+                candidates.append((int(stamp), _ref_id(msg)))
+        if len(origin_times) != 1:
+            return None
+        cutoff = max(origin_times[0], after_timestamp * 1000)
+        matches = [
+            (ts, mid)
+            for ts, mid in candidates
+            if ts > cutoff and (before_timestamp is None or ts <= before_timestamp * 1000)
+        ]
+        if not matches:
+            return None
+        _, latest = max(matches)
+        try:
+            full = self._transport.get_json(f"messages/{latest}", {"format": "full"})
+        except _NotFound:
+            return None
+        try:
+            return _extract_body_text(full["payload"])
+        except ContractViolation:
+            return ""  # Confirmed sent mail, e.g. an attachment without a text part.
 
     def fetch_new(self, *, since: datetime | None = None) -> tuple[RawEmail, ...]:
         """Inbound client messages to consider.
@@ -813,124 +955,372 @@ class GmailEmailSource:
         return tuple(emails)
 
     def _fetch_since(self, since: datetime) -> tuple[RawEmail, ...]:
-        """The date-bounded, paginated, oldest-first operations read."""
-        cutoff = since - timedelta(seconds=self._overlap_seconds)
-        epoch = max(0, int(cutoff.timestamp()))
-        query = f"{self._query} after:{epoch}"
+        """The date-bounded, paginated, oldest-first operations read.
 
-        ids = self._list_ids(query)
-        ids.reverse()  # Gmail lists newest-first; drain the oldest first.
-        # Forget ids that have left the window, so the memo stays bounded.
+        Uses epoch-second ``after:``/``before:`` window subdivision to fully
+        drain backlogs exceeding ``_LIST_ID_CAP``, processing oldest-first
+        across sub-windows.  The get budget accumulates across all sub-windows
+        so the per-minute quota ceiling is respected for the whole poll.
+
+        Worst-case quota per poll (N = 50 get budget, 10 k-message backlog):
+          - Subdivision list pages: ~log2(10000/2000)×2×20 ≈ 120 pages × 5
+            units = 600 units
+          - Successful sub-window pages: 10000/100 = 100 pages × 5 = 500 units
+          - Gets: 50 × 60 = 3000 units
+          - Total: ≈ 4100 units << 6000 units/min/user limit
+        """
+        # Reset per-poll state so a mid-drain 403 from a previous aborted poll
+        # never bleeds into this one's advance-watermark decision.
+        self.last_examined_ceiling = None
+        self.last_budget_exhausted = False
+        self.last_list_truncated = False
+        self.last_checkpoint_unsafe = False
+        self.last_scan_incomplete = False
+        self.last_pages = self.last_gets = self.last_listed = 0
+        self.last_skips = {}
+
+        cutoff = since - timedelta(seconds=self._overlap_seconds)
+        # Keep the boundary second even when the configured overlap is zero.
+        after_epoch = max(0, int(cutoff.timestamp()) - 1)
+        # Freeze the search horizon before the first page. New arrivals belong
+        # to the next poll instead of shifting offsets in this listing.
+        before_epoch = int(datetime.now(UTC).timestamp())
+
+        # Exclude two categories of mail at the list stage so they never spend
+        # the get budget: (1) self-addressed mail — FROM the mailbox address TO
+        # itself (e.g. admin/test emails). Mail forwarded BY a Translog operator
+        # to the desk arrives FROM the operator's address, not the desk address,
+        # so this exclusion does not suppress legitimate forwarded enquiries.
+        # (2) approval/review mail identified by its ``[TRANSLOG INTERNAL]``
+        # subject prefix — Gmail does substring matching, so this also catches
+        # ``Re: [TRANSLOG INTERNAL] …`` replies from the approver.  The
+        # post-download ``_is_internal`` check remains as a belt-and-braces
+        # safety net for any mail that slips through (e.g. company-domain mail
+        # without that subject prefix).
+        base_query = f'{self._query} -from:{self._mailbox_address} -subject:"[TRANSLOG INTERNAL]"'
+
+        # Collect all ids for the full window, oldest-first, subdividing
+        # automatically when any sub-window exceeds _LIST_ID_CAP.
+        ids = self._collect_window_ids(base_query, after_epoch, before_epoch=before_epoch)
+
+        # Forget memo entries that have left the window, so the cache stays bounded.
         listed = set(ids)
-        self._message_id_by_gmail_id = {
-            gid: mid for gid, mid in self._message_id_by_gmail_id.items() if gid in listed
-        }
+        self.last_listed = len(listed)
+        if not self.last_list_truncated:
+            expiry = datetime.now(UTC) - timedelta(days=30)
+            retained = {
+                gid
+                for gid in listed
+                if self._skipped_first_seen.get(gid, datetime.max.replace(tzinfo=UTC)) >= expiry
+            }
+            self._message_id_by_gmail_id = {
+                gid: mid for gid, mid in self._message_id_by_gmail_id.items() if gid in listed
+            }
+            self._skipped_by_gmail_id = {
+                gid: reason for gid, reason in self._skipped_by_gmail_id.items() if gid in retained
+            }
+            self._skipped_first_seen = {
+                gid: at for gid, at in self._skipped_first_seen.items() if gid in retained
+            }
+            self._metadata = {
+                mid: meta for mid, meta in self._metadata.items() if meta.gmail_id in listed
+            }
+            self._examined_at_by_gmail_id = {
+                gid: at for gid, at in self._examined_at_by_gmail_id.items() if gid in listed
+            }
+            self._vanished_until = {
+                gid: until for gid, until in self._vanished_until.items() if gid in listed
+            }
 
         emails: list[RawEmail] = []
         for gmail_id in ids:
             if len(emails) >= self._max_results:
-                # The per-poll client budget is spent; the rest waits for the
-                # next poll, by which point the watermark has moved forward.
+                self.last_scan_incomplete = True
                 break
-            self._ingest(gmail_id, emails, skip_seen=True)
+            if self._get_budget is not None and self.last_gets >= self._get_budget:
+                self.last_budget_exhausted = True
+                self.last_scan_incomplete = True
+                break
+            if self._ingest(gmail_id, emails, skip_seen=True):
+                self.last_gets += 1
         return tuple(emails)
 
-    def _list_ids(self, query: str) -> list[str]:
-        """All message ids the query matches, paged to the end (ids only),
-        bounded by ``_LIST_ID_CAP``. Newest-first, as Gmail returns them."""
-        ids: list[str] = []
+    def _list_ids(self, query: str) -> tuple[list[str], bool]:
+        return self._list_pages(query, _LIST_ID_CAP)
+
+    def _list_pages(self, query: str, cap: int) -> tuple[list[str], bool]:
+        """Follow the provider's tokens, including empty pages, within a fixed window."""
+        ids: dict[str, None] = {}
+        tokens: set[str] = set()
         page_token: str | None = None
-        while len(ids) < _LIST_ID_CAP:
+        page_cap = max(64, 4 * ((cap + _LIST_PAGE_SIZE - 1) // _LIST_PAGE_SIZE))
+        for _ in range(page_cap):
             params = {"q": query, "maxResults": str(_LIST_PAGE_SIZE)}
             if page_token:
                 params["pageToken"] = page_token
+            self.last_pages += 1
             listing = self._transport.get_json("messages", params)
-            refs = listing.get("messages")
-            if refs is None:
-                break  # an empty slice lists no "messages" key at all
+            refs = listing.get("messages", [])
             if not isinstance(refs, list):
                 raise ContractViolation("Gmail messages.list response is malformed")
-            ids.extend(_ref_id(ref) for ref in refs)
+            ids.update(dict.fromkeys(_ref_id(ref) for ref in refs))
             token = listing.get("nextPageToken")
-            if not isinstance(token, str) or not token:
-                break
+            if token is None or token == "":
+                return list(ids), False
+            if not isinstance(token, str) or token in tokens:
+                raise ContractViolation(
+                    "Gmail messages.list returned an invalid or repeated page token"
+                )
+            if len(ids) >= cap:
+                return list(ids), True
+            tokens.add(token)
             page_token = token
+        return list(ids), True
+
+    def _collect_window_ids(
+        self,
+        base_query: str,
+        after_epoch: int,
+        *,
+        before_epoch: int,
+        depth: int = 0,
+        _parent_count: int | None = None,
+    ) -> list[str]:
+        """Collect Gmail ids for [after_epoch, before_epoch), oldest-first.
+
+        Subdivides the window recursively when ``_list_ids`` returns truncated,
+        so a backlog of any size can be fully drained across sub-windows within
+        a single poll.  ``self.last_list_truncated`` is set True only when a
+        1-second-wide dense window still exceeds ``_DENSE_PAGE_CAP`` — the
+        practically-impossible case of thousands of messages in one second.
+
+        Adjacent sub-windows overlap by 1 second at the split point; the
+        existing ``_message_id_by_gmail_id``/``_unparseable`` dedup absorbs
+        any duplicate from that boundary.
+
+        Progress guard: if ``before:`` filtering is not honoured (child returns
+        as many items as the parent), bail immediately to the dense fallback
+        rather than recursing to depth 24, which would re-create the quota
+        burst being fixed.
+        """
+        query = f"{base_query} after:{after_epoch} before:{before_epoch}"
+        ids, truncated = self._list_ids(query)
+
+        if not truncated:
+            ids.reverse()  # Gmail returns newest-first; we want oldest-first.
+            return ids
+
+        window_width = before_epoch - after_epoch
+        # Bail to dense fallback when:
+        #  - window is ≤1 second (can't split further), or
+        #  - depth limit reached, or
+        #  - child count >= parent count (before: not honoured → no progress).
+        no_progress = _parent_count is not None and len(ids) >= _parent_count
+        if window_width <= 1 or depth >= _MAX_SUBDIVISION_DEPTH or no_progress:
+            # Dense-timestamp fallback: page beyond _LIST_ID_CAP, still
+            # newest-first; mark truncated only if the extended cap is also hit.
+            all_ids = self._list_ids_dense(base_query, after_epoch, before_epoch)
+            all_ids.reverse()
+            return all_ids
+
+        mid_epoch = after_epoch + window_width // 2
+        child_count = len(ids)  # pass to children to detect before: being ignored
+        # 1-second overlap at the boundary: older half covers up to mid_epoch
+        # (inclusive) and newer half starts at mid_epoch (inclusive), so a
+        # message whose internalDate lands exactly on the boundary appears in
+        # both halves and the dedup below removes the duplicate.
+        older = self._collect_window_ids(
+            base_query,
+            after_epoch,
+            before_epoch=mid_epoch + 1,
+            depth=depth + 1,
+            _parent_count=child_count,
+        )
+        older_set = set(older)
+        newer = self._collect_window_ids(
+            base_query,
+            mid_epoch,
+            before_epoch=before_epoch,
+            depth=depth + 1,
+            _parent_count=child_count,
+        )
+        return older + [gid for gid in newer if gid not in older_set]
+
+    def _list_ids_dense(self, base_query: str, after_epoch: int, before_epoch: int) -> list[str]:
+        """Page through ALL ids in a dense ≤1-second window, up to ``_DENSE_PAGE_CAP``.
+
+        Returns newest-first, like ``_list_ids``.  Used only when binary
+        subdivision cannot narrow the window further — a genuinely degenerate
+        edge case in real inboxes.
+        """
+        query = f"{base_query} after:{after_epoch} before:{before_epoch}"
+        ids, incomplete = self._list_pages(query, _DENSE_PAGE_CAP)
+        self.last_list_truncated |= incomplete
         return ids
 
-    def _ingest(self, gmail_id: str, emails: list[RawEmail], *, skip_seen: bool = False) -> None:
-        """Fully fetch one listed id and append it to ``emails`` if it is a
-        client message. Skips (without spending the budget) deleted, own
-        outbound, self-sent, and internal/approver mail — and, when
-        ``skip_seen`` is set, mail already handled (see ``seen``) or already
-        quarantined as unparseable this session (see ``_unparseable``)."""
-        if skip_seen and gmail_id in self._unparseable:
-            # Already found unparseable this session. Skip before re-fetching so
-            # a malformed message that the overlap window keeps re-listing can
-            # neither re-spend the per-poll budget nor re-raise and stall the
-            # poll. Dropped by the same watermark advance that clears it.
-            _log.info("Gmail message %s is quarantined as unparseable; skipped", gmail_id)
-            return
-        if skip_seen and self._seen is not None:
-            known = self._message_id_by_gmail_id.get(gmail_id)
-            if known is not None and self._seen(known):
-                # Downloaded before, and its Message-ID is handled right now —
-                # the same skip the post-download check below would make, minus
-                # the download. Anything less certain falls through to it.
-                _log.info("Gmail message %s was already handled; skipped", gmail_id)
+    def _note_examined(self, at: datetime | None) -> None:
+        if at is not None and (
+            self.last_examined_ceiling is None or at > self.last_examined_ceiling
+        ):
+            self.last_examined_ceiling = at
+
+    def _record_skip(self, gmail_id: str, reason: str, *, remember: bool = False) -> None:
+        self.last_skips[reason] = self.last_skips.get(reason, 0) + 1
+        if remember and reason in {"internal", "outbound", "sent_by_us"}:
+            if gmail_id not in self._skipped_by_gmail_id and len(
+                self._skipped_by_gmail_id
+            ) >= MAX_TERMINAL_SKIP_RECORDS:
+                self.last_checkpoint_unsafe = True
+                self.last_scan_incomplete = True
+                self.last_skips["terminal_skip_capacity"] = (
+                    self.last_skips.get("terminal_skip_capacity", 0) + 1
+                )
                 return
+            self._skipped_by_gmail_id[gmail_id] = reason
+            self._skipped_first_seen.setdefault(gmail_id, datetime.now(UTC))
+
+    @property
+    def terminal_skips(self) -> dict[str, tuple[str, datetime | None, datetime]]:
+        """Mailbox-local terminal classifications suitable for bounded persistence."""
+        return {
+            gmail_id: (
+                reason,
+                self._examined_at_by_gmail_id.get(gmail_id),
+                self._skipped_first_seen[gmail_id],
+            )
+            for gmail_id, reason in self._skipped_by_gmail_id.items()
+            if gmail_id in self._skipped_first_seen
+        }
+
+    def restore_terminal_skips(
+        self,
+        records: Mapping[str, tuple[str, datetime | None, datetime]],
+    ) -> None:
+        """Restore validated records from this mailbox's durable state."""
+        for gmail_id, (reason, internal_at, first_seen) in records.items():
+            if reason not in {"internal", "outbound", "sent_by_us"}:
+                continue
+            self._skipped_by_gmail_id[gmail_id] = reason
+            self._skipped_first_seen[gmail_id] = first_seen
+            if internal_at is not None:
+                self._examined_at_by_gmail_id[gmail_id] = internal_at
+
+    def _ingest(self, gmail_id: str, emails: list[RawEmail], *, skip_seen: bool = False) -> bool:
+        """Append eligible mail and report whether a full Gmail read was used."""
+        if skip_seen:
+            terminal_skip = self._skipped_by_gmail_id.get(gmail_id)
+            if terminal_skip is not None:
+                internal_at = self._examined_at_by_gmail_id.get(gmail_id)
+                self._note_examined(internal_at)
+                if internal_at is None:
+                    self.last_checkpoint_unsafe = True
+                self._record_skip(gmail_id, terminal_skip)
+                return False
+            if gmail_id in self._unparseable or gmail_id in self._quarantined_ids:
+                self._record_skip(gmail_id, "quarantined")
+                return False
+            if self._vanished_until.get(gmail_id, 0.0) > self._monotonic():
+                self.last_checkpoint_unsafe = True
+                self._record_skip(gmail_id, "missing_retry")
+                return False
+            known = self._message_id_by_gmail_id.get(gmail_id)
+            if self._seen is not None and known is not None and self._seen(known):
+                self._note_examined(self._examined_at_by_gmail_id.get(gmail_id))
+                self._record_skip(gmail_id, "already_handled_or_deferred")
+                return False
         try:
             full = self._transport.get_json(f"messages/{gmail_id}", {"format": "full"})
         except _NotFound:
-            # Deleted between list and get. Normal, not an error.
-            _log.info("Gmail message %s vanished between list and get; skipped", gmail_id)
-            return
+            # Deleted between list and get. Normal, not an error. The get was
+            # attempted and counts against the budget; advance ceiling is not
+            # updated because we have no timestamp for a deleted message.
+            self._record_skip(gmail_id, "vanished")
+            if skip_seen:
+                # A listed 404 can be transient. Let the scan proceed while
+                # reserving its checkpoint until the ID disappears or responds.
+                self._vanished_until[gmail_id] = self._monotonic() + 60
+                self.last_checkpoint_unsafe = True
+            return True
+        self._vanished_until.pop(gmail_id, None)
+
+        # Save the ceiling before we potentially advance it from internalDate.
+        # On ContractViolation we roll back to this value: a parse-failed
+        # message's timestamp must not drive the watermark forward (which would
+        # push the message outside the overlap window after restart, losing it).
+        ceiling_before_this_get = self.last_examined_ceiling
+
+        # Update the examined ceiling from Gmail's internalDate so the
+        # watermark can advance past this message when it is legitimately
+        # skipped (is_own_outbound, sent_by_us, internal). NOT updated for
+        # parse failures — see the ContractViolation handler below.
+        internal_ms = full.get("internalDate")
+        internal_ts: datetime | None = None
+        if isinstance(internal_ms, str) and internal_ms.isdecimal():
+            internal_ts = datetime.fromtimestamp(int(internal_ms) / 1000, tz=UTC)
+            self._note_examined(internal_ts)
+            if skip_seen:
+                self._examined_at_by_gmail_id[gmail_id] = internal_ts
+
+        if skip_seen and internal_ts is None:
+            self.last_checkpoint_unsafe = True
 
         if self._is_own_outbound(full):
-            _log.info("Gmail message %s is sent/draft mail; skipped", gmail_id)
-            return
+            self._record_skip(gmail_id, "outbound", remember=skip_seen)
+            return True
 
         if self._sent_by_us(gmail_id):
             # A message this run delivered, arriving in our own inbox because
             # Translog reads and sends from one mailbox. It is our words, not a
             # client's, and reading it back as inbound corrupts its request.
-            _log.info("Gmail message %s was sent by this run; skipped", gmail_id)
-            return
+            self._record_skip(gmail_id, "sent_by_us", remember=skip_seen)
+            return True
 
         try:
             raw = parse_gmail_message(full)
         except ContractViolation as exc:
             # A single malformed message (no readable text part, no parseable
             # From, bad base64, …) must never abort the account poll. Quarantine
-            # its Gmail id, record the failure with that id, and skip it — the
-            # fetch loop continues to newer mail and the watermark advances past
-            # it. Not silently dropped: it is logged and held for the session so
-            # the poll can make progress instead of freezing on it every cycle.
+            # its Gmail id, record the failure with that id, and skip it.
             self._unparseable.add(gmail_id)
+            self._examined_at_by_gmail_id.pop(gmail_id, None)
+            self._record_skip(gmail_id, "quarantined")
+            # Roll back the ceiling: we do not want this message's internalDate
+            # to drive the watermark forward. The timestamp is stored separately
+            # so _advance_watermark can hold the watermark via last_quarantine_hold
+            # even when newer committed messages are in in_scope.
+            if internal_ts is not None:
+                self._unparseable_timestamps[gmail_id] = internal_ts
+            self.last_examined_ceiling = ceiling_before_this_get
             _log.warning(
                 "Gmail message %s could not be parsed and was quarantined for this "
                 "session so it cannot stall the account poll: %s",
                 gmail_id,
                 exc,
             )
-            return
+            return True
         self._message_id_by_gmail_id[gmail_id] = raw.message_id
+        # Gmail partitions the list by internalDate, not the sender's Date
+        # header. The latter may be older or newer than any unexamined message.
         if skip_seen and self._seen is not None and self._seen(raw.message_id):
-            # Already handled this run or durably committed. Skipped so the
-            # oldest-first per-poll budget advances past it to newer mail; the
-            # watermark is held behind unresolved work by the caller, not here.
-            _log.info("Gmail message %s was already handled; skipped", gmail_id)
-            return
+            self._record_skip(gmail_id, "already_handled_or_deferred")
+            return True
         if self._is_internal is not None and self._is_internal(raw):
-            # Approval mail we sent ourselves. Excluded so it never spends the
-            # client fetch budget, on top of the query's own subject exclusion.
-            _log.info("Gmail message %s is internal approval mail; skipped", gmail_id)
-            return
+            self._record_skip(gmail_id, "internal", remember=skip_seen)
+            return True
         thread_id = full.get("threadId")
-        self._metadata[raw.message_id] = GmailMessageMetadata(
-            gmail_id=gmail_id,
-            thread_id=thread_id if isinstance(thread_id, str) else None,
-        )
+        previous = self._metadata.get(raw.message_id)
+        if (
+            previous is None
+            or previous.internal_at is None
+            or (internal_ts is not None and internal_ts < previous.internal_at)
+        ):
+            self._metadata[raw.message_id] = GmailMessageMetadata(
+                gmail_id=gmail_id,
+                thread_id=thread_id if isinstance(thread_id, str) else None,
+                internal_at=internal_ts,
+            )
         emails.append(raw)
+        return True
 
     def _verify_mailbox(self) -> None:
         """Refuse to read anything if the token belongs to another account.
@@ -939,6 +1329,7 @@ class GmailEmailSource:
         structural: even a valid token for the wrong mailbox stops here.
         """
         profile = self._transport.get_json("profile")
+        self.mailbox_revision = profile.get("historyId")
         actual = profile.get("emailAddress")
         if not isinstance(actual, str) or actual.strip().lower() != self._mailbox_address.lower():
             # The authorized account's address is deliberately not echoed.

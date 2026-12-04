@@ -58,7 +58,7 @@ def test_no_rates_beyond_the_horizon_goes_to_a_person_and_emails_nobody(
     assert event.detail["returned"] == 0
 
 
-def test_no_rates_inside_the_horizon_still_notifies_the_client(
+def test_no_rates_inside_the_horizon_routes_to_manual_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session, _, sink, rid = _run(
@@ -67,5 +67,5 @@ def test_no_rates_inside_the_horizon_still_notifies_the_client(
         _extraction(ship_date=ExtractedValue[date].stated(AT_HORIZON)),
     )
 
-    assert session.requests[rid].state is RequestState.CLOSED_NO_RATES
-    assert len(_client_mail(sink)) == 1
+    assert session.requests[rid].state is RequestState.MANUAL_REVIEW
+    assert len(_client_mail(sink)) == 0, "no automatic email; operator handles it"

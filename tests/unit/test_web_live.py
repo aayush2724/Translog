@@ -328,7 +328,7 @@ def test_a_decision_cannot_be_recorded_anonymously(
 
 
 @pytest.mark.parametrize("choice", ["approve", "decline"])
-def test_a_decision_is_not_stuck_after_the_review_email_fails_to_send(
+def test_a_review_send_error_holds_repeated_decisions_before_dispatch(
     after_reply: LiveSession,
     sink: CollectingEmailSink,
     monkeypatch: pytest.MonkeyPatch,
@@ -348,12 +348,15 @@ def test_a_decision_is_not_stuck_after_the_review_email_fails_to_send(
 
     monkeypatch.setattr(sink, "send", send_fails_once)
 
-    with pytest.raises(PermanentFailure, match="invalid_grant"):
+    from translog_quote.pipeline.outbound import DeliveryHeld
+
+    with pytest.raises(DeliveryHeld, match="unconfirmed"):
         after_reply.decide(request_id, choice=choice, by=APPROVER)
 
-    # Not "A decision is already waiting to be applied": the retry goes through.
-    request = after_reply.decide(request_id, choice=choice, by=APPROVER)
-    assert request.quotation_sent is (choice == "approve")
+    with pytest.raises(DeliveryHeld, match="Prior delivery intent"):
+        after_reply.decide(request_id, choice=choice, by=APPROVER)
+    assert calls["n"] == 1
+    assert after_reply._gate.has_decision is False
 
 
 def test_a_failed_client_send_neither_sticks_the_gate_nor_sends_twice(
@@ -373,7 +376,9 @@ def test_a_failed_client_send_neither_sticks_the_gate_nor_sends_twice(
 
     monkeypatch.setattr(sink, "send", client_send_fails)
 
-    with pytest.raises(PermanentFailure, match="invalid_grant"):
+    from translog_quote.pipeline.outbound import DeliveryHeld
+
+    with pytest.raises(DeliveryHeld, match="unconfirmed"):
         after_reply.decide(request_id, choice="approve", by=APPROVER)
     sent_after_failure = len(sink.sent)
 
@@ -636,12 +641,19 @@ def live_server(settings: Settings, sink: CollectingEmailSink) -> Iterator[DemoS
 
 
 def call(
-    server: DemoServer, method: str, path: str, body: dict[str, object] | None = None
+    server: DemoServer,
+    method: str,
+    path: str,
+    body: dict[str, object] | None = None,
+    *,
+    host: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
     try:
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {"Content-Type": "application/json"} if payload else {}
+        if host is not None:
+            headers["Host"] = host
         connection.request(method, path, body=payload, headers=headers)
         response = connection.getresponse()
         raw = response.read()
@@ -1639,28 +1651,21 @@ def test_nothing_is_sent_before_the_click(
 # --- the phantom reply: an enquiry re-ingested is not a client reply -------------
 
 
-def test_re_ingesting_the_same_enquiry_is_not_a_client_reply(
+def test_a_restored_draft_does_not_show_a_phantom_client_reply(
     settings: Settings, sink: CollectingEmailSink
 ) -> None:
-    """The bug this class of test exists for.
-
-    A request awaiting its clarification is deliberately not persisted, so a
-    new session re-ingests the same enquiry and appends a second
-    `email_received` for the very same Message-ID. The timeline identified the
-    reply as "the second email_received", so the screen showed "Client reply
-    received" beneath "Clarification awaiting approval" — two things that
-    cannot both be true, on a request whose client had not replied at all.
-    """
+    """Restart skips the original email, and duplicate legacy audit events are safe."""
     first = session_for(settings, sink)
     first.poll()
 
-    second = session_for(settings, sink)  # a fresh process, same mailbox
+    second = session_for(settings, sink)
     second.poll()
 
     events = [e for e in second.audit.events if e.event.value == "email_received"]
-    assert len(events) == 2, "the same enquiry really is recorded twice"
-    assert len({e.detail["message_id"] for e in events}) == 1, "but it is one message"
+    assert len(events) == 1, "the restored draft must not re-ingest its enquiry"
 
+    # Previous releases did re-ingest this email and recorded its ID again.
+    second.audit.record(events[0])
     rows = {row["key"]: row for row in timeline_of(second)}
     assert rows["reply_received"]["state"] != "done"
     assert rows["reply_received"]["at"] is None
@@ -2652,3 +2657,162 @@ def test_a_completed_request_timeline_ends_with_how_it_ended(after_reply: LiveSe
     assert rows[-1]["state"] == "done"
     assert rows[-1]["at"] == request.settled_at.isoformat()  # type: ignore[union-attr]
     assert all(row["state"] == "done" for row in rows)
+
+
+def test_disabled_outbound_keeps_draft_and_refuses_operator_actions(
+    settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from translog_quote.domain.email import OutboundMessage
+    from translog_quote.errors import PermanentFailure
+    from translog_quote.pipeline.outbound import DisabledEmailSink
+
+    disabled = settings.model_copy(
+        update={"gmail": settings.gmail.model_copy(update={"send_enabled": False})}
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "build_gmail_email_sink",
+        lambda *a, **kw: pytest.fail("disabled mode constructed a real Gmail sink"),
+    )
+    session = LiveSession(
+        disabled, source=StubSource(ENQUIRY), extractor=ScriptedExtractor(ENQUIRY_EXTRACTION)
+    )
+    session.poll()
+    request = next(iter(session.requests.values()))
+    for action in (
+        lambda: session.approve_clarification(request_id=request.request_id, by=APPROVER),
+        lambda: session.decide(request.request_id, choice="approve", by=APPROVER),
+        lambda: session.send_manual_email(request.request_id, by=APPROVER, subject="s", body="b"),
+    ):
+        with pytest.raises(LiveSequenceError, match="Outbound Gmail is disabled"):
+            action()
+    assert request.awaiting_clarification_approval
+    assert request.state is RequestState.NEEDS_INFO
+    restarted = session_for(disabled, sink, emails=(), extractions=())
+    assert restarted.requests[request.request_id].awaiting_clarification_approval
+    assert not JsonFileStore(disabled.demo.state_dir).draft_claimed(request.request_id)
+    enabled_again = session_for(settings, sink, emails=(), extractions=())
+    enabled_again.poll()
+    assert enabled_again.requests[request.request_id].awaiting_clarification_approval
+    assert not sink.sent
+    blocked = DisabledEmailSink()
+    message = OutboundMessage(to_address=CLIENT, subject="test", body_text="test")
+    for send in (blocked.send, blocked.send_once):
+        with pytest.raises(PermanentFailure, match="Outbound Gmail is disabled"):
+            send(message)
+    assert bootstrap.hosted_required_scopes(disabled) == {
+        "https://www.googleapis.com/auth/gmail.readonly"
+    }
+
+
+def test_disabled_desk_prices_and_preserves_quotation(
+    settings: Settings, sink: CollectingEmailSink
+) -> None:
+    disabled = settings.model_copy(
+        update={"gmail": settings.gmail.model_copy(update={"send_enabled": False})}
+    )
+    complete = ENQUIRY_EXTRACTION.model_copy(
+        update={name: getattr(REPLY_EXTRACTION, name) for name in REPLY_EXTRACTION.model_fields_set}
+    )
+    session = session_for(disabled, sink, extractions=(complete,))
+    session.poll()
+    request = next(iter(session.requests.values()))
+    assert request.packet is not None
+    assert request.awaiting_quotation_decision
+    for _ in range(2):
+        with pytest.raises(LiveSequenceError, match="Outbound Gmail is disabled"):
+            session.decide(request.request_id, choice="approve", by=APPROVER)
+    assert request.awaiting_quotation_decision
+    assert request.decision is None
+    assert not sink.sent
+
+
+def test_disabled_startup_and_http_delivery_policy(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from translog_quote.interface.web.live_session import build_live_session
+
+    disabled = settings.model_copy(
+        update={"gmail": settings.gmail.model_copy(update={"send_enabled": False})}
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "build_gmail_email_sink",
+        lambda *a, **kw: pytest.fail("created a send transport"),
+    )
+    monkeypatch.setattr(bootstrap, "build_extractor", lambda _: ScriptedExtractor())
+    session = build_live_session(disabled)
+    instance = DemoServer(("127.0.0.1", 0), disabled, live_session=session)
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert call(instance, "GET", "/api/live/state")[0] == 200
+        for route in ("clarification/approve", "quotation/decide", "manual-review/send-email"):
+            status, result = call(
+                instance,
+                "POST",
+                "/api/live/" + route,
+                {"request_id": "synthetic", "by": APPROVER, "decision": "approve"},
+            )
+            assert status == 409
+            assert "Outbound Gmail is disabled" in str(result["error"])
+    finally:
+        instance.shutdown()
+        instance.server_close()
+        thread.join()
+
+
+def test_read_only_maintenance_serves_reads_but_rejects_workflow_posts(
+    settings: Settings, sink: CollectingEmailSink
+) -> None:
+    maintenance = settings.model_copy(
+        update={"demo": settings.demo.model_copy(update={"maintenance_read_only": True})}
+    )
+    session = session_for(maintenance, sink)
+    instance = DemoServer(
+        ("127.0.0.1", 0), maintenance, live_session=session, poll_interval_seconds=0.01
+    )
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert instance.poller is None
+        assert call(instance, "GET", "/health")[0] == 200
+        assert call(instance, "GET", "/api/live/state")[0] == 200
+
+        # All ingress hosts use the same handler; the gate is checked before
+        # auth, CSRF, approval, draft, or automation state can be touched.
+        for host in ("public.example", "translog-worker.railway.internal"):
+            status, result = call(
+                instance,
+                "POST",
+                "/api/live/clarification/approve",
+                {"request_id": "synthetic", "by": APPROVER},
+                host=host,
+            )
+            assert status == 503
+            assert "maintenance mode" in str(result["error"])
+        assert sink.sent == []
+        assert not session.requests
+    finally:
+        instance.shutdown()
+        instance.server_close()
+        thread.join()
+
+
+def test_read_only_maintenance_blocks_oauth_callback_completion(
+    settings: Settings,
+) -> None:
+    maintenance = settings.model_copy(
+        update={"demo": settings.demo.model_copy(update={"maintenance_read_only": True})}
+    )
+    instance = DemoServer(("127.0.0.1", 0), maintenance)
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, result = call(instance, "GET", "/onboard/callback?code=synthetic&state=synthetic")
+        assert status == 503
+        assert "maintenance mode" in str(result["error"])
+    finally:
+        instance.shutdown()
+        instance.server_close()
+        thread.join()

@@ -93,6 +93,7 @@ function withArchive(fetchStub, options) {
 function makeContext(fetchStub) {
   const byId = {};
   const document = {
+    body: { dataset: {} },
     createElement: (tag) => new Node(tag),
     createTextNode: (text) => {
       const node = new Node("#text");
@@ -128,7 +129,7 @@ function load(fetchStub, options) {
   const source =
     fs.readFileSync(SOURCE, "utf8") +
     "\n;globalThis.__t = { ui, canDecide, sectionClarification, sectionApproval," +
-    " renderDashboard, renderTimeline, render, post, sectionRates, refresh," +
+    " renderDashboard, renderTimeline, render, post, sectionRates, refresh, document," +
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
     " automationPanel, renderLiveIndicator, loadArchive," +
@@ -571,6 +572,11 @@ check("the live indicator is the only status, and it tracks the poll", () => {
      did not. A poll that has started failing must not read as a quiet day. */
   const t = load();
   t.ui.snap = snapshotWith([request({})], { active: true, following: 1 });
+  const checked = t.ui.snap.poll.last_checked_at;
+  t.ui.snap.poll.last_checked_at = null;
+  t.renderDashboard();
+  eq(t.holderFor("live-label").textContent, "Syncing mail", "saved requests can appear before the first poll");
+  t.ui.snap.poll.last_checked_at = checked;
   t.renderDashboard();
 
   eq(t.holderFor("live-label").textContent, "Live", "healthy");
@@ -1156,8 +1162,8 @@ check("B3: the detail hand-over card lists the notes and drops the old assumptio
   eq(noNotes !== null, true, "a restored hand-over still gets its card");
   eq(/not available in this view/.test(noNotes.textContent), true, "and says the reason is not here");
 
-  eq(t.sectionManualReview({ status: { state: "validated" }, manual_review_notes: [] }), null,
-    "no card for a request that was never handed over");
+  eq(t.sectionManualReview({ status: { state: "validated" }, manual_review_notes: [] })
+    .textContent.includes("Mark as resolved"), true, "a validated request can be resolved");
 });
 
 /* The one way out of manual review: a named person marks it resolved. */
@@ -2297,6 +2303,9 @@ check("the Pending band is the boxed panel, with its count and the decisions it 
   eq(Boolean(band), true, "Pending is its own band");
   eq(activeCount(holder), "2", "the count is a pill on the heading");
   eq(/1 waiting on you/.test(band.textContent), true, "the decisions owed are counted");
+  const searchBar = holder.find((n) => n.attrs.role === "search");
+  eq(holder.children.indexOf(searchBar) >= 0 && holder.children.indexOf(searchBar) < holder.children.indexOf(band),
+    true, "request search appears above the list even without counts");
   const archive = holder.find((n) => n.className === "archive-band");
   eq(holder.children.indexOf(archive) > holder.children.indexOf(band), true, "Completed sits below Pending");
 });
@@ -2450,10 +2459,12 @@ checkAsync("opening a past request carries archived=1 on every read and action w
     });
   }, { archive: true });
   t.ui.snap = empty;
-  t.ui.archive.items = [request({ request_id: "R-OLD", archived: true })];
+  t.ui.archive.items = [request({ request_id: "R-OLD", archived: true, final_reply_text: "Booked for Tuesday." })];
   t.ui.archive.groups = [{ key: "in_progress", label: "Still in progress", total: 1 }];
   t.ui.archive.total = 1;
   t.renderDashboard();
+  eq(t.holderFor("dashboard-list").textContent.includes("Final reply to clientBooked for Tuesday."),
+    true, "the completed card shows the sent reply before opening the request");
   const open = t.holderFor("dashboard-list").find((n) => isButton(n) && n.textContent === "Open request");
   open.fire("click");
   eq(t.ui.selected, "R-OLD", "the request is selected");
@@ -2496,12 +2507,18 @@ check("every pending request sits in exactly one of three groups, all three alwa
   eq(/Waiting for new enquiry/.test(empty.textContent), true, "an empty desk keeps the band, with the empty state inside it");
 });
 
-checkAsync("an Enter search does not hold the automatic refresh, and the Completed count follows the search", async () => {
+checkAsync("searching by request reference filters both lists and releases automatic refresh", async () => {
   let total = 5;
-  const t = load((url) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
-    total, offset: 0, limit: 25, groups: [{ key: "quotation_sent", label: "Quotation sent", total }], items: [] }) }),
+  let searchUrl;
+  const t = load((url) => {
+    searchUrl = url;
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      total, offset: 0, limit: 25, groups: [{ key: "quotation_sent", label: "Quotation sent", total }], items: [] }) });
+  },
   { archive: true });
-  t.ui.snap = snapshotWith([request()], { active: true, following: 1 });
+  t.ui.snap = snapshotWith(
+    [request({ request_id: "R-FIND" }), request({ request_id: "R-OTHER" })],
+    { active: true, following: 2 });
   t.ui.snap.counts = totals();
   t.renderDashboard();
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2511,11 +2528,14 @@ checkAsync("an Enter search does not hold the automatic refresh, and the Complet
   search.fire("focus");
   eq(t.ui.editing, true, "typing holds the refresh");
   total = 2;
-  search.fire("input", { target: { value: "x" } });
+  search.fire("input", { target: { value: "r-find" } });
   search.fire("keydown", { key: "Enter" });
   eq(t.ui.editing, false, "Enter releases it: the rebuilt box can never blur");
   await new Promise((resolve) => setTimeout(resolve, 0));
   holder = t.holderFor("dashboard-list");
+  const pending = holder.find((n) => n.className === "active-band");
+  eq(/R-FIND/.test(pending.textContent) && !/R-OTHER/.test(pending.textContent), true, "only the matching request remains");
+  eq(new URLSearchParams(searchUrl.split("?")[1]).get("q"), "r-find", "Completed receives the same search");
   eq(holder.find((n) => n.className === "active-count archive-count").textContent, "2", "the heading follows the new search");
 });
 
@@ -2545,6 +2565,42 @@ check("a request opened from the desk is never marked archived", () => {
   open.fire("click");
   eq(t.ui.selected, "R-LIVE", "selected");
   eq(t.ui.archived, false, "an active request needs no flag");
+});
+
+checkAsync("maintenance blocks operational fetches and suppresses resume controls", async () => {
+  let calls = 0;
+  const t = load(() => { calls += 1; throw new Error("unexpected fetch"); });
+  t.document.body.dataset.maintenance = "true";
+  t.ui.approver = "Operator";
+  eq(t.canDecide(), false, "decisions blocked");
+  await t.post("automation/resume", {});
+  eq(calls, 0, "no operational request");
+  eq(/paused/.test(t.automationPanel({ state: "paused" }).textContent), true, "pause explained");
+});
+
+check("historical records are labelled separately from live Gmail", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request({ read_only: true })], { active: false });
+  t.ui.snap.history_availability = { read_only: true, complete: false,
+    mailboxes: [{ account: "e", address: "mailbox@example.invalid", complete: false,
+      problems: ["audit: malformed record"] }] };
+  t.renderDashboard();
+  eq(t.holderFor("live-label").textContent, "Maintenance", "connectivity label");
+  const text = t.holderFor("maintenance-notice").textContent;
+  eq(/Gmail processing and email delivery are paused/.test(text), true, "maintenance status explicit");
+  eq(/incomplete/.test(text), true, "partial coverage explicit");
+  eq(/audit: malformed record/.test(text), true, "sanitized evidence problem");
+});
+
+checkAsync("history-only viewing blocks operational fetches after maintenance ends", async () => {
+  let calls = 0;
+  const t = load(() => { calls += 1; throw new Error("unexpected fetch"); });
+  t.ui.approver = "Operator";
+  t.ui.snap = snapshotWith([], {});
+  t.ui.snap.history_availability = { read_only: true, complete: true, mailboxes: [] };
+  eq(t.canDecide(), false, "history remains read only outside maintenance");
+  await t.post("clarification/approve", {});
+  eq(calls, 0, "no operational request");
 });
 
 (async () => {

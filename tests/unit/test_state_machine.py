@@ -45,6 +45,12 @@ def test_pending_approval_has_no_automatic_exit(machine: StateMachine) -> None:
     )
 
 
+def test_active_states_can_resolve_except_pending_approval(machine: StateMachine) -> None:
+    for state in set(RequestState) - TERMINAL_STATES - {RequestState.PENDING_APPROVAL}:
+        assert machine.can_transition(state, RequestState.RESOLVED)
+    assert not machine.can_transition(RequestState.PENDING_APPROVAL, RequestState.RESOLVED)
+
+
 def test_clarification_loop_returns_to_extracted(machine: StateMachine) -> None:
     """The one loop in scope, traversable any number of times."""
     assert machine.can_transition(RequestState.CLARIFICATION_SENT, RequestState.EXTRACTED)

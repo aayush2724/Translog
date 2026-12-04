@@ -18,6 +18,7 @@ which a message the policy could not place reaches a shipment record.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from datetime import date
 
     from translog_quote.domain.clarification import ClarificationMessage, UnresolvedPlace
+    from translog_quote.domain.clarification.pending import PendingDraft
     from translog_quote.domain.conversation import CorrelationPolicy
     from translog_quote.domain.email import RawEmail
     from translog_quote.domain.quotation import Approved
@@ -62,6 +64,11 @@ class RoutedMessage:
     @property
     def was_refused(self) -> bool:
         return self.outcome is None
+
+
+def is_shipment_status(subject: str) -> bool:
+    """Recognize the carrier's status alerts, not ordinary rate enquiries."""
+    return bool(re.match(r"^\s*status\s+notification\s+for\b", subject, re.IGNORECASE))
 
 
 class InboundRouter:
@@ -112,7 +119,7 @@ class InboundRouter:
         # a receipt — creates no request, runs no extraction, writes no audit; it
         # is only recorded as *seen* so it is never re-examined. Replies are
         # exempt: a reply always belongs to a known thread and must continue.
-        if not is_reply and _is_automated_sender(email):
+        if not is_reply and (_is_automated_sender(email) or is_shipment_status(email.subject)):
             request_id = self._new_request_id(email)
             self._record(request_id, email.message_id)
             return RoutedMessage(
@@ -120,7 +127,7 @@ class InboundRouter:
                 is_reply=False,
                 needs_manual_review=False,
                 ignored=True,
-                reason="Ignored: automated/bulk sender, not a quotation enquiry.",
+                reason="Ignored: automated mail or shipment status notification.",
             )
 
         request_id = self._new_request_id(email) if isinstance(decision, NewRequest) else decision
@@ -180,6 +187,12 @@ class InboundRouter:
         does not ask still gets the previous behaviour.
         """
         return any(message_id in thread.message_ids for thread in self._store.all_threads())
+
+    def draft_envelope(self, request_id: str) -> tuple[PendingDraft, int]:
+        return self._workflow.draft_envelope(request_id)
+
+    def restore_draft(self, request_id: str, draft: PendingDraft, round_number: int) -> None:
+        self._workflow.restore_draft(request_id, draft, round_number)
 
     def pending_draft(self, request_id: str) -> ClarificationMessage | None:
         """The draft holding this request at NEEDS_INFO, if there is one."""

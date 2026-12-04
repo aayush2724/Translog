@@ -21,44 +21,22 @@
     </div>
     <nav class="admin-nav">
       <a href="/">Quotation desk</a>
-      <button id="admin-logout" class="linklike" type="button">Sign out</button>
+      <button id="admin-logout" class="btn btn-secondary" type="button">Sign out</button>
     </nav>
   </header>
 
   <main class="container admin">
+    <!-- maintenance-notice -->
     <p id="admin-error" class="banner banner-amber" role="alert" aria-live="assertive" hidden></p>
     <p id="admin-notice" class="banner banner-green" role="status" aria-live="polite" hidden></p>
 
     <section class="admin-intro">
       <h1>Access control</h1>
-      <p>Change the password operators use for the quotation desk, or the secret that opens this
-         console. Either change needs the current admin secret and your name for the record.</p>
+      <p>Change the secret that opens this console. The change needs the current admin secret and
+         your name for the record.</p>
     </section>
 
     <div class="admin-grid">
-      <section class="admin-card" aria-labelledby="dashboard-secret-title">
-        <h2 id="dashboard-secret-title">Quotation desk password</h2>
-        <p class="card-lead">Shared by every operator. Changing it signs everyone out of the desk at
-           once; they sign back in with the new password.</p>
-        <p id="dashboard-secret-status" class="secret-status"></p>
-        <form id="dashboard-secret-form" class="admin-form" novalidate>
-          <label>Current admin secret
-            <input name="current" type="password" autocomplete="current-password" required>
-          </label>
-          <label>New desk password
-            <input name="new" type="password" autocomplete="new-password" minlength="20" required>
-            <span class="hint">At least 20 characters. It must differ from the secrets in use.</span>
-          </label>
-          <label>Confirm new desk password
-            <input name="confirm" type="password" autocomplete="new-password" minlength="20" required>
-          </label>
-          <label>Your name, for the record
-            <input name="by" type="text" autocomplete="name" required>
-          </label>
-          <button class="btn btn-primary" type="submit">Change desk password</button>
-        </form>
-      </section>
-
       <section class="admin-card" aria-labelledby="admin-secret-title">
         <h2 id="admin-secret-title">Admin console secret</h2>
         <p class="card-lead">Opens this console only. Changing it renews your own session under the
@@ -101,6 +79,37 @@
         <p class="hint" id="mailbox-link-expiry"></p>
       </div>
       <ul id="mailbox-list" class="mailbox-list"></ul>
+    </section>
+
+    <section id="roster-section" class="admin-card" aria-labelledby="roster-title">
+      <h2 id="roster-title">Operator access</h2>
+      <p class="card-lead">Who can sign in to the quotation desk and which mailbox they see. Static entries come from Railway environment variables; dynamic entries are added here. Adding an operator only grants permission to sign up — they still choose their own password at <code>/signup</code>.</p>
+      <table class="handlers-table">
+        <thead><tr><th>Email</th><th>Mailbox slot</th><th>Source</th><th>Password</th></tr></thead>
+        <tbody id="roster-body"></tbody>
+      </table>
+      <p id="roster-empty" hidden>No operators configured.</p>
+      <h3 style="margin-top:1.5rem">Add an operator</h3>
+      <form id="roster-add-form" class="admin-form" novalidate>
+        <label>Operator email
+          <input name="email" type="email" autocomplete="off" required placeholder="operator@example.com">
+        </label>
+        <label>Your name, for the record
+          <input name="by" type="text" autocomplete="name" required>
+        </label>
+        <button class="btn btn-primary" type="submit">Add operator</button>
+      </form>
+    </section>
+
+    <section class="admin-card" aria-labelledby="handlers-title">
+      <h2 id="handlers-title">Who handled what</h2>
+      <p class="card-lead">Every enquiry on the desk and the last operator to act on it. Visible here only.</p>
+      <div id="handler-pills" class="handler-pills" role="group" aria-label="Filter by handler"></div>
+      <table id="handlers-table" class="handlers-table">
+        <thead><tr><th>Request</th><th>Account</th><th>Subject</th><th>Status</th><th>Handled by</th></tr></thead>
+        <tbody id="handlers-body"></tbody>
+      </table>
+      <p id="handlers-empty" hidden>No requests yet.</p>
     </section>
 
     <section class="admin-card audit-card" aria-labelledby="audit-title">

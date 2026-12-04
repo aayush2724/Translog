@@ -425,12 +425,11 @@ class _AdvancingClock:
         self._now += delta
 
 
-def test_a_reply_that_states_nothing_gets_one_followup_not_escalation(
+def test_a_reply_that_states_nothing_stays_waiting_no_automatic_email(
     settings: Settings,
 ) -> None:
-    """1. The new behaviour: a non-answer no longer escalates on arrival. One
-    follow-up goes out, the request stays open (CLARIFICATION_SENT), and no
-    further question is drafted."""
+    """A non-answer no longer triggers any automatic email. The request stays
+    open (CLARIFICATION_SENT) for the operator to follow up manually."""
     sink = CollectingEmailSink()
     session = session_after(settings, sink, BARE_YES, ExtractionResult())
     request = only(session)
@@ -438,8 +437,7 @@ def test_a_reply_that_states_nothing_gets_one_followup_not_escalation(
     assert request.state is RequestState.CLARIFICATION_SENT  # type: ignore[attr-defined]
     assert request.clarification is None, "no further question was drafted"  # type: ignore[attr-defined]
     client = to_client(sink)
-    assert len(client) == 2, "the clarification, then exactly one follow-up"
-    assert "remain open for the next 30 minutes" in client[1].body_text  # type: ignore[attr-defined]
+    assert len(client) == 1, "only the clarification; no automatic follow-up email"
 
 
 def test_the_followup_deadline_is_persisted_for_a_restart(settings: Settings) -> None:
@@ -454,17 +452,16 @@ def test_the_followup_deadline_is_persisted_for_a_restart(settings: Settings) ->
     assert stored.clarification_followup_sent_at is not None
 
 
-def test_a_duplicate_inbound_reply_sends_no_duplicate_followup(settings: Settings) -> None:
-    """Duplicate inbound email does not send duplicate follow-ups: the same
-    message arriving again is already recorded and is not reprocessed."""
+def test_a_duplicate_inbound_reply_sends_no_duplicate_email(settings: Settings) -> None:
+    """Duplicate inbound email does not trigger any automatic emails."""
     sink = CollectingEmailSink()
     session = session_after(settings, sink, BARE_YES, ExtractionResult())
-    assert len(to_client(sink)) == 2  # clarification + one follow-up
+    assert len(to_client(sink)) == 1  # only the clarification
 
     session.poll()  # the same BARE_YES is still in the mailbox
     session.poll()
 
-    assert len(to_client(sink)) == 2, "no second follow-up for the same reply"
+    assert len(to_client(sink)) == 1, "no automatic emails for a duplicate reply"
     assert only(session).state is RequestState.CLARIFICATION_SENT  # type: ignore[attr-defined]
 
 
@@ -489,7 +486,7 @@ def test_a_silent_reply_left_unanswered_escalates_after_the_window(
     session._source = StubSource(ENQUIRY, BARE_YES)  # type: ignore[assignment,arg-type]
     session.poll()
     assert only(session).state is RequestState.CLARIFICATION_SENT  # type: ignore[attr-defined]
-    assert len(to_client(sink)) == 2  # clarification + follow-up
+    assert len(to_client(sink)) == 1  # only the clarification, no automatic follow-up
 
     clock.advance(FOLLOWUP_WINDOW + timedelta(minutes=1))
     session.poll()
@@ -497,7 +494,7 @@ def test_a_silent_reply_left_unanswered_escalates_after_the_window(
     request = only(session)
     assert request.state is RequestState.MANUAL_REVIEW  # type: ignore[attr-defined]
     assert request.manual_review_notes == (FOLLOWUP_WINDOW_EXPIRED_NOTE,)  # type: ignore[attr-defined]
-    assert len(to_client(sink)) == 2, "no further mail after the window"
+    assert len(to_client(sink)) == 1, "no automatic emails sent"
     persisted = session._durable.get_request(request.request_id)  # type: ignore[attr-defined]
     assert persisted is not None
     assert persisted.state is RequestState.MANUAL_REVIEW
@@ -618,7 +615,9 @@ class PoisonExtractor:
         self._results = list(results)
         self.calls: list[str] = []
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
+    def extract_shipment(
+        self, text: str, *, asked_about: tuple[str, ...] = (), subject: str | None = None
+    ) -> ExtractionResult:
         self.calls.append(text)
         if text == self._poison:
             raise ContractViolation("extracted pcs must be positive, got -5")
@@ -714,38 +713,18 @@ def test_a_restart_does_not_let_the_malformed_email_poison_again(settings: Setti
     )
 
 
-def test_a_malformed_email_sends_the_client_exactly_one_failure_notice(settings: Settings) -> None:
-    """The UX layer: a contract violation still lands in MANUAL_REVIEW, and the
-    client is told once, through the ordinary outbound sink, that we could not
-    read their message. Repeated polls send no duplicate."""
+def test_a_malformed_email_routes_to_manual_review_no_automatic_email(
+    settings: Settings,
+) -> None:
+    """A contract violation lands in MANUAL_REVIEW; no automatic email is sent
+    to the client. The operator handles it from the dashboard."""
     sink = CollectingEmailSink()
     extractor = PoisonExtractor(MALFORMED.body_text, enquiry_extraction())
     session = _poison_session(settings, sink, extractor)
 
     session.poll()
-    session.poll()  # a second cycle must not resend
+    session.poll()
 
     to_malformed_client = [m for m in sink.sent if m.to_address == MALFORMED.from_address]
-    assert len(to_malformed_client) == 1, "exactly one failure notice reached the client"
-    assert "Please do not reply to this email" in to_malformed_client[0].body_text  # type: ignore[attr-defined]
+    assert len(to_malformed_client) == 0, "no automatic email to client on extraction failure"
     assert _malformed(session).state is RequestState.MANUAL_REVIEW  # type: ignore[attr-defined]
-
-
-def test_the_client_failure_notice_survives_a_restart(settings: Settings) -> None:
-    """The notice is deduped on persisted state, so a fresh process over the same
-    durable store does not send a second one."""
-    first_sink = CollectingEmailSink()
-    _poison_session(
-        settings, first_sink, PoisonExtractor(MALFORMED.body_text, enquiry_extraction())
-    ).poll()
-    assert len([m for m in first_sink.sent if m.to_address == MALFORMED.from_address]) == 1
-
-    # New process: same settings (same durable store), fresh sink.
-    second_sink = CollectingEmailSink()
-    _poison_session(
-        settings, second_sink, PoisonExtractor(MALFORMED.body_text, enquiry_extraction())
-    ).poll()
-
-    assert [m for m in second_sink.sent if m.to_address == MALFORMED.from_address] == [], (
-        "the failure notice already went out before the restart"
-    )

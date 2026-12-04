@@ -101,15 +101,15 @@ def test_the_operator_sees_the_note_and_the_warning_together(
     assert snap["history"] == []
 
 
-def test_no_rates_for_plausible_cargo_still_notifies_the_client(
+def test_no_rates_for_plausible_cargo_routes_to_manual_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session, _, sink, rid = _run(monkeypatch, _completed((), door=False), _plausible())
     request = session.requests[rid]
 
     assert request.validation.warnings == ()
-    assert request.state is RequestState.CLOSED_NO_RATES
-    assert len(_client_mail(sink)) == 1
+    assert request.state is RequestState.MANUAL_REVIEW
+    assert len(_client_mail(sink)) == 0, "no automatic email; operator handles it"
 
 
 def test_a_warning_never_stops_a_search_that_found_rates(

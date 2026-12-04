@@ -47,9 +47,11 @@ class GoogleWebConsent:
         client_id: str,
         client_secret: str,
         redirect_uri: str,
+        scopes: tuple[str, ...] = REQUIRED_SCOPES,
         timeout_seconds: int = 20,
         client: httpx.Client | None = None,
     ) -> None:
+        self._scopes = scopes
         self._client_id = client_id
         self._client_secret = client_secret
         self._redirect_uri = redirect_uri
@@ -66,7 +68,7 @@ class GoogleWebConsent:
             "client_id": self._client_id,
             "redirect_uri": self._redirect_uri,
             "response_type": "code",
-            "scope": " ".join(REQUIRED_SCOPES),
+            "scope": " ".join(self._scopes),
             "state": state,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",

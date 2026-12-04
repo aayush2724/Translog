@@ -25,8 +25,8 @@ Gmail message, not a persisted request, not an audit entry.
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -42,6 +42,10 @@ if TYPE_CHECKING:
 _log = get_logger("interface.web.demonstration")
 
 DEMONSTRATION_FILE = "demonstration.json"
+QUARANTINE_FILE = "quarantine_records.json"
+TERMINAL_SKIPS_FILE = "terminal_skips.json"
+MAX_TERMINAL_SKIP_RECORDS = 12_000
+TERMINAL_SKIP_TTL_SECONDS = 45 * 24 * 60 * 60
 
 
 def build_demonstration(
@@ -72,6 +76,42 @@ def build_demonstration(
         else bootstrap.account_state_dir(settings, account_id)
     )
     return DemonstrationFile(directory)
+
+
+class QuarantineRecord(BaseModel):
+    """A Gmail message that could not be parsed, persisted for durable recovery.
+
+    Once recorded here the message is skipped pre-get on every restart without
+    re-spending the quota budget; the operator can inspect ``gmail_id`` directly
+    in Gmail to decide whether manual intervention is needed.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    gmail_id: str
+    """The Gmail-assigned id, e.g. ``18c3a2f9b7d1e4f0``."""
+
+    internal_ts: datetime
+    """The ``internalDate`` of the message (epoch-ms / 1000), used for
+    ordering and operator reference.  Stored as UTC datetime."""
+
+    first_seen: datetime
+    """When this session first failed to parse the message."""
+
+    retry_count: int = 0
+    """How many parse attempts were made in the same session before persisting.
+    Informational; not used to gate skipping."""
+
+
+class TerminalSkipRecord(BaseModel):
+    """A bounded, expiring mailbox-local classification of a terminal Gmail skip."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    gmail_id: str
+    reason: Literal["internal", "outbound", "sent_by_us"]
+    internal_ts: datetime | None = None
+    first_seen: datetime
 
 
 class Demonstration(BaseModel):
@@ -137,11 +177,79 @@ class DemonstrationFile:
 
     def __init__(self, directory: Path) -> None:
         self._path = directory / DEMONSTRATION_FILE
+        self._quarantine_path = directory / QUARANTINE_FILE
+        self._terminal_skips_path = directory / TERMINAL_SKIPS_FILE
         self.current = self._load()
+        self.quarantine_records: tuple[QuarantineRecord, ...] = self._load_quarantine()
+        self.terminal_skips = self._load_terminal_skips()
 
     @property
     def path(self) -> Path:
         return self._path
+
+    def _load_quarantine(self) -> tuple[QuarantineRecord, ...]:
+        if not self._quarantine_path.exists():
+            return ()
+        try:
+            import json
+
+            raw = json.loads(self._quarantine_path.read_text(encoding="utf-8"))
+            return tuple(QuarantineRecord.model_validate(r) for r in raw)
+        except (OSError, ValueError) as exc:
+            _log.warning(
+                "Could not read %s (%s); starting with empty quarantine", self._quarantine_path, exc
+            )
+            return ()
+
+    def _load_terminal_skips(self) -> dict[str, TerminalSkipRecord]:
+        if not self._terminal_skips_path.exists():
+            return {}
+        try:
+            import json
+
+            raw = json.loads(self._terminal_skips_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, list) or len(raw) > MAX_TERMINAL_SKIP_RECORDS:
+                raise ValueError("terminal skip record limit exceeded")
+            expiry = datetime.now(UTC) - timedelta(days=30)
+            records = (TerminalSkipRecord.model_validate(item) for item in raw)
+            return {
+                record.gmail_id: record
+                for record in records
+                if record.first_seen >= expiry
+            }
+        except (OSError, TypeError, ValueError) as exc:
+            raise ContractViolation(
+                f"Could not load terminal skip records at {self._terminal_skips_path}"
+            ) from exc
+
+    def record_terminal_skips(
+        self,
+        records: tuple[tuple[str, str, datetime | None, datetime], ...],
+    ) -> None:
+        import json
+
+        if len(records) > MAX_TERMINAL_SKIP_RECORDS:
+            raise ContractViolation("Terminal skip record limit exceeded; mailbox checkpoint held")
+        typed = tuple(
+            TerminalSkipRecord.model_validate(
+                {
+                    "gmail_id": gmail_id,
+                    "reason": reason,
+                    "internal_ts": internal_ts,
+                    "first_seen": first_seen,
+                }
+            )
+            for gmail_id, reason, internal_ts, first_seen in records
+        )
+        try:
+            self._terminal_skips_path.parent.mkdir(parents=True, exist_ok=True)
+            self._terminal_skips_path.write_text(
+                json.dumps([record.model_dump(mode="json") for record in typed]),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            raise ContractViolation("Could not persist terminal Gmail skip records") from exc
+        self.terminal_skips = {record.gmail_id: record for record in typed}
 
     def _load(self) -> Demonstration:
         if not self._path.exists():
@@ -156,12 +264,12 @@ class DemonstrationFile:
             return Demonstration()
 
     def save(self, demonstration: Demonstration) -> None:
-        self.current = demonstration
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             self._path.write_text(demonstration.model_dump_json(indent=2), encoding="utf-8")
         except OSError as exc:  # pragma: no cover - filesystem failure
             raise ContractViolation(f"Could not record the demonstration at {self._path}") from exc
+        self.current = demonstration
 
     def start(self, at: datetime) -> Demonstration:
         """Begin a new demonstration. Deletes nothing.
@@ -179,6 +287,17 @@ class DemonstrationFile:
         if updated is not self.current:
             self.save(updated)
         return updated
+
+    def record_quarantine(self, records: tuple[QuarantineRecord, ...]) -> None:
+        """Persist quarantine records to a separate file; does not touch the watermark."""
+        import json
+
+        self._quarantine_path.parent.mkdir(parents=True, exist_ok=True)
+        self._quarantine_path.write_text(
+            json.dumps([r.model_dump(mode="json") for r in records], indent=2),
+            encoding="utf-8",
+        )
+        self.quarantine_records = records
 
     def record_watermark(self, at: datetime) -> Demonstration:
         """Persist the mail cutoff after a successful poll. Written through so a

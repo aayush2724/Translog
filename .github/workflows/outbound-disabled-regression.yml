@@ -1,0 +1,75 @@
+name: Outbound-disabled regression
+
+on:
+  push:
+    branches:
+      - release/outbound-disabled
+      - release/production-recovery
+      - fix/maintenance-dashboard-access
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.10'
+          enable-cache: false
+      - name: Verify Railway constraints match the lockfile
+        run: |
+          uv export --locked --all-extras --no-dev --no-emit-project --no-hashes --no-header --no-annotate --output-file "$RUNNER_TEMP/constraints.txt"
+          cmp deploy/railway/constraints.txt "$RUNNER_TEMP/constraints.txt"
+          uv export --locked --extra api --no-dev --no-emit-project --no-header --no-annotate --output-file "$RUNNER_TEMP/requirements-web.txt"
+          cmp deploy/railway/requirements-web.txt "$RUNNER_TEMP/requirements-web.txt"
+          uv export --locked --extra worker --no-dev --no-emit-project --no-header --no-annotate --output-file "$RUNNER_TEMP/requirements-worker.txt"
+          cmp deploy/railway/requirements-worker.txt "$RUNNER_TEMP/requirements-worker.txt"
+      - name: Install pinned dependencies and isolated Redis binary
+        run: |
+          uv sync --locked --all-extras
+          if ! command -v redis-server >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends redis-server
+          fi
+          # The Redis tests start their own process with TCP disabled and a private socket.
+          command -v redis-server
+          command -v node
+      - name: Complete non-live regression suite
+        run: |
+          set -o pipefail
+          timeout --signal=INT --kill-after=15s 10m .venv/bin/python -m pytest \
+            -m 'not live' -vv -ra -o faulthandler_timeout=30 --tb=short \
+            --junitxml="$RUNNER_TEMP/regression.xml" 2>&1 | tee "$RUNNER_TEMP/regression.log"
+      - name: mypy
+        if: ${{ !cancelled() }}
+        run: .venv/bin/python -m mypy
+      - name: Ruff
+        if: ${{ !cancelled() }}
+        run: .venv/bin/python -m ruff check .
+      - name: Git whitespace checks
+        if: ${{ !cancelled() }}
+        run: |
+          git diff --check
+          git diff --check HEAD^ HEAD
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: regression-diagnostics
+          path: |
+            ${{ runner.temp }}/regression.log
+            ${{ runner.temp }}/regression.xml

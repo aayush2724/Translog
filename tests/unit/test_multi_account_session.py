@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import threading
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -150,6 +151,44 @@ def test_requests_merge_with_namespaced_keys(tmp_path: Path) -> None:
     assert set(ms.requests) == {"alpha:R-1", "beta:R-1"}
 
 
+def _enquiry_request(request_id: str) -> LiveRequest:
+    """A request that looks like an enquiry (has shipment fields), so the desk
+    totals count it — unlike the bare ``_live_request``."""
+    return LiveRequest(
+        request_id=request_id,
+        client_address="client@example.com",
+        state=RequestState.EXTRACTED,
+        record=ShipmentRecord(
+            request_id=request_id, source=RequestSource.EMAIL, origin="BLR", destination="DXB"
+        ),
+        validation=ValidationResult(),
+    )
+
+
+def test_same_email_to_two_mailboxes_counts_once_but_shows_both(tmp_path: Path) -> None:
+    # One client email delivered to two mailboxes: each slot gets its own
+    # namespaced request sharing the SAME base id (the Message-ID derived
+    # R-GMAIL part). The all-accounts totals count the enquiry once; both slots
+    # still render their own card.
+    settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
+    ms = MultiAccountSession.build(settings)
+    ms.sessions["alpha"].requests["alpha:R-GMAIL-abc"] = _enquiry_request("alpha:R-GMAIL-abc")
+    ms.sessions["beta"].requests["beta:R-GMAIL-abc"] = _enquiry_request("beta:R-GMAIL-abc")
+
+    snap = live_serialize.snapshot(ms, account_filter=None)
+    assert snap["counts"]["received"] == 1  # the enquiry is counted once
+    assert snap["counts"]["pending"] == 1  # and in exactly one bucket
+    # Both slots keep their own card, so no operator loses the request.
+    shown = {row["request_id"] for row in snap["requests"]}
+    assert shown == {"alpha:R-GMAIL-abc", "beta:R-GMAIL-abc"}
+
+    # A single-account (slot-filtered) operator view is unchanged: one copy,
+    # counted once.
+    scoped = live_serialize.snapshot(ms, account_filter="alpha")
+    assert scoped["counts"]["received"] == 1
+    assert {row["request_id"] for row in scoped["requests"]} == {"alpha:R-GMAIL-abc"}
+
+
 # --- routing --------------------------------------------------------------------
 
 
@@ -230,6 +269,59 @@ def test_approve_without_request_id_is_refused(tmp_path: Path) -> None:
 
 
 # --- poll isolation -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_simultaneous_duplicate_is_routed_once_and_failed_claim_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_first: bool
+) -> None:
+    ms = MultiAccountSession.build(_multi_settings(tmp_path, ("alpha", True), ("beta", True)))
+    email = RawEmail(
+        message_id="<duplicate@example.com>",
+        from_address="client@example.com",
+        subject="Quote",
+        body_text="Cargo",
+        received_at=datetime.datetime.now(datetime.UTC),
+    )
+    both_fetching = threading.Barrier(2, timeout=5)
+    both_checked = threading.Barrier(2, timeout=5)
+    attempts: list[str] = []
+    routed: list[str] = []
+
+    for account_id, session in ms.sessions.items():
+        def fetch(*, since: object) -> list[RawEmail]:
+            both_fetching.wait()
+            return [email]
+
+        def make_seen(original: Any) -> Any:
+            checked = False
+
+            def seen(message_id: str) -> bool:
+                nonlocal checked
+                result = original(message_id)
+                if not checked:
+                    checked = True
+                    both_checked.wait()
+                return result
+
+            return seen
+
+        def route(message: RawEmail, owner=account_id) -> None:
+            attempts.append(owner)
+            if fail_first and len(attempts) == 1:
+                raise RuntimeError("temporary failure")
+            routed.append(owner)
+
+        monkeypatch.setattr(session, "_fetch", fetch)
+        monkeypatch.setattr(session, "_covers", lambda at: True)
+        monkeypatch.setattr(session, "_extra_seen", make_seen(session._extra_seen))
+        monkeypatch.setattr(session, "_route", route)
+
+    ms.poll()
+
+    assert len(routed) == 1
+    assert len(attempts) == (2 if fail_first else 1)
+    assert sum(email.message_id in session._routed for session in ms.sessions.values()) == 1
 
 
 def test_one_accounts_failed_poll_does_not_stop_the_others(
@@ -332,13 +424,58 @@ def test_unified_snapshot_renders_both_accounts_tagged(tmp_path: Path) -> None:
     assert snap["mode"]["approver_address"] == "ops@example.com"  # type: ignore[index]
 
 
+def _snapshot_accounts(ms: MultiAccountSession, account_filter: str | None) -> set[str]:
+    """The set of account tags on every row the snapshot renders for a filter."""
+    snap = live_serialize.snapshot(ms, account_filter=account_filter)
+    rows = list(snap["requests"]) + list(snap["history"])  # type: ignore[operator]
+    return {row["account"] for row in rows}  # type: ignore[index]
+
+
+def test_the_account_filter_scopes_a_session_to_its_own_mailbox(tmp_path: Path) -> None:
+    """A per-operator session sees only its own mailbox, never a sibling's — the
+    isolation the per-operator login promises (``account_filter`` is the session's
+    slot). The server resolves the slot; this proves the slot actually filters.
+
+    The ``None`` case (the all-accounts operator) is asserted too, so the
+    scoped cases are a genuine contrast and not green because the data is absent.
+    """
+    settings = _multi_settings(tmp_path, ("account-a", True), ("account-b", True))
+    ms = MultiAccountSession.build(settings)
+    ms.sessions["account-a"].requests["account-a:R-1"] = _live_request("account-a:R-1")
+    ms.sessions["account-b"].requests["account-b:R-1"] = _live_request("account-b:R-1")
+
+    # Unfiltered: both mailboxes are present, so the data really is there.
+    assert _snapshot_accounts(ms, None) == {"account-a", "account-b"}
+    # Scoped: each operator sees only their own.
+    assert _snapshot_accounts(ms, "account-a") == {"account-a"}
+    assert _snapshot_accounts(ms, "account-b") == {"account-b"}
+
+
+def test_an_unresolved_slot_sees_nothing_rather_than_every_mailbox(tmp_path: Path) -> None:
+    """Fail-closed: a session whose slot could not be resolved (a roster typo, or
+    an operator dropped from the roster mid-session) must match no account and so
+    render an empty desk — never widen to the all-accounts view. The server maps
+    that case to ``_UNRESOLVED_SLOT``; here it filters down to nothing."""
+    from translog_quote.interface.web.server import _UNRESOLVED_SLOT
+
+    settings = _multi_settings(tmp_path, ("account-a", True), ("account-b", True))
+    ms = MultiAccountSession.build(settings)
+    ms.sessions["account-a"].requests["account-a:R-1"] = _live_request("account-a:R-1")
+    ms.sessions["account-b"].requests["account-b:R-1"] = _live_request("account-b:R-1")
+
+    assert _snapshot_accounts(ms, _UNRESOLVED_SLOT) == set()
+
+
 def test_unified_snapshot_totals_sum_across_accounts_and_rows_carry_a_profile(
     tmp_path: Path,
 ) -> None:
     settings = _multi_settings(tmp_path, ("alpha", True), ("beta", True))
     ms = MultiAccountSession.build(settings)
-    for account in ("alpha", "beta"):
-        request = _live_request(f"{account}:R-1")
+    # Two DISTINCT client enquiries (distinct base ids), one per account, so the
+    # totals sum across accounts. A shared base id would be the same email to
+    # two mailboxes and count once — covered separately.
+    for account, base in (("alpha", "R-1"), ("beta", "R-2")):
+        request = _live_request(f"{account}:{base}")
         request.record = request.record.model_copy(
             update={"origin": "Delhi", "destination": "London"}
         )
@@ -574,6 +711,7 @@ def test_a_committed_request_is_restored_once_to_its_owning_account(
     # restored under alpha, absent from beta
     assert "alpha:R-7" in ms.sessions["alpha"].requests
     assert "alpha:R-7" not in ms.sessions["beta"].requests
+    assert ms.sessions["beta"]._extra_seen("m7@x")
 
     snap = live_serialize.snapshot(ms)
     rows = list(snap["requests"]) + list(snap["history"])  # type: ignore[operator]

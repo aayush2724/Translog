@@ -13,6 +13,8 @@ All fakes — no Playwright, no Redis, no WebCargo.
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -122,3 +124,96 @@ def test_the_worker_entry_point_configures_application_logging_before_running(
 
     assert entry.main([]) == 0
     assert seen == [("DEBUG", "configured"), ("run", "ran")]
+
+
+def test_read_only_maintenance_worker_exits_before_opening_runtime_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from translog_quote.config import Settings
+    from translog_quote.interface.worker import main as worker_main
+
+    base = Settings(_env_file=None)
+    settings = base.model_copy(
+        update={"demo": base.demo.model_copy(update={"maintenance_read_only": True})}
+    )
+    monkeypatch.setattr(
+        worker_main,
+        "acquire_worker_lock",
+        lambda _: pytest.fail("maintenance worker must not open Redis or acquire its lock"),
+    )
+
+    assert worker_main.run_worker(settings) == 0
+
+
+@pytest.mark.parametrize("maintenance_value", ("true", "True", "1", "yes", " true ", "typo"))
+def test_worker_entrypoint_parks_before_touching_profile_or_starting_xvfb(
+    maintenance_value: str,
+) -> None:
+    entrypoint = Path(__file__).parents[2] / "deploy/railway/worker-entrypoint.sh"
+    env = {"TRANSLOG_DEMO__MAINTENANCE_READ_ONLY": maintenance_value, "PATH": ""}
+    result = subprocess.run(
+        ["/bin/bash", str(entrypoint)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0
+    assert "parked before volume or queue access" in result.stderr
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"TRANSLOG_WORKER_LOGIN": "1"},
+        {"TRANSLOG_QUEUE__REDIS_URL": "redis://production.invalid:6379/0"},
+        {"TRANSLOG_WORKER_VERIFY_REDIS_URL": ""},
+        {"TRANSLOG_WEBCARGO__MODE": "mock"},
+        {"TRANSLOG_GMAIL__SEND_ENABLED": "true"},
+    ],
+)
+def test_verification_entrypoint_rejects_unsafe_configuration(overrides):
+    endpoint = "redis://translog-worker-test-redis.railway.internal:6379/0"
+    env = {
+        "PATH": "",
+        "TRANSLOG_WORKER_VERIFY": "1",
+        "TRANSLOG_WORKER_LOGIN": "0",
+        "TRANSLOG_QUEUE__REDIS_URL": endpoint,
+        "TRANSLOG_WORKER_VERIFY_REDIS_URL": endpoint,
+        "TRANSLOG_WEBCARGO__MODE": "browser",
+        "TRANSLOG_GMAIL__SEND_ENABLED": "false",
+    }
+    env.update(overrides)
+    entrypoint = Path(__file__).parents[2] / "deploy/railway/worker-entrypoint.sh"
+    result = subprocess.run(["/bin/bash", str(entrypoint)], env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "verification configuration rejected" in result.stderr
+
+
+def test_verification_authenticates_without_redis_or_job_consumption(monkeypatch):
+    from translog_quote.config import Settings, WebCargoMode
+    from translog_quote.interface.worker import main
+
+    endpoint = "redis://translog-worker-test-redis.railway.internal:6379/0"
+    monkeypatch.setenv("TRANSLOG_WORKER_VERIFY", "1")
+    monkeypatch.setenv("TRANSLOG_WORKER_LOGIN", "0")
+    monkeypatch.setenv("TRANSLOG_WORKER_VERIFY_REDIS_URL", endpoint)
+    settings = Settings()
+    settings.queue.redis_url = endpoint
+    settings.webcargo.mode = WebCargoMode.BROWSER
+    settings.gmail.send_enabled = False
+
+    class Provider:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    provider = Provider()
+    monkeypatch.setattr(main, "build_provider", lambda _: provider)
+    monkeypatch.setattr(main, "_authenticate_with_retry", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "acquire_worker_lock", lambda _: pytest.fail("Redis accessed"))
+    monkeypatch.setattr(main, "Queue", lambda *args, **kwargs: pytest.fail("queue created"))
+
+    assert main.run_worker(settings) == 0
+    assert provider.closed

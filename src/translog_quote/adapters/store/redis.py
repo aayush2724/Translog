@@ -29,8 +29,10 @@ own and never reaches into ``interface``.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
+from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.conversation import Thread
 from translog_quote.domain.workflow import QuotationRequest
 from translog_quote.observability import get_logger
@@ -57,6 +59,9 @@ class RedisStore:
     def __init__(self, client: Any, *, account_id: str | None = None) -> None:
         self._client = client
         account = account_id or "default"
+        self._delivery_key = f"{STORE_NAMESPACE}:{account}:delivery-intents"
+        self._drafts_key = f"{STORE_NAMESPACE}:{account}:clarification-drafts"
+        self._claims_key = f"{STORE_NAMESPACE}:{account}:clarification-claims"
         self._requests_key = f"{STORE_NAMESPACE}:{account}:requests"
         self._threads_key = f"{STORE_NAMESPACE}:{account}:threads"
 
@@ -97,9 +102,7 @@ class RedisStore:
 
     # ---------------------------------------------------- atomic commit -------
 
-    def commit_request_and_thread(
-        self, request: QuotationRequest, thread: Thread | None
-    ) -> None:
+    def commit_request_and_thread(self, request: QuotationRequest, thread: Thread | None) -> None:
         """Persist a request and (optionally) its thread in one MULTI/EXEC.
 
         The two hash-field writes are applied atomically, so a crash can never
@@ -112,11 +115,78 @@ class RedisStore:
         and falls back to two plain saves otherwise (the filesystem/in-memory
         stores), so ``StorePort`` itself is unchanged.
         """
+        self._commit(request, thread)
+
+    def _commit(
+        self, request: QuotationRequest, thread: Thread | None, *, finish_draft: bool = False
+    ) -> None:
         pipe = self._client.pipeline(transaction=True)
         pipe.hset(self._requests_key, request.request_id, request.model_dump_json())
         if thread is not None:
             pipe.hset(self._threads_key, thread.request_id, thread.model_dump_json())
+        if finish_draft:
+            pipe.hdel(self._drafts_key, request.request_id)
+            pipe.hdel(self._claims_key, request.request_id)
         pipe.execute()
         self._requests[request.request_id] = request
         if thread is not None:
             self._threads[thread.request_id] = thread
+
+    def claim_delivery(self, intent: str, evidence: str) -> str | None:
+        if self._client.hsetnx(self._delivery_key, intent, evidence):
+            return None
+        return _text(self._client.hget(self._delivery_key, intent))
+
+    def confirm_delivery(self, intent: str, evidence: str) -> None:
+        self._client.hset(self._delivery_key, intent, evidence)
+
+    def all_drafts(self) -> tuple[DraftSnapshot, ...]:
+        return tuple(
+            DraftSnapshot.model_validate_json(_text(value))
+            for value in self._client.hgetall(self._drafts_key).values()
+        )
+
+    def save_draft(self, snapshot: DraftSnapshot) -> None:
+        self._client.hsetnx(
+            self._drafts_key, snapshot.request.request_id, snapshot.model_dump_json()
+        )
+
+    def claim_draft(self, snapshot: DraftSnapshot) -> bool:
+        # A stale approval from an overlapping process cannot claim an already
+        # completed draft or attach its send to a newer round on the same request.
+        return bool(
+            self._client.eval(
+                """
+                if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+                local request = redis.call('HGET', KEYS[3], ARGV[1])
+                local state = request and cjson.decode(request).state or ''
+                if state ~= ARGV[3] then return 0 end
+                local thread = redis.call('HGET', KEYS[4], ARGV[1])
+                local ids = thread and cjson.decode(thread).message_ids or {}
+                local expected = cjson.decode(ARGV[4])
+                if #ids ~= #expected then return 0 end
+                for i, id in ipairs(ids) do
+                    if expected[i] ~= id then return 0 end
+                end
+                return redis.call('HSETNX', KEYS[2], ARGV[1], '1')
+                """,
+                4,
+                self._drafts_key,
+                self._claims_key,
+                self._requests_key,
+                self._threads_key,
+                snapshot.request.request_id,
+                snapshot.model_dump_json(),
+                snapshot.previous_state.value if snapshot.previous_state else "",
+                json.dumps(snapshot.previous_message_ids),
+            )
+        )
+
+    def draft_claimed(self, request_id: str) -> bool:
+        return self._client.hget(self._claims_key, request_id) is not None
+
+    def release_draft(self, request_id: str) -> None:
+        self._client.hdel(self._claims_key, request_id)
+
+    def finish_draft(self, request: QuotationRequest, thread: Thread | None) -> None:
+        self._commit(request, thread, finish_draft=True)

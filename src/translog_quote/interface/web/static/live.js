@@ -68,7 +68,8 @@ const ui = {
   /* What the operator is filtering by: one value per group, or none. Shared
      by the Pending band and the Completed panel, so a click on Import shows
      the import requests in both, segregated as pending and completed. */
-  filter: { direction: null, mode: null, load: null, outcome: null, handler: null },
+  filter: { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null, account: null },
+  mailboxPending: null,
   /* Which facet columns show their zero rows too. */
   facetsOpen: {},
   archive: {
@@ -196,8 +197,13 @@ function kv(rows) {
 /* Whether a decision may be taken right now. One predicate, so the button's
    initial state and its state after every keystroke are decided by the same
    rule and cannot drift apart. */
+function historicalReadOnly() {
+  return Boolean(ui.snap && ((ui.snap.history_availability && ui.snap.history_availability.read_only)
+    || (ui.snap.selected && ui.snap.selected.read_only)));
+}
+
 function canDecide() {
-  return !ui.busy && ui.approver.trim().length > 0;
+  return !historicalReadOnly() && document.body.dataset.maintenance !== "true" && !ui.busy && ui.approver.trim().length > 0;
 }
 
 /* The approver field, and the controls whose availability depends on it.
@@ -326,6 +332,19 @@ async function readAndRender(force) {
       window.location.assign("/login");
       return;
     }
+    if (response.status === 503) {
+      const failure = await response.json();
+      if (failure.mailbox_unavailable) {
+        ui.snap = null;
+        document.getElementById("loading-msg").hidden = true;
+        document.getElementById("page-head").hidden = true;
+        document.getElementById("dashboard-list").textContent = failure.error;
+        document.getElementById("view-detail").hidden = true;
+        document.getElementById("view-dashboard").hidden = false;
+        document.getElementById("live-label").textContent = "Mailbox temporarily unavailable";
+        return;
+      }
+    }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     text = await response.text();
   } catch (err) {
@@ -370,7 +389,12 @@ function watchForChanges() {
   }, REFRESH_MS);
 }
 
-async function post(action, body, label) {
+async function post(action, body, label, requestId = ui.selected) {
+  if (document.body.dataset.maintenance === "true" || historicalReadOnly()) {
+    ui.error = "Read-only records. Operational actions are paused.";
+    render();
+    return;
+  }
   if (ui.busy) return;
   /* The click took the name; nobody is typing any more. Cleared here as well
      as on blur, because this view is about to be rebuilt — the field the blur
@@ -388,7 +412,7 @@ async function post(action, body, label) {
     const response = await fetch(`/api/live/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...body, request_id: ui.selected, ...(ui.archived ? { archived: true } : {}) }),
+      body: JSON.stringify({ ...body, request_id: requestId, ...(ui.archived ? { archived: true } : {}) }),
       signal: abort.signal,
     });
     if (response.status === 401) {
@@ -438,6 +462,12 @@ function renderLiveIndicator() {
     return;
   }
   if (!ui.snap) return;
+  if (document.body.dataset.maintenance === "true" || ui.snap.history_availability?.read_only) {
+    indicator.className = "live live-stalled";
+    document.getElementById("live-label").textContent = "Maintenance";
+    indicator.setAttribute("title", "Saved Redis records. Gmail is disconnected; no new mail is being read.");
+    return;
+  }
   /* A paused desk is the one state that outranks the mailbox: nothing is being
      picked up by design, and the label must not read "Live". */
   const automation = ui.snap.automation;
@@ -458,6 +488,7 @@ function renderLiveIndicator() {
   }
   const poll = ui.snap.poll || {};
   const failing = Boolean(poll.error);
+  const syncing = poll.last_checked_at === null;
   /* A revoked mailbox grant is not "reconnecting": it stays down until someone
      re-authorises it, so the label says so and names the mailbox. */
   const problems = poll.mailbox_problems || [];
@@ -465,7 +496,7 @@ function renderLiveIndicator() {
   const named = (list) => list.map((p) => p.address || p.account || "a mailbox").join(", ");
   indicator.className = failing ? "live live-stalled" : "live";
   document.getElementById("live-label").textContent =
-    revoked.length ? "Mailbox down" : failing ? "Reconnecting" : "Live";
+    revoked.length ? "Mailbox down" : failing ? "Reconnecting" : syncing ? "Syncing mail" : "Live";
   const checked = fmtStamp(poll.last_checked_at);
   indicator.setAttribute(
     "title",
@@ -475,7 +506,7 @@ function renderLiveIndicator() {
       ? `${problems.length ? named(problems) : "The mailbox"} could not be reached on the last attempt. Retrying automatically.`
       : checked
         ? `Mailbox last checked ${checked}`
-        : "Watching the mailbox"
+        : syncing ? "Showing saved requests while the mailbox syncs" : "Watching the mailbox"
   );
 }
 
@@ -507,8 +538,8 @@ function renderConnection() {
 function emptyState() {
   return el("div", { class: "empty" },
     el("span", { class: "empty-icon", "aria-hidden": "true" }, "\u2709"),
-    el("h1", { class: "empty-title" }, "Waiting for new enquiry"),
-    el("p", { class: "empty-sub" }, "New enquiries will appear here automatically."));
+    el("h1", { class: "empty-title" }, ui.snap?.history_availability?.read_only ? "No historical enquiries in this view" : "Waiting for new enquiry"),
+    el("p", { class: "empty-sub" }, ui.snap?.history_availability?.read_only ? "Use Completed and the existing filters to review saved records." : "New enquiries will appear here automatically."));
 }
 
 function renderDashboard() {
@@ -522,26 +553,50 @@ function renderDashboard() {
 
   /* A mailbox that stopped being read is the one fault an empty or quiet desk
      hides, so it is said at the top of the page, not only in a tooltip. */
-  const mailboxDown = mailboxDownBanner(snap.poll);
+  const history = snap.history_availability;
+  const coverage = snap.admin_summary?.history_availability || history;
+  const maintenance = document.body.dataset.maintenance === "true" || Boolean(history?.read_only);
+  const notice = document.getElementById("maintenance-notice");
+  if (maintenance) {
+    const incomplete = coverage && coverage.complete === false;
+    notice.replaceChildren(el("div", { class: "banner banner-amber maintenance-banner", role: "status" },
+      el("strong", null, "Maintenance mode"),
+      el("span", null, "Historical records are available. Gmail processing and email delivery are paused."),
+      incomplete ? el("span", { class: "maintenance-warning" },
+        "Some history is unavailable or incomplete. Totals cover readable records only." +
+        (coverage.mailboxes || []).filter((m) => m.complete === false).map((m) =>
+          ` ${m.address || m.account}: ${(m.problems || []).join("; ")}.`).join("")) : null));
+  } else {
+    notice.replaceChildren();
+  }
+  const historyNotice = history && !maintenance ? el("div", { class: "banner banner-amber", role: "status" },
+    history.read_only ? "Historical records · Gmail disconnected" : "Stored history and live mailboxes",
+    el("span", { class: "sub" },
+      "Historical viewing does not read Gmail or process enquiries. " +
+      (coverage.complete ? "All configured durable collections are available." :
+        "Some history is unavailable or incomplete. Totals cover readable records only.") +
+      (coverage.mailboxes || []).filter((m) => !m.complete).map((m) =>
+        ` ${m.address || m.account}: ${(m.problems || []).join("; ")}.`).join(""))) : null;
+  const mailboxDown = maintenance ? null : mailboxDownBanner(snap.poll);
   /* The system-wide pause: its status and the one control that changes it. First
      on the page in every case, because a paused desk looks exactly like a quiet
      one otherwise. */
-  const automation = automationPanel(snap.automation);
+  const automation = maintenance ? null : automationPanel(snap.automation);
 
   /* The desk's totals and their bifurcation, over every enquiry the desk holds
      (not only the ones listed below). Null on an older server or an empty desk. */
   const totals = deskCounts(snap.counts);
-  /* The bar every list below answers to: a search, a period for Completed, and
-     one row per bifurcation value, outcome and handler, each with its all-time
-     count. Null, like the totals, on an older server without counts. */
-  const bar = filterBar(snap.counts);
+  /* The filters apply to both lists, with a received period for Completed. */
+  const adminSummary = snap.is_admin ? snap.admin_summary : null;
+  const bar = filterBar(snap.counts, adminSummary);
 
   /* Every request the desk has ever held, grouped by how it ended, filtered by
      the same bar. Always on the page, an empty desk included: that is exactly
      when somebody asks about an old one. It searches itself the first time and
      again whenever the desk's totals move, which is when something ended. */
   const archive = archivePanel();
-  const countsKey = snap.counts ? JSON.stringify(snap.counts) : null;
+  const countsKey = snap.counts ? JSON.stringify([snap.counts, adminSummary,
+    (snap.history || []).map((r) => [r.request_id, r.has_final_reply])]) : null;
   const unanswered = ui.archive.total === null && !ui.archive.error;
   if (unanswered || countsKey !== ui.archive.countsKey) {
     ui.archive.countsKey = countsKey;
@@ -579,7 +634,9 @@ function renderDashboard() {
         : null),
     ...body);
 
-  holder.replaceChildren(...[automation, mailboxDown, totals, bar, pendingSection, archive].filter(Boolean));
+  holder.replaceChildren(...[
+    historyNotice, automation, mailboxDown, requestSearch(), totals, bar, adminPendingNotice(snap), pendingSection, archive,
+  ].filter(Boolean));
 }
 
 /* ------------------------------------------------------------- filter bar */
@@ -599,7 +656,8 @@ const LOAD_FACETS = [["lcl", "LCL"], ["fcl", "FCL"], ["undetermined", "Not state
 
 function isFiltering() {
   const f = ui.filter;
-  return Boolean(f.direction || f.mode || f.load || f.outcome || f.handler || ui.archive.query.trim());
+  return Boolean(f.bucket || f.direction || f.mode || f.load || f.outcome || f.handler
+    || f.account || ui.mailboxPending || ui.archive.query.trim());
 }
 
 /* The same fields the server searches (live_serialize._haystack), so one word
@@ -614,6 +672,10 @@ function haystack(row) {
 function matchesFilter(row) {
   const f = ui.filter;
   const p = row.profile || {};
+  /* The totals tiles filter by bucket (pending/quoted/closed), the same
+     taxonomy the tile numbers are counted in (server bucket_of), so the list a
+     tile opens matches the number on it. */
+  if (f.bucket && row.bucket !== f.bucket) return false;
   if (f.direction && (p.direction || "undetermined") !== f.direction) return false;
   if (f.mode && p.mode !== f.mode) return false;
   /* Load is a sea question: an air request matches no load, "not stated"
@@ -621,6 +683,7 @@ function matchesFilter(row) {
   if (f.load && (p.mode !== "sea" || (p.load || "undetermined") !== f.load)) return false;
   if (f.outcome && ((row.outcome && row.outcome.key) || "in_progress") !== f.outcome) return false;
   if (f.handler && (row.handled_by || "").toLowerCase() !== f.handler.toLowerCase()) return false;
+  if (f.account && row.account !== f.account) return false;
   const q = ui.archive.query.trim().toLowerCase();
   return !q || haystack(row).includes(q);
 }
@@ -663,44 +726,50 @@ function facetGroup(title, group, pairs, counts) {
       : null);
 }
 
-function filterBar(counts) {
-  if (!counts) return null;
+function requestSearch() {
   const a = ui.archive;
   const search = el("input", {
-    class: "archive-search", type: "search", value: a.text,
-    placeholder: "Reference, client email, subject, place or who handled it",
+    id: "request-search", class: "archive-search", type: "search", value: a.text,
+    placeholder: "Request reference, client email, subject or location",
     "aria-label": "Search requests",
     onFocus: () => { ui.editing = true; },
     onBlur: () => { ui.editing = false; },
     onInput: (event) => { a.text = event.target.value; },
     onKeydown: (event) => { if (event.key === "Enter") { a.query = a.text; applyFilter(); } },
   });
-  const period = el("select", {
-    class: "archive-select", "aria-label": "Period",
-    onChange: (event) => { a.period = event.target.value; loadArchive(1); },
-  }, ...ARCHIVE_PERIODS.map(([value, label]) =>
-    el("option", { value, selected: value === a.period ? "" : null }, label)));
   const go = button("Search", "primary", () => { a.query = a.text; applyFilter(); });
   const clear = isFiltering()
     ? button("Clear filters", "secondary", () => {
-        ui.filter = { direction: null, mode: null, load: null, outcome: null, handler: null };
+        ui.filter = { bucket: null, direction: null, mode: null, load: null, outcome: null, handler: null, account: null };
+        ui.mailboxPending = null;
         a.text = "";
         a.query = "";
         applyFilter();
       })
     : null;
+  return el("section", { class: "request-search", role: "search", "aria-label": "Quotation requests" },
+    el("label", { for: "request-search", class: "request-search-label" }, "Search requests"),
+    el("div", { class: "request-search-controls" }, search, go, clear));
+}
+
+function filterBar(counts, adminSummary) {
+  if (!counts) return null;
+  const a = ui.archive;
+  const period = el("select", {
+    class: "archive-select", "aria-label": "Completed request period",
+    onChange: (event) => { a.period = event.target.value; loadArchive(1); },
+  }, ...ARCHIVE_PERIODS.map(([value, label]) =>
+    el("option", { value, selected: value === a.period ? "" : null }, label)));
   const labels = counts.outcome_labels || {};
   const outcomePairs = Object.keys(labels).map((key) => [key, labels[key]]);
   /* One row per person who has handled an enquiry, by the name they signed
      with, so the owner reads the workload and can filter to one person. */
   const handlers = Object.keys(counts.handler || {}).sort().map((name) => [name, name]);
-  const handlerGroup = handlers.length
-    ? facetGroup("Handled by", "handler", handlers, counts.handler)
-    : el("div", { class: "facet-group", role: "group", "aria-label": "Handled by" },
-        el("h3", { class: "facet-title" }, "Handled by"),
-        el("p", { class: "muted small" }, "Nobody yet"));
+  const handlerGroup = adminSummary
+    ? adminMailboxFacet(adminSummary)
+    : (handlers.length ? facetGroup("Handled by", "handler", handlers, counts.handler) : null);
   return el("section", { class: "filter-bar", "aria-label": "Filters" },
-    el("div", { class: "archive-controls" }, search, period, go, clear),
+    period,
     el("div", { class: "facets" },
       facetGroup("Import / Export", "direction", DIRECTION_FACETS, counts.direction),
       facetGroup("Sea / Air", "mode", MODE_FACETS, counts.mode),
@@ -783,7 +852,7 @@ async function loadArchive(page) {
   const params = [
     "stage=completed", `offset=${(wanted - 1) * ARCHIVE_PAGE_SIZE}`, `limit=${ARCHIVE_PAGE_SIZE}`,
   ];
-  for (const group of ["direction", "mode", "load", "outcome", "handler"]) {
+  for (const group of ["bucket", "direction", "mode", "load", "outcome", "handler", "account"]) {
     if (f[group]) params.push(`${group}=${encodeURIComponent(f[group])}`);
   }
   const text = a.query.trim();
@@ -904,9 +973,22 @@ function archivePanel() {
    do not shrink when a settled request leaves the History list. */
 function deskCounts(counts) {
   if (!counts) return null;
-  const tile = (key, label, value) => el("div", { class: `count-tile count-${key}` },
-    el("span", { class: "count-num" }, String(value)),
-    el("span", { class: "count-label" }, label));
+  /* Each tile is a filter: "Received" is the whole desk (no bucket), the other
+     three select their bucket. Clicking the active bucket tile clears back to
+     Received. applyFilter re-runs the list and the Completed search together,
+     so the same click narrows both bands. */
+  const tile = (key, label, value) => {
+    const bucket = key === "received" ? null : key;
+    const on = (ui.filter.bucket || null) === bucket;
+    return el("button", {
+      type: "button",
+      class: `count-tile count-${key}${on ? " count-tile-on" : ""}`,
+      "aria-pressed": on ? "true" : "false",
+      onClick: () => { ui.filter.bucket = on && bucket ? null : bucket; applyFilter(); },
+    },
+      el("span", { class: "count-num" }, String(value)),
+      el("span", { class: "count-label" }, label));
+  };
   return el("section", { class: "totals-band", "aria-label": "Enquiry totals" },
     el("div", { class: "count-tiles" },
       tile("received", "Received", counts.received),
@@ -914,7 +996,69 @@ function deskCounts(counts) {
       tile("quoted", "Quotes sent", counts.quoted),
       tile("closed", "Closed without quotation", counts.closed)),
     el("p", { class: "muted small count-note" },
-      "Received = Pending + Quotes sent + Closed, over every enquiry the desk has ever held."));
+      "Received = Pending + Quotes sent + Closed, over every enquiry the desk has ever held. "
+      + "Select a tile to filter the lists."));
+}
+
+const ALL_MAILBOXES = Symbol("all mailboxes");
+
+function adminMailboxFacet(summary) {
+  const row = (account, label, { completed, pending }) => {
+    const isAll = account === ALL_MAILBOXES;
+    const doneOn = isAll
+      ? !ui.filter.account && !ui.mailboxPending
+      : account !== null && ui.filter.account === account;
+    const pendingOn = ui.mailboxPending?.account === account;
+    return el("div", { class: `facet-hb-row${isAll ? " facet-hb-total" : ""}` },
+      el("span", { class: "facet-hb-name" }, label),
+      el("button", {
+        type: "button",
+        class: `facet-hb-num facet-hb-done${doneOn ? " facet-hb-on" : ""}`,
+        "aria-label": `${label}: ${completed} done`,
+        "aria-pressed": String(doneOn),
+        onClick: () => {
+          ui.mailboxPending = null;
+          ui.filter.account = isAll || doneOn ? null : account;
+          applyFilter();
+        },
+      }, String(completed)),
+      el("button", {
+        type: "button",
+        class: `facet-hb-num facet-hb-pend${pendingOn ? " facet-hb-on" : ""}`,
+        "aria-label": `${label}: ${pending} pending`,
+        "aria-pressed": String(pendingOn),
+        onClick: () => {
+          ui.filter.account = null;
+          ui.mailboxPending = pendingOn ? null : { account };
+          applyFilter();
+        },
+      }, String(pending)));
+  };
+
+  return el("div", { class: "facet-group facet-group-hb", role: "group", "aria-label": "Handled by" },
+    el("h3", { class: "facet-title" }, "Handled by · all mailboxes"),
+    el("div", { class: "facet-hb-row facet-hb-head" },
+      el("span", { class: "facet-hb-name" }, ""),
+      el("span", { class: "facet-hb-done" }, "Done"),
+      el("span", { class: "facet-hb-pend" }, "Pending")),
+    ...summary.mailboxes.map((entry) => row(entry.account, entry.mailbox || "Mailbox", entry)),
+    row(ALL_MAILBOXES, "All", summary.totals));
+}
+
+function adminPendingNotice(snap) {
+  if (!snap.is_admin || !ui.mailboxPending || !snap.admin_summary) return null;
+  const { account } = ui.mailboxPending;
+  const isAll = account === ALL_MAILBOXES;
+  const entry = isAll
+    ? snap.admin_summary.totals
+    : snap.admin_summary.mailboxes.find((mailbox) => mailbox.account === account);
+  if (!entry) return null;
+  const label = isAll ? "All mailboxes" : entry.mailbox || "Mailbox";
+  return el("section", { class: "hb-pending-notice", role: "status" },
+    el("span", { class: "hb-pending-text" },
+      el("strong", null, `${label}: ${entry.pending} pending`),
+      " — still being worked across the mailboxes. They'll move to Completed here as each is finished."),
+    button("Dismiss", "secondary", () => { ui.mailboxPending = null; render(); }));
 }
 
 const DIRECTION_LABEL = { import: "Import", export: "Export", domestic: "Domestic" };
@@ -945,6 +1089,10 @@ function profileTags(profile) {
    Null on an older server that sends no automation block, so the page is
    unchanged there. The server enforces all of it; these are only the buttons. */
 function automationPanel(automation) {
+  if (document.body.dataset.maintenance === "true") {
+    return el("p", { class: "banner banner-amber", role: "status" },
+      "Automated processing and email delivery are paused. Existing records are read-only.");
+  }
   if (!automation) return null;
   if (automation.state === "running") {
     const reason = el("input", {
@@ -1073,6 +1221,7 @@ function requestCard(request, archived) {
         el("div", { class: "request-side" },
           mailboxTag(request.account),
           pill(request.status.label, request.status.tone),
+          canMarkResolved(request) ? resolveButton(request.request_id) : null,
           button("Open request", "primary", () => {
             ui.selected = request.request_id;
             ui.archived = Boolean(archived);
@@ -1080,6 +1229,10 @@ function requestCard(request, archived) {
             window.scrollTo(0, 0);
             refresh(true);
           }))),
+      request.final_reply_text === "" ? el("p", { class: "muted small" },
+        "Final reply has no readable message text.") : null,
+      request.final_reply_text ? el("div", { class: "completed-reply" },
+        el("h3", null, "Final reply to client"), el("p", null, request.final_reply_text)) : null,
       nextStepLine(request),
       request.waiting_replies
         ? el("p", { class: "waiting-note" },
@@ -1218,15 +1371,16 @@ function sectionShipment(detail) {
   const rows = detail.shipment.map((row) =>
     el("tr", { class: `row-${row.status}` },
       el("th", { scope: "row" }, row.label),
-      el("td", null, row.value || (row.status === "missing" ? "— missing" : "— not required")),
+      el("td", null, row.value || (row.status === "missing" ? "— missing" : row.status === "unknown" ? "— not stored" : "— not required")),
       el("td", null, row.source === "reply" ? pill("from reply", "blue") : null)));
   /* Warnings never make a shipment incomplete: they are listed apart, as
      figures to check, not as fields to ask the client for. */
-  const blocking = detail.validation.issues.filter((issue) => issue.severity !== "warning");
+  const validation = detail.validation || { issues: [], is_valid: null };
+  const blocking = validation.issues.filter((issue) => issue.severity !== "warning");
   const warnings = detail.cargo_warnings || [];
   return card(
     [el("h2", null, "Extracted shipment"),
-     pill(detail.validation.is_valid ? "VALID" : "INCOMPLETE", detail.validation.is_valid ? "green" : "amber"),
+     pill(validation.is_valid === null ? "VALIDATION NOT STORED" : validation.is_valid ? "VALID" : "INCOMPLETE", validation.is_valid ? "green" : "amber"),
      warnings.length ? pill("CHECK FIGURES", "amber") : null],
     el("table", { class: "shipment-table" }, el("tbody", null, ...rows)),
     blocking.length
@@ -1252,6 +1406,13 @@ function cargoCheckBanner(warnings, title) {
 function sectionClarification(detail) {
   const clar = detail.clarification;
   if (!clar) return null;
+  if (detail.read_only) return card([el("h2", null, "Persisted clarification draft"), pill("READ ONLY", "gray")],
+    el("p", { class: "muted small" }, clar.subject),
+    el("pre", { class: "email-body" }, clar.body_text),
+    el("p", { class: "muted small" },
+      detail.historical && detail.historical.draft_matches_request === false
+        ? "Draft checkpoint differs from the current request. Preserved as evidence; not reconciled."
+        : "Saved draft preview. The persisted request status and audit trail determine delivery history."));
   /* The operator's rewrite of the draft, if any. One written over a draft the
      desk has since replaced (a later round, a restart) is never sent: the
      questions in it would be the old ones. */
@@ -1265,7 +1426,12 @@ function sectionClarification(detail) {
       ? el("p", { class: "muted small" }, "Sent as rewritten by the approver, in place of the composed draft.")
       : null,
   ];
-  if (clar.awaiting_approval && !detail.is_enquiry) {
+  if (clar.delivery_uncertain) {
+    children.push(el("div", { class: "banner banner-amber" },
+      "Clarification delivery needs verification",
+      el("span", { class: "sub" },
+        "Check the mailbox’s Sent folder and ask an administrator to reconcile this draft.")));
+  } else if (clar.awaiting_approval && !detail.is_enquiry) {
     /* Extraction found no shipment in this message, so the "missing fields"
        are all of them and the draft would be a cargo questionnaire sent to
        whoever happened to email us. Offering the button here is how a
@@ -1607,6 +1773,23 @@ function excludedRateFacts(row) {
   ].filter(Boolean).join(" · ");
 }
 
+function resolveButton(requestId) {
+  return button("Mark as resolved", "secondary", () => {
+    const by = (ui.approver.trim() || window.prompt("Your name, for the record") || "").trim();
+    if (by) {
+      ui.approver = by;
+      post("manual-review/resolve", { by }, "Marking as resolved…", requestId);
+    }
+  }, ui.busy);
+}
+
+function canMarkResolved(request) {
+  return !request.awaiting_decision && request.status && [
+    "received", "extracted", "needs_info", "clarification_sent", "validated",
+    "rate_selected", "quotation_sent", "no_eligible_rate", "manual_review",
+  ].includes(request.status.state);
+}
+
 function sectionManualReview(detail) {
   /* Why a person has to take over, in the model's own words. Rendered only
      for a request that was actually escalated; an empty card would imply a
@@ -1628,6 +1811,9 @@ function sectionManualReview(detail) {
         (resolution.at ? ` at ${fmtStamp(resolution.at)}` : "") + "."),
       resolution.note ? el("p", { class: "resolution-note" }, resolution.note) : null,
       reasons);
+  }
+  if (!handedOver && canMarkResolved(detail)) {
+    return card([el("h2", null, "Finish the case")], resolveButton(detail.request_id));
   }
   if (!notes.length && !handedOver) return null;
   const body = [
@@ -2318,6 +2504,9 @@ function renderDetail() {
   renderTimeline(detail.timeline);
 
   const sections = [
+    detail.historical ? el("div", { class: "banner banner-amber", role: "status" },
+      detail.historical.notice,
+      el("span", { class: "sub" }, detail.historical.missing.join(" "))) : null,
     sectionEnquiry(detail),
     sectionShipment(detail),
     sectionClarification(detail),
@@ -2337,6 +2526,7 @@ function renderDetail() {
 
 function render() {
   if (!ui.snap) return;
+  document.getElementById("loading-msg").hidden = true;
   const dashboard = document.getElementById("view-dashboard");
   const detail = document.getElementById("view-detail");
   dashboard.hidden = ui.view !== "dashboard";
@@ -2364,6 +2554,11 @@ document.addEventListener("DOMContentLoaded", () => {
     ui.selected = null;
     ui.archived = false;
     refresh(true);
+  });
+
+  document.getElementById("sign-out").addEventListener("click", async () => {
+    await fetch("/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    window.location.assign("/login");
   });
 
   /* Draw whatever the server already knows, then keep watching. Reading the

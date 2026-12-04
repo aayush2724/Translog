@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 
 from tests.unit.fake_redis import FakeRedis, keys_of
 
+from translog_quote.errors import ContractViolation
+from translog_quote.interface.web.demonstration import MAX_TERMINAL_SKIP_RECORDS
 from translog_quote.interface.web.redis_state import RedisAuditLog, RedisDemonstrationStore
 from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 
@@ -33,6 +35,33 @@ def test_watermark_is_account_isolated() -> None:
     b = RedisDemonstrationStore(redis, account_id="account-b")
     assert b.current.last_poll_watermark is None
     assert "translog:store:account-a:watermark" in keys_of(redis)
+
+
+def test_terminal_skips_persist_across_restart_and_are_mailbox_isolated() -> None:
+    redis = FakeRedis()
+    now = datetime.now(UTC)
+    record = ("gmail-internal-id", "internal", now, now)
+    RedisDemonstrationStore(redis, account_id="account-a").record_terminal_skips((record,))
+
+    restarted = RedisDemonstrationStore(redis, account_id="account-a")
+    other = RedisDemonstrationStore(redis, account_id="account-b")
+    assert restarted.terminal_skips[record[0]].reason == "internal"
+    assert other.terminal_skips == {}
+
+
+def test_terminal_skip_storage_fails_closed_at_record_cap() -> None:
+    redis = FakeRedis()
+    store = RedisDemonstrationStore(redis, account_id="account-a")
+    now = datetime.now(UTC)
+    records = tuple((str(i), "internal", now, now) for i in range(MAX_TERMINAL_SKIP_RECORDS + 1))
+
+    try:
+        store.record_terminal_skips(records)
+    except ContractViolation as exc:
+        assert "limit" in str(exc)
+    else:
+        raise AssertionError("oversized terminal skip ledger must fail closed")
+    assert store.terminal_skips == {}
 
 
 def _event(request_id: str) -> AuditEvent:

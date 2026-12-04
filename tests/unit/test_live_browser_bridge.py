@@ -21,6 +21,7 @@ covered by its own regression at the foot of the file.
 
 from __future__ import annotations
 
+import json
 import tempfile
 from datetime import date
 from decimal import Decimal
@@ -35,10 +36,13 @@ from tests.unit.test_gmail_thread import (
     REPLY_EXTRACTION,
     ScriptedExtractor,
 )
+from tests.unit.test_openrouter_adapter import envelope
 from tests.unit.test_web_live import APPROVER, GrowingSource
 
 from translog_quote.adapters.clock import FixedClock
 from translog_quote.adapters.email import CollectingEmailSink
+from translog_quote.adapters.extraction import OpenRouterExtractionAdapter
+from translog_quote.adapters.webcargo import MockWebCargoAdapter
 from translog_quote.config import Settings, WebCargoMode
 from translog_quote.domain.extraction import ExtractedValue
 from translog_quote.domain.rates import (
@@ -61,6 +65,7 @@ from translog_quote.interface.jobs import (
 from translog_quote.interface.web import live_serialize
 from translog_quote.interface.web import live_session as live_session_module
 from translog_quote.interface.web.live_session import LiveSession
+from translog_quote.interface.worker import jobs as worker_jobs
 
 if TYPE_CHECKING:
     from translog_quote.interface.jobs import RateSearchJobRequest
@@ -665,3 +670,47 @@ def test_a_validated_request_with_a_past_ship_date_is_never_enqueued(
     assert request.rate_failure is not None
     assert "2024-09-26" in request.rate_failure
     assert "past" in request.rate_failure
+
+
+def test_normalized_extraction_reaches_worker_and_quotation_gate(
+    browser_settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    enquiry = _RESOLVABLE_ENQUIRY.model_dump(mode="json", exclude_none=True)
+    enquiry["cargo_type"]["unit"] = None
+    reply = REPLY_EXTRACTION.model_dump(mode="json", exclude_none=True)
+
+    class Transport:
+        def __init__(self) -> None:
+            self.responses = iter((enquiry, reply))
+
+        def post_chat_completion(self, _payload):
+            return envelope(json.dumps(next(self.responses)))
+
+    spy = QueueSpy()
+    _install_queue(monkeypatch, spy)
+    _forbid_demo_provider(monkeypatch)
+    monkeypatch.setattr(worker_jobs, "_resolve_provider", MockWebCargoAdapter)
+    session = LiveSession(
+        browser_settings,
+        source=GrowingSource((ENQUIRY,), (ENQUIRY, REPLY)),
+        sink=sink,
+        extractor=OpenRouterExtractionAdapter(transport=Transport(), model="test"),
+        clock=FixedClock(),
+    )
+
+    session.poll()
+    assert spy.enqueued == []
+    session.approve_clarification(by=APPROVER)
+    session.poll()
+    assert len(spy.enqueued) == 1
+    result = worker_jobs.run_rate_search(spy.enqueued[0].model_dump(mode="json"))
+    spy._fetch_returns = JobStatus(
+        job_id=JOB_ID, state=JobState.COMPLETED, result=RateSearchJobResult.model_validate(result)
+    )
+    session.poll()
+
+    request = _only(session)
+    assert request.awaiting_quotation_decision
+    assert request.rates is not None and request.rates.selection is not None
+    assert not request.quotation_sent
+    assert sum(message.to_address == request.client_address for message in sink.sent) == 1

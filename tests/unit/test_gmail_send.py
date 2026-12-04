@@ -90,6 +90,12 @@ def test_the_mime_message_carries_the_configured_sender() -> None:
     assert mime["Subject"] == MESSAGE.subject
 
 
+def test_system_mail_carries_the_request_reference() -> None:
+    message = MESSAGE.model_copy(update={"request_id": "account-g:R-42"})
+    mime = decoded({"raw": build_mime(message, sender_address=SENDER)})
+    assert mime["X-Translog-Request-Id"] == "account-g:R-42"
+
+
 def test_the_body_survives_the_round_trip_unchanged() -> None:
     mime = decoded({"raw": build_mime(MESSAGE, sender_address=SENDER)})
 
@@ -354,3 +360,20 @@ def test_no_error_message_repeats_a_credential(tmp_path: Path) -> None:
     message = str(excinfo.value)
     for secret in ("not-a-real-refresh-token", "not-a-real-client-secret", "not-a-real-client-id"):
         assert secret not in message
+
+
+def test_clarification_send_does_not_retry_an_ambiguous_server_error(tmp_path: Path) -> None:
+    client = RecordingClient(ok({"access_token": "at"}), httpx.Response(503))
+    transport = HttpxGmailSendTransport(
+        token_path=write_token(tmp_path),
+        timeout_seconds=5,
+        max_retries=3,
+        client=client,  # type: ignore[arg-type]
+    )
+    sink = GmailEmailSink(transport, sender_address=SENDER)
+
+    with pytest.raises(TransientFailure):
+        sink.send_once(MESSAGE)
+
+    assert len(client.requests) == 2  # one token request, one Gmail send POST
+    assert sink.sent == []

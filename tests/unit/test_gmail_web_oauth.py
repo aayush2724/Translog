@@ -172,3 +172,24 @@ def test_revoke_reports_google_s_answer_and_never_raises() -> None:
     assert parse_qs(posted[0].content.decode()) == {"token": ["rt-1"]}
     assert consent_with(refused).revoke("rt-1") is False
     assert consent_with(down).revoke("rt-1") is False
+
+
+def test_read_only_consent_does_not_request_send_or_inherit_previous_scopes() -> None:
+    consent = GoogleWebConsent(
+        client_id="test",
+        client_secret="test",
+        redirect_uri=REDIRECT,
+        scopes=(GMAIL_READONLY_SCOPE,),
+    )
+    try:
+        query = parse_qs(
+            urlsplit(
+                consent.authorization_url(
+                    state="st", code_challenge="chal", login_hint="emp@example.com"
+                )
+            ).query
+        )
+        assert query["scope"] == [GMAIL_READONLY_SCOPE]
+        assert query["include_granted_scopes"] == ["false"]
+    finally:
+        consent.close()

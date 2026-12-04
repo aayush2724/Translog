@@ -54,7 +54,9 @@ class ScriptedExtractor:
         self._results = list(results)
         self.calls: list[str] = []
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
+    def extract_shipment(
+        self, text: str, *, asked_about: tuple[str, ...] = (), subject: str | None = None
+    ) -> ExtractionResult:
         self.calls.append(text)
         return self._results.pop(0)
 
@@ -140,6 +142,27 @@ def approve_and_reply(
 
 
 # --- routing a first enquiry ----------------------------------------------------
+
+
+def test_carrier_status_notification_is_recorded_without_extraction() -> None:
+    router, sink, store = build()
+    message = enquiry().model_copy(update={
+        "from_address": "SkyChain@emirates.com",
+        "subject": "Status notification for JRN 66663112 AWB 176-69031550 AMD/LUN",
+    })
+
+    result = router.route(message)
+
+    assert result.ignored
+    assert router.already_processed(message.message_id)
+    assert store.all_threads()
+    assert sink.sent == []
+
+
+def test_rate_enquiry_mentioning_status_is_not_filtered() -> None:
+    router, _, _ = build(ENQUIRY_EXTRACTION)
+    message = enquiry().model_copy(update={"subject": "Rate request and status notification"})
+    assert router.route(message).outcome is not None
 
 
 def test_a_first_enquiry_starts_a_new_request_and_is_recorded_as_a_thread() -> None:

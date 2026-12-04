@@ -240,6 +240,12 @@ class GmailSettings(BaseModel):
     ever: absent means the Gmail source refuses to build, and the adapter
     additionally refuses to run against any mailbox other than this one."""
 
+    company_domains: list[str] = Field(default_factory=list)
+    """Exact sender domains to skip entirely as internal mail (case-insensitive).
+    TRANSLOG_GMAIL__COMPANY_DOMAINS is a JSON list, e.g. ["company.example"].
+    Empty disables domain filtering. Never inferred from a mailbox address;
+    subdomains must be configured separately."""
+
     client_secret_path: Path = Path(".secrets/gmail_client_secret.json")
     """The OAuth client file downloaded from Google Cloud console (Desktop
     app). Read only by the one-time `gmail-auth` consent command."""
@@ -268,6 +274,33 @@ class GmailSettings(BaseModel):
     watermark only advances to the newest message actually handled, so the
     remainder is picked up next poll."""
 
+    fetch_get_budget: int = Field(default=50, ge=1, le=2000)
+    """Hard per-poll ceiling on actual ``messages.get`` attempts for the
+    operations date-bounded fetch (across all mail, including internal and
+    already-handled messages that are skipped after download).
+
+    Gmail charges quota units per ``messages.get`` regardless of whether the
+    downloaded message is kept or discarded. Without a ceiling, a mailbox whose
+    overlap window widens after a quota-induced freeze fires hundreds of gets
+    per poll, re-tripping the quota limit and preventing the watermark from
+    advancing — a self-sustaining freeze spiral. This ceiling breaks the loop.
+
+    Budget exhaustion is a normal, bounded outcome: the watermark advances only
+    to the newest examined timestamp, so unexamined messages are picked up on
+    the next poll with no loss. Skip-before-get paths (memoised already-seen
+    and in-session quarantine) do not consume the budget.
+
+    Default 50: verified against Gmail's published quota table. The production
+    403 is "Units per minute per user"; messages.get with format=full costs 60
+    quota units; messages.list costs 5 units per page (100 results/page);
+    messages.send costs 100 units. Per-user per-minute limit: 6,000 units.
+    Per-poll cost: (list_pages × 5) + (gets × 60). For a 289-message window
+    after Fix B (3 list pages + 50 gets): 15 + 3,000 = 3,015 units/poll. At
+    90 s poll intervals that averages ~2,010 units/min — 33 % of the 6,000
+    units/min limit, leaving ~4,000 units/min headroom for sends, retries, and
+    other API calls. A 6-day backlog of ~500 messages drains in roughly 10
+    polls (≈ 15 min)."""
+
     timeout_seconds: int = Field(default=30, gt=0)
     max_retries: int = Field(default=2, ge=0)
     retry_backoff_seconds: float = Field(default=2.0, ge=0)
@@ -284,7 +317,7 @@ class GmailSettings(BaseModel):
     """Master switch for outbound Gmail. Off unless explicitly turned on.
 
     Off is the safe default: with it off `build_gmail_email_sink` refuses, and
-    every demo falls back to the outbox sink that delivers nothing. Nobody
+    the live dashboard rejects delivery before approval or dispatch. Nobody
     mails a real client because a token file happened to be present.
     """
 
@@ -334,6 +367,9 @@ class OnboardingSettings(BaseModel):
     tokens it is read straight from ``TRANSLOG_TOKEN_ENCRYPTION_KEY`` so it never
     travels inside a settings object that gets logged or dumped.
     """
+
+    reconnect_only: bool = False
+    """Accept grants into quarantine on a disconnected, non-polling dashboard."""
 
     public_base_url: str | None = None
     """The HTTPS origin this deployment is reached at, e.g.
@@ -491,6 +527,38 @@ class GmailAccount(BaseModel):
 
 
 class DemoSettings(BaseModel):
+    history_only: bool = False
+    """Serve the durable historical viewer without constructing live workflows.
+
+    Independent of maintenance: a permanent read-only deployment option. Uses
+    the same fail-closed HTTP mutation gate and needs no Gmail/model credentials.
+    Normal live deployments leave this false and overlay disconnected history.
+    """
+
+    history_manifest: Path | None = None
+    """Explicit mailbox identity → durable namespace manifest for read-only views.
+
+    Contains identity metadata only, never Gmail grants. Required for credential-
+    free historical startup. Active live sessions retain their normal workflow;
+    disconnected mapped mailboxes are served from durable Redis independently.
+    """
+
+    history_manifest_json: str | None = None
+    """Alternative inline manifest for platforms with service variables only.
+
+    Supply either this or history_manifest, never both. Contains mailbox
+    identity metadata only; no Gmail credential or encryption key is required.
+    """
+
+    maintenance_read_only: bool = False
+    """Serve health and dashboard reads while rejecting all workflow writes.
+
+    Also prevents mailbox polling from starting. The pricing worker observes
+    the same setting and exits before opening Redis or the browser. This is an
+    application-level maintenance control; direct Redis writers must be stopped
+    separately during a cutover.
+    """
+
     fixtures_dir: Path = Path("fixtures/scenarios")
     """Full end-to-end demo bundles (Phase 8): emails, cached model responses
     and rate sets, grouped per S1-S4 business scenario."""

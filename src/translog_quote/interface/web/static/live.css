@@ -406,6 +406,26 @@ h1 { font-size: 1.3rem; font-weight: 600; }
 .page-head { margin-bottom: 1.25rem; }
 .request-title { font-size: 1.05rem; font-weight: 600; }
 .eyebrow { color: #98a1b2; letter-spacing: 0.08em; }
+#view-dashboard .page-head h1 {
+  font-size: clamp(1.55rem, 2.6vw, 2.25rem);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+}
+#dashboard-list .request-card {
+  padding: clamp(0.85rem, 1.4vw, 1.25rem);
+  overflow-wrap: anywhere;
+}
+#dashboard-list .request-title { line-height: 1.35; }
+#dashboard-list .eyebrow { color: #677487; }
+.pending-you .request-card { border-inline-start: 3px solid #d79d39; }
+.pending-client .request-card { border-inline-start: 3px solid #72a3d7; }
+.pending-desk .request-card { border-inline-start: 3px solid #a0aaba; }
+#dashboard-list .next-step {
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.5rem;
+  background: #f2f5f9;
+}
+#dashboard-list .next-step-action { background: #fff6e3; }
 
 /* ------------------------------------------------ the search strip */
 
@@ -796,14 +816,36 @@ h1 { font-size: 1.3rem; font-weight: 600; }
 .count-tile {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 0.15rem;
   padding: 0.9rem 1rem;
   background: var(--wc-card);
   border: 1px solid var(--wc-line);
   border-radius: 0.6rem;
   box-shadow: var(--wc-shadow);
+  /* The tiles are filter buttons; strip the browser button chrome and make
+     the whole tile read and behave as one clickable surface. */
+  width: 100%;
+  font: inherit;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
 }
-.count-num { font-size: 1.9rem; font-weight: 600; line-height: 1.1; color: var(--wc-ink); }
+.count-tile:hover { border-color: var(--wc-accent); }
+.count-tile:focus-visible { outline: 2px solid var(--wc-accent); outline-offset: 2px; }
+.count-tile-on {
+  border-color: var(--wc-accent);
+  background: var(--wc-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--wc-accent), var(--wc-shadow);
+}
+.count-num {
+  font-size: 1.9rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  color: var(--wc-ink);
+}
 .count-label { font-size: 0.78rem; letter-spacing: 0.04em; color: var(--muted); }
 .count-pending .count-num { color: var(--amber-ink); }
 .count-quoted .count-num { color: var(--success-ink); }
@@ -826,6 +868,71 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   .count-tile { padding: 0.7rem; }
   .count-num { font-size: 1.5rem; }
 }
+
+/* --- Admin: "Handled by" column as an all-mailbox Completed/Pending table --- */
+.facet-hb-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 2.6rem 3.2rem;
+  gap: 0.4rem;
+  align-items: baseline;
+  padding: 0.2rem 0;
+  font-size: 0.85rem;
+}
+.facet-hb-head {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-bottom: 1px solid var(--wc-line);
+  padding-bottom: 0.25rem;
+  margin-bottom: 0.1rem;
+}
+.facet-hb-name { color: var(--text); overflow-wrap: anywhere; text-align: left; }
+.facet-hb-done,
+.facet-hb-pend { text-align: right; font-variant-numeric: tabular-nums; }
+.facet-hb-head .facet-hb-done,
+.facet-hb-head .facet-hb-pend { padding-right: 0.25rem; }
+.facet-hb-done { color: var(--wc-accent); font-weight: 600; }
+.facet-hb-pend { color: var(--muted); }
+/* The two numbers are each a button: strip chrome, keep them right-aligned,
+   underline-on-hover so they read as clickable, highlight the active one. */
+.facet-hb-num {
+  font: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0.05rem 0.25rem;
+  border-radius: 0.25rem;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.facet-hb-num:hover { background: var(--wc-accent-soft); text-decoration: underline; }
+.facet-hb-num:focus-visible { outline: 2px solid var(--wc-accent); outline-offset: 1px; }
+.facet-hb-on { background: var(--wc-accent-soft); color: var(--wc-accent); font-weight: 700; }
+.facet-hb-total {
+  border-top: 1px solid var(--wc-line);
+  margin-top: 0.15rem;
+  padding-top: 0.35rem;
+  font-weight: 700;
+}
+.facet-hb-total .facet-hb-pend { color: var(--text); }
+
+/* The in-progress notice shown when a Pending number is clicked. */
+.hb-pending-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin: 0 0 1.25rem;
+  padding: 0.7rem 1rem;
+  background: var(--wc-accent-soft);
+  border: 1px solid var(--wc-line);
+  border-left: 3px solid var(--wc-accent);
+  border-radius: 0.5rem;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+.hb-pending-text { flex: 1 1 18rem; }
 
 /* --- Active leads the page ------------------------------------------------- */
 
@@ -894,12 +1001,42 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   color: var(--wc-ink);
 }
 .archive-count { background: #5f6b7d; }
-.archive-controls {
-  display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1.2fr) auto auto;
-  gap: 0.6rem;
-  margin: 0 0 0.8rem;
+.request-search {
+  margin: 0 0 1rem;
+  padding: clamp(1rem, 2.1vw, 1.65rem);
+  border: 1px solid #e5dcf5;
+  border-radius: 1rem;
+  color: var(--wc-ink);
+  background: #f6f2fc;
+  box-shadow: var(--wc-shadow);
 }
+.request-search-label {
+  display: block;
+  margin-bottom: 0.6rem;
+  font-size: 1.1rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+.request-search-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 0.6rem;
+}
+.request-search-controls .archive-search {
+  min-height: 2.8rem;
+  padding-inline: 0.85rem;
+  color: var(--wc-ink);
+  border: 1px solid #d8cbe9;
+  border-radius: 0.6rem;
+}
+.request-search-controls .btn { min-height: 2.8rem; border-radius: 0.6rem; }
+.request-search-controls .btn-secondary {
+  color: var(--wc-accent-deep);
+  background: var(--wc-card);
+  border-color: #d8cbe9;
+}
+.request-search-controls .btn-secondary:hover:not(:disabled) { background: var(--wc-accent-soft); }
+.request-search-controls :focus-visible { outline: 2px solid var(--wc-accent); outline-offset: 3px; }
 .archive-search,
 .archive-select {
   padding: 0.5rem 0.7rem;
@@ -910,6 +1047,7 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   min-width: 0;
 }
 .archive-results { display: grid; gap: 1rem; }
+.archive-select { max-width: 100%; margin-bottom: 0.5rem; }
 .outcome-count {
   display: inline-flex;
   align-items: center;
@@ -924,7 +1062,9 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   letter-spacing: 0;
 }
 @media (max-width: 720px) {
-  .archive-controls { grid-template-columns: 1fr; }
+  .request-search-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .request-search-controls .archive-search { grid-column: 1 / -1; }
+  .request-search-controls .btn:only-of-type { grid-column: 1 / -1; }
 }
 
 /* --- the filter bar ------------------------------------------------------ */
@@ -948,6 +1088,9 @@ h1 { font-size: 1.3rem; font-weight: 600; }
 }
 @media (min-width: 1180px) {
   .facets { grid-template-columns: 0.9fr 0.7fr 0.8fr 1.6fr 1fr; }
+  .facets:has(.facet-group-hb) {
+    grid-template-columns: 0.9fr 0.7fr 0.8fr 1.4fr 1.25fr;
+  }
 }
 .facet-group { min-width: 0; }
 .facet-title {
@@ -1109,3 +1252,22 @@ h1 { font-size: 1.3rem; font-weight: 600; }
 .is-updating .pager,
 .is-updating .outcome-summary { opacity: 0.45; transition: opacity 0.2s; }
 .archive-updating { margin: 0 0 0.6rem; }
+
+.completed-reply p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow-y: auto; }
+
+/* Compact maintenance status above the dashboard and request detail. */
+body[data-maintenance="true"] .container { padding-top: 1.25rem; }
+.maintenance-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.65rem;
+}
+.maintenance-banner strong { font-weight: 700; }
+.maintenance-banner span { font-weight: 400; }
+.maintenance-warning { flex-basis: 100%; }
+
+@media (max-width: 480px) {
+  .topbar { flex-wrap: wrap; row-gap: 0.65rem; }
+  .live { flex-wrap: wrap; }
+}

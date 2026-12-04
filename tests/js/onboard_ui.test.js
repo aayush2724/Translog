@@ -45,6 +45,7 @@ function page(location, fetchStub) {
   const assigned = [];
   const replaced = [];
   const document = {
+    body: { dataset: {} },
     createElement: (tag) => new Node(tag),
     createTextNode: (text) => { const n = new Node("#text"); n._text = text; return n; },
     getElementById: (id) => (byId[id] = byId[id] || new Node("div")),

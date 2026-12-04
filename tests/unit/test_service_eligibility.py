@@ -325,21 +325,13 @@ def test_a_door_dead_end_with_returned_rates_goes_to_a_person_not_the_client(
     assert client_mail == [], "nothing is sent to the client automatically"
 
 
-def test_a_zero_row_dead_end_notifies_once_and_persists_the_closed_state(
+def test_a_zero_row_dead_end_routes_to_manual_review_no_automatic_email(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The search returned no rows at all — the one case that still emails the
-    client. The notice is sent exactly once and CLOSED_NO_RATES is committed
-    durably.
-
-    The durable commit is what stops a restart re-running the search and sending
-    a second notice (rate outcomes are otherwise not persisted). A second poll
-    in the same run must also send nothing further — the in-memory guard.
-    """
+    """The search returned no rows at all → MANUAL_REVIEW for operator to handle.
+    No automatic email is sent to the client."""
     store = InMemoryStore()
     sink = CollectingEmailSink()
-    # This session runs on the real clock, so the stated date lands far ahead;
-    # the horizon hand-over is off here — this test is about the notice itself.
     no_horizon = settings.model_copy(
         update={"webcargo": settings.webcargo.model_copy(update={"search_horizon_days": 0})}
     )
@@ -359,14 +351,8 @@ def test_a_zero_row_dead_end_notifies_once_and_persists_the_closed_state(
     session.poll()
 
     request = next(iter(session.requests.values()))
-    # Durably closed, so a restart restores it as history and never re-notifies.
     stored = store.get_request(request.request_id)
     assert stored is not None
-    assert stored.state is RequestState.CLOSED_NO_RATES
-    sent_after_first = len(sink.sent)
-
-    # A second poll re-ingests nothing new and must not re-send the notice.
-    session.poll()
-    assert len(sink.sent) == sent_after_first
+    assert stored.state is RequestState.MANUAL_REVIEW
     client_mail = [m for m in sink.sent if m.to_address == "client@example.com"]
-    assert len(client_mail) == 1
+    assert len(client_mail) == 0, "no automatic email; operator handles it from the dashboard"

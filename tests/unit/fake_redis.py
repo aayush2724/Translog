@@ -12,6 +12,7 @@ commands are cheaper to model directly than to take on a dependency.
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -40,6 +41,24 @@ class FakeRedis:
         created = 0 if _b(key) in self._hashes.get(name, {}) else 1
         self._hashes.setdefault(name, {})[_b(key)] = _b(value)
         return created
+
+    def hsetnx(self, name: str, key: object, value: object) -> int:
+        if _b(key) in self._hashes.get(name, {}):
+            return 0
+        return self.hset(name, key, value)
+
+    def eval(self, script: str, numkeys: int, *args: object) -> int:
+        assert numkeys == 4 and "HSETNX" in script
+        drafts, claims, requests, threads, key, expected, state, message_ids = args
+        if self.hget(str(drafts), key) != _b(expected):
+            return 0
+        request = json.loads(self.hget(str(requests), key) or "{}")
+        thread = json.loads(self.hget(str(threads), key) or "{}")
+        if request.get("state", "") != state or thread.get("message_ids", []) != json.loads(
+            str(message_ids)
+        ):
+            return 0
+        return self.hsetnx(str(claims), key, "1")
 
     def hgetall(self, name: str) -> dict[bytes, bytes]:
         return dict(self._hashes.get(name, {}))
@@ -100,14 +119,18 @@ class _FakePipeline:
 
     def __init__(self, redis: FakeRedis) -> None:
         self._redis = redis
-        self._ops: list[tuple[str, object, object]] = []
+        self._ops: list[tuple[str, tuple[object, ...]]] = []
 
     def hset(self, name: str, key: object, value: object) -> _FakePipeline:
-        self._ops.append((name, key, value))
+        self._ops.append(("hset", (name, key, value)))
+        return self
+
+    def hdel(self, name: str, key: object) -> _FakePipeline:
+        self._ops.append(("hdel", (name, key)))
         return self
 
     def execute(self) -> list[int]:
-        results = [self._redis.hset(name, key, value) for name, key, value in self._ops]
+        results = [getattr(self._redis, method)(*args) for method, args in self._ops]
         self._ops = []
         return results
 

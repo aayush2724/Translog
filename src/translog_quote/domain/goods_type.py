@@ -66,7 +66,7 @@ DEFAULT_SPECIAL_HANDLING: tuple[str, ...] = (
 
 #: Characters flattened to spaces before matching, so punctuation and bracketed
 #: qualifiers do not defeat an otherwise-exact phrase.
-_PUNCTUATION = str.maketrans({ch: " " for ch in "-,()/"})
+_PUNCTUATION = str.maketrans(dict.fromkeys("-,()/", " "))
 
 
 def _normalise(text: str | None) -> str:

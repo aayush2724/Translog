@@ -32,6 +32,32 @@ if [ "$(id -u)" = "0" ]; then
     env HOME="${RUN_AS_HOME:-/tmp}" USER="$RUN_AS" LOGNAME="$RUN_AS" "$0" "$@"
 fi
 
+# Historical maintenance uses durable records and the existing login stores.
+# Preserve any mounted files untouched and do not materialise or stage Gmail
+# credentials at all, even if an old accounts-dir variable is still present.
+for historical_runtime in "${TRANSLOG_DEMO__MAINTENANCE_READ_ONLY:-false}" \
+                          "${TRANSLOG_DEMO__HISTORY_ONLY:-false}"; do
+  case "${historical_runtime,,}" in
+    true|1|yes|on|t|y)
+      log "historical dashboard: skipping Gmail secret provisioning and account staging"
+      exec "$@"
+      ;;
+    false|0|no|off|f|n) ;;
+    *) log "ERROR: invalid read-only flag; refusing credential provisioning"; exit 78 ;;
+  esac
+done
+
+# Hosted recovery stages account metadata from the preserved identity manifest.
+# The encrypted active grant store is read in place and is never copied.
+if [ "${TRANSLOG_HOSTED_ROSTER_STAGING:-false}" = "true" ]; then
+  if [ -n "${TRANSLOG_SECRET_FILES_TGZ_B64:-}" ]; then
+    log "ERROR: hosted roster staging rejects legacy secret bundles"
+    exit 78
+  fi
+  python -m translog_quote.interface.web.stage_hosted_roster
+  exec "$@"
+fi
+
 # 1. Secret files from the one variable. Absent variable = single-account
 #    mode with token paths supplied some other way; not an error here, the
 #    server reports missing credentials itself.

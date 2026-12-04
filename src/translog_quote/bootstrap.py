@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     )
     from translog_quote.ports.mailbox_consent import MailboxConsent
     from translog_quote.ports.mailbox_credentials import MailboxCredentialStore
+    from translog_quote.ports.store import DraftStorePort
 
 __all__ = [
     "Settings",
@@ -119,6 +120,8 @@ def build_gmail_email_source(
     is_internal: Callable[[RawEmail], bool] | None = None,
     sent_by_us: Callable[[], Collection[str]] | None = None,
     seen: Callable[[str], bool] | None = None,
+    get_budget: int | None = None,
+    quarantined_ids: frozenset[str] | None = None,
 ) -> EmailSource:
     """An `EmailSource` over one Gmail mailbox (Phase 10.3).
 
@@ -184,6 +187,13 @@ def build_gmail_email_source(
         # draft cannot keep spending the oldest-first fetch budget and starve
         # newer mail behind it. Operations path only; None elsewhere.
         seen=seen,
+        # Hard ceiling on messages.get calls per poll, independent of the
+        # client-message fetch_cap. Prevents quota-freeze spirals on mailboxes
+        # with large overlap windows (e.g., after a quota-induced hold).
+        get_budget=get_budget,
+        # Gmail ids that failed to parse in a previous session, loaded from
+        # the durable quarantine store. Skipped pre-get on restart.
+        quarantined_ids=quarantined_ids,
     )
 
 
@@ -293,8 +303,7 @@ def account_state_dir(settings: Settings, account_id: str) -> Path:
     """
     if not is_valid_account_id(account_id):
         raise ValueError(
-            f"account_id {account_id!r} is not a safe slug; "
-            "refusing to build a state path from it."
+            f"account_id {account_id!r} is not a safe slug; refusing to build a state path from it."
         )
     base = settings.demo.state_dir
     if settings.gmail.accounts_dir is None:
@@ -311,7 +320,7 @@ def _state_dir_for(settings: Settings, account_id: str | None) -> Path:
     return account_state_dir(settings, account_id)
 
 
-def build_persistent_store(settings: Settings, *, account_id: str | None = None) -> StorePort:
+def build_persistent_store(settings: Settings, *, account_id: str | None = None) -> DraftStorePort:
     """A store that outlives the process, under the git-ignored state directory.
 
     Asked for explicitly. The in-memory store stays the default everywhere, so
@@ -563,13 +572,15 @@ def build_mailbox_consent(settings: Settings) -> MailboxConsent | None:
         client_id=onboarding.google_client_id,
         client_secret=onboarding.google_client_secret.get_secret_value(),
         redirect_uri=onboarding.redirect_uri,
+        scopes=tuple(sorted(hosted_required_scopes(settings))),
     )
 
 
-def hosted_required_scopes() -> frozenset[str]:
+def hosted_required_scopes(settings: Settings) -> frozenset[str]:
+    from translog_quote.adapters.email.gmail import GMAIL_READONLY_SCOPE
     from translog_quote.adapters.email.gmail_web_oauth import REQUIRED_SCOPES
 
-    return frozenset(REQUIRED_SCOPES)
+    return frozenset(REQUIRED_SCOPES if settings.gmail.send_enabled else (GMAIL_READONLY_SCOPE,))
 
 
 def _hosted_token_provider(settings: Settings, account: GmailAccount) -> Callable[[], Any]:
@@ -694,6 +705,7 @@ def build_quotation_stage(
     sink: EmailSink,
     approval: ApprovalPort,
     store: StorePort | None = None,
+    delivery_store: DraftStorePort,
     audit: AuditSink | None = None,
     clock: ClockPort | None = None,
 ) -> QuotationStage:
@@ -730,6 +742,7 @@ def build_quotation_stage(
         clock=clock or build_fixed_clock(),
         approver_address=approver_address,
         store=store,
+        delivery_store=delivery_store,
         audit=audit,
         branding=branding,
     )
@@ -895,7 +908,10 @@ def build_browser_rate_provider(settings: Settings) -> RateSearchPort:
         )
 
     return WebCargoBrowserAdapter(
-        manager=ManagedBrowser(lambda: launch_persistent_chromium(settings)),
+        manager=ManagedBrowser(
+            lambda: launch_persistent_chromium(settings),
+            idle_timeout_seconds=None,
+        ),
         base_url=base_url,
         wrap_page=PlaywrightWebCargoDriver,
         search_timeout_seconds=settings.webcargo.search_timeout_seconds,

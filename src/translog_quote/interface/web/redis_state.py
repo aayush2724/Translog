@@ -8,6 +8,7 @@ those file-backed ones API-for-API so ``LiveSession`` uses them interchangeably,
 backed by Redis keys namespaced per account and kept apart from the RQ keys::
 
     translog:store:<account_id>:watermark   String  Demonstration JSON
+    translog:store:<account_id>:quarantine  String  QuarantineRecord list JSON (separate key)
     translog:store:<account_id>:audit        List    RPUSH AuditEvent JSON
 
 Only selected when ``demo.durable_backend == "redis"`` (production); local, demo
@@ -18,7 +19,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from translog_quote.interface.web.demonstration import Demonstration
+from translog_quote.errors import ContractViolation
+from translog_quote.interface.web.demonstration import (
+    MAX_TERMINAL_SKIP_RECORDS,
+    TERMINAL_SKIP_TTL_SECONDS,
+    Demonstration,
+    TerminalSkipRecord,
+)
 from translog_quote.observability import get_logger
 from translog_quote.pipeline.audit import AuditEvent
 
@@ -55,11 +62,54 @@ class RedisDemonstrationStore:
         self._client = client
         account = account_id or "default"
         self._key = f"{STORE_NAMESPACE}:{account}:watermark"
+        self._quarantine_key = f"{STORE_NAMESPACE}:{account}:quarantine"
+        self._terminal_skips_key = f"{STORE_NAMESPACE}:{account}:terminal-skips"
         self.current = self._load()
+        self.quarantine_records = self._load_quarantine()
+        self.terminal_skips = self._load_terminal_skips()
 
     @property
     def path(self) -> str:
         return self._key
+
+    def _load_quarantine(self) -> tuple:  # type: ignore[type-arg]
+        from translog_quote.interface.web.demonstration import QuarantineRecord
+
+        raw = self._client.get(self._quarantine_key)
+        if raw is None:
+            return ()
+        try:
+            import json
+
+            data = json.loads(_text(raw))
+            return tuple(QuarantineRecord.model_validate(r) for r in data)
+        except (ValueError, Exception) as exc:  # noqa: BLE001
+            _log.warning(
+                "Could not read %s (%s); starting with empty quarantine", self._quarantine_key, exc
+            )
+            return ()
+
+    def _load_terminal_skips(self) -> dict[str, TerminalSkipRecord]:
+        import json
+
+        raw = self._client.get(self._terminal_skips_key)
+        if raw is None:
+            return {}
+        try:
+            data = json.loads(_text(raw))
+            if not isinstance(data, list) or len(data) > MAX_TERMINAL_SKIP_RECORDS:
+                raise ValueError("terminal skip record limit exceeded")
+            from datetime import UTC, datetime, timedelta
+
+            expiry = datetime.now(UTC) - timedelta(days=30)
+            records = (TerminalSkipRecord.model_validate(item) for item in data)
+            return {
+                record.gmail_id: record
+                for record in records
+                if record.first_seen >= expiry
+            }
+        except (ValueError, TypeError) as exc:
+            raise ContractViolation("Could not load bounded Gmail terminal-skip state") from exc
 
     def _load(self) -> Demonstration:
         raw = self._client.get(self._key)
@@ -74,8 +124,8 @@ class RedisDemonstrationStore:
             return Demonstration()
 
     def save(self, demonstration: Demonstration) -> None:
-        self.current = demonstration
         self._client.set(self._key, demonstration.model_dump_json())
+        self.current = demonstration
 
     def start(self, at: datetime) -> Demonstration:
         started = Demonstration(started_at=at)
@@ -88,6 +138,46 @@ class RedisDemonstrationStore:
         if updated is not self.current:
             self.save(updated)
         return updated
+
+    def record_quarantine(self, records: tuple) -> None:  # type: ignore[type-arg]
+        """Persist quarantine records to a separate Redis key; does not touch the watermark."""
+        import json
+
+        from translog_quote.interface.web.demonstration import QuarantineRecord
+
+        typed: tuple[QuarantineRecord, ...] = tuple(records)
+        self._client.set(
+            self._quarantine_key,
+            json.dumps([r.model_dump(mode="json") for r in typed]),
+        )
+        self.quarantine_records = typed
+
+    def record_terminal_skips(
+        self,
+        records: tuple[tuple[str, str, datetime | None, datetime], ...],
+    ) -> None:
+        """Persist a capped mailbox-local ledger before advancing its watermark."""
+        import json
+
+        if len(records) > MAX_TERMINAL_SKIP_RECORDS:
+            raise ContractViolation("Terminal skip record limit exceeded; mailbox checkpoint held")
+        typed = tuple(
+            TerminalSkipRecord.model_validate(
+                {
+                    "gmail_id": gmail_id,
+                    "reason": reason,
+                    "internal_ts": internal_ts,
+                    "first_seen": first_seen,
+                }
+            )
+            for gmail_id, reason, internal_ts, first_seen in records
+        )
+        self._client.set(
+            self._terminal_skips_key,
+            json.dumps([record.model_dump(mode="json") for record in typed]),
+            ex=TERMINAL_SKIP_TTL_SECONDS,
+        )
+        self.terminal_skips = {record.gmail_id: record for record in typed}
 
     def record_watermark(self, at: datetime) -> Demonstration:
         """Persist the mail cutoff after a successful poll, so a restart resumes
