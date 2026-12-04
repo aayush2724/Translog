@@ -18,8 +18,10 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from tests.unit.test_gmail_thread import ScriptedExtractor, StubSource
 
+from translog_quote import bootstrap
 from translog_quote.adapters.clock import FixedClock
 from translog_quote.adapters.email import CollectingEmailSink
 from translog_quote.adapters.store import InMemoryStore
@@ -257,6 +259,32 @@ def test_the_no_rates_close_stamps_and_persists_the_settle_time(tmp_path: object
     persisted = durable.get_request("R-1")
     assert persisted is not None
     assert persisted.settled_at == NOW
+
+
+def test_no_rates_delivery_claim_prevents_a_duplicate_after_restart(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sink = CollectingEmailSink()
+    durable = InMemoryStore()
+    durable.save_request(_stored("R-1", RequestState.VALIDATED))
+    durable.save_thread(Thread(request_id="R-1", message_ids=("<m>",)))
+    session = _session(_settings(tmp_path), durable=durable, sink=sink)
+    commit = bootstrap.commit_request
+
+    def crash_after_delivery(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("simulated process loss before request commit")
+
+    monkeypatch.setattr(bootstrap, "commit_request", crash_after_delivery)
+    with pytest.raises(RuntimeError, match="simulated process loss"):
+        session._notify_no_rates(session.requests["R-1"])  # noqa: SLF001
+    assert len(sink.sent) == 1
+
+    monkeypatch.setattr(bootstrap, "commit_request", commit)
+    restarted = _session(_settings(tmp_path), durable=durable, sink=sink)
+    restarted._notify_no_rates(restarted.requests["R-1"])  # noqa: SLF001
+
+    assert len(sink.sent) == 1
+    assert restarted.requests["R-1"].state is RequestState.CLOSED_NO_RATES
 
 
 def test_the_settle_time_is_set_once_and_never_moves(tmp_path: object) -> None:

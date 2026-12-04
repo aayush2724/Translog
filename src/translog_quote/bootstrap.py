@@ -577,10 +577,13 @@ def build_mailbox_consent(settings: Settings) -> MailboxConsent | None:
 
 
 def hosted_required_scopes(settings: Settings) -> frozenset[str]:
-    from translog_quote.adapters.email.gmail import GMAIL_READONLY_SCOPE
     from translog_quote.adapters.email.gmail_web_oauth import REQUIRED_SCOPES
 
-    return frozenset(REQUIRED_SCOPES if settings.gmail.send_enabled else (GMAIL_READONLY_SCOPE,))
+    # Hosted consent is deliberately broader than the application's active
+    # send policy. This lets connected read-only mailboxes upgrade safely while
+    # SEND_ENABLED remains false; the live sessions continue to use the
+    # DisabledEmailSink until an operator separately enables delivery.
+    return frozenset(REQUIRED_SCOPES)
 
 
 def _hosted_token_provider(settings: Settings, account: GmailAccount) -> Callable[[], Any]:

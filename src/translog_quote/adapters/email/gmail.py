@@ -48,6 +48,7 @@ from translog_quote.adapters.extraction.transport import (
 )
 from translog_quote.domain.conversation import HeaderChainCorrelation
 from translog_quote.domain.email import RawEmail
+from translog_quote.domain.email.model import validate_email_address
 from translog_quote.errors import (
     ContractViolation,
     GmailAuthorizationRevoked,
@@ -645,11 +646,13 @@ def parse_gmail_message(message: dict[str, Any]) -> RawEmail:
 
     headers = _header_map(payload)
 
-    # `parseaddr` is lenient — it hands back bare text unchanged rather than
-    # failing — so the "@" check is what actually rejects a broken From.
-    from_address = parseaddr(headers.get("from", ""))[1]
-    if "@" not in from_address:
-        raise ContractViolation("Gmail message has no parseable From address")
+    # `parseaddr` is lenient, so validate the extracted bare addr-spec before
+    # it can enter a request or become an outbound recipient.
+    parsed_from = parseaddr(headers.get("from", ""))[1]
+    try:
+        from_address = validate_email_address(parsed_from)
+    except ValueError:
+        raise ContractViolation("Gmail message has no parseable From address") from None
 
     gmail_id = message.get("id")
     message_id = headers.get("message-id") or (gmail_id if isinstance(gmail_id, str) else None)

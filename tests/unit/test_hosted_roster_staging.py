@@ -64,25 +64,103 @@ def test_stages_readonly_roster_and_preserves_grants(tmp_path, monkeypatch):
     }
 
 
-def test_rejects_send_grant_before_staging(tmp_path, monkeypatch):
+def test_stages_upgraded_send_grant_while_application_sending_is_disabled(
+    tmp_path, monkeypatch
+):
+    settings = prepared(tmp_path, monkeypatch)
+    full_scopes = bootstrap.hosted_required_scopes(settings)
+    _store(settings).save(
+        "g",
+        MailboxCredential(
+            address="g@employees.example",
+            refresh_token="synthetic",
+            scopes=full_scopes,
+            connected_at=CONNECTED_AT,
+        ),
+    )
+    stage(settings)
+    accounts = resolve_gmail_accounts(settings)
+    assert [account.account_id for account in accounts] == ["e", "f", "g"]
+    assert _store(settings).load("g").scopes == full_scopes
+
+
+def test_rejects_unexpected_scope_even_when_read_and_send_are_present(tmp_path, monkeypatch):
     settings = prepared(tmp_path, monkeypatch)
     _store(settings).save(
         "g",
         MailboxCredential(
             address="g@employees.example",
             refresh_token="synthetic",
-            scopes=frozenset(
-                {
-                    "https://www.googleapis.com/auth/gmail.readonly",
-                    "https://www.googleapis.com/auth/gmail.send",
-                }
-            ),
+            scopes=bootstrap.hosted_required_scopes(settings) | {"unexpected-scope"},
             connected_at=CONNECTED_AT,
         ),
     )
-    with pytest.raises(ValueError, match="read-only"):
+    with pytest.raises(ValueError, match="hosted mailbox grant"):
         stage(settings)
     assert not list(settings.gmail.accounts_dir.glob("*.json"))
+
+
+def test_consent_always_requests_read_and_send_while_sending_is_off(tmp_path, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    from tests.unit.test_hosted_accounts import _settings
+
+    settings = prepared(tmp_path, monkeypatch)
+    assert settings.gmail.send_enabled is False
+    expected = frozenset(
+        {
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/gmail.send",
+        }
+    )
+    assert bootstrap.hosted_required_scopes(settings) == expected
+
+    configured = _settings(tmp_path / "oauth")
+    configured = configured.model_copy(
+        update={"gmail": configured.gmail.model_copy(update={"send_enabled": False})}
+    )
+    consent = bootstrap.build_mailbox_consent(configured)
+    assert consent is not None
+    query = parse_qs(
+        urlsplit(
+            consent.authorization_url(
+                state="state", code_challenge="challenge", login_hint="employee@example.com"
+            )
+        ).query
+    )
+    assert frozenset(query["scope"][0].split()) == expected
+    assert query["include_granted_scopes"] == ["false"]
+
+
+def test_full_scope_active_mailboxes_still_use_disabled_email_sinks(tmp_path, monkeypatch):
+    from translog_quote.interface.web.live_session import build_live_session
+    from translog_quote.pipeline.outbound import DisabledEmailSink
+
+    settings = prepared(tmp_path, monkeypatch)
+    settings = settings.model_copy(
+        update={"demo": settings.demo.model_copy(update={"startup_mode": "operations"})}
+    )
+    _store(settings).save(
+        "g",
+        MailboxCredential(
+            address="g@employees.example",
+            refresh_token="synthetic-upgraded",
+            scopes=bootstrap.hosted_required_scopes(settings),
+            connected_at=CONNECTED_AT,
+        ),
+    )
+    stage(settings)
+    monkeypatch.setattr(bootstrap, "build_extractor", lambda _: object())
+    monkeypatch.setattr(bootstrap, "build_gmail_email_source", lambda *args, **kwargs: object())
+    session = build_live_session(settings)
+    try:
+        assert set(session.sessions) == {"e", "f", "g"}
+        assert all(
+            isinstance(mailbox._sink, DisabledEmailSink)
+            for mailbox in session.sessions.values()
+        )
+    finally:
+        session.close()
 
 
 def test_bundle_free_operations_startup_with_readonly_grants(tmp_path, monkeypatch):
@@ -262,6 +340,79 @@ def test_partial_roster_keeps_e_history_and_existing_invite(tmp_path, monkeypatc
     fresh = HistoricalProvider(manifest, RedisHistoryReader(ReadTripwire(redis)))
     with pytest.raises(ValueError, match="replay watermark"):
         fresh.require_replay_watermarks(("e", "f", "g"))
+
+
+def test_fg_scope_upgrade_is_staged_without_replacing_live_credentials(
+    tmp_path, monkeypatch
+):
+    from urllib.parse import parse_qs, urlsplit
+
+    from tests.unit.fake_redis import FakeRedis
+    from tests.unit.test_historical_viewer import ReadTripwire, seed
+    from tests.unit.test_onboarding_service import FakeConsent
+
+    from translog_quote.interface.web.historical import HistoricalProvider
+    from translog_quote.interface.web.history_store import HistoryManifest, RedisHistoryReader
+    from translog_quote.interface.web.live_session import build_live_session
+    from translog_quote.interface.web.onboarding import Outcome, build_reconnection_service
+    from translog_quote.pipeline.outbound import DisabledEmailSink
+    from translog_quote.ports.mailbox_consent import ConsentGrant
+
+    settings = partial_settings(tmp_path, monkeypatch)
+    manifest = HistoryManifest.model_validate_json(settings.demo.history_manifest_json)
+    redis = FakeRedis()
+    for mailbox in manifest.mailboxes:
+        seed(redis, mailbox)
+    history = HistoricalProvider(manifest, RedisHistoryReader(ReadTripwire(redis)))
+    store = _store(settings)
+    original = store.load("f")
+    assert original is not None
+
+    consent = FakeConsent()
+    f_box = next(box for box in manifest.mailboxes if box.slot == "f")
+    consent.address = f_box.address
+    consent.grant = ConsentGrant(
+        access_token="new-access",
+        refresh_token="new-refresh",
+        scopes=bootstrap.hosted_required_scopes(settings),
+    )
+    monkeypatch.setattr(bootstrap, "build_mailbox_consent", lambda _: consent)
+    stage(settings)
+    monkeypatch.setattr(bootstrap, "build_extractor", lambda _: object())
+    monkeypatch.setattr(bootstrap, "build_gmail_email_source", lambda *a, **k: object())
+    monkeypatch.setattr(
+        bootstrap,
+        "build_gmail_email_sink",
+        lambda *a, **k: pytest.fail("outbound transport constructed"),
+    )
+    live = build_live_session(settings)
+    active_f_session = live.sessions["f"]
+    try:
+        service = build_reconnection_service(settings, history)
+        link = service.create_invite(
+            slot="f", address=f_box.address, operator="Admin", reauth=True
+        ).url.split("#", 1)[1]
+        started = service.start(link)
+        assert started is not None
+        state = parse_qs(urlsplit(started.url).query)["state"][0]
+        result = service.complete(
+            code="synthetic",
+            state=state,
+            error=None,
+            binding=started.browser_binding,
+        )
+
+        assert result.outcome is Outcome.CONNECTED
+        assert (settings.onboarding.credentials_dir / "pending-grants/f.cred").is_file()
+        assert store.load("f") == original
+        assert live.sessions["f"] is active_f_session
+        assert set(live.sessions) == {"f", "g"}
+        assert all(
+            isinstance(mailbox._sink, DisabledEmailSink)
+            for mailbox in live.sessions.values()
+        )
+    finally:
+        live.close()
 
 
 @pytest.mark.parametrize("fault", ["missing_grant", "extra_grant", "extra_file", "wrong_metadata"])

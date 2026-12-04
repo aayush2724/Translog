@@ -38,7 +38,7 @@ class DeliveryHeld(IllegalTransition):
 def deliver_once(
     sink: "EmailSink",
     store: "DraftStorePort",
-    kind: Literal["quotation", "manual", "review"],
+    kind: Literal["quotation", "manual", "review", "no_rates"],
     message: OutboundMessage,
     *,
     operator: str | None = None,
@@ -50,7 +50,9 @@ def deliver_once(
     digest = hashlib.sha256(message.model_dump_json().encode()).hexdigest()
     # Editing a quotation cannot bypass its original claim. Manual follow-ups
     # and internal reviews are distinct messages within a customer thread.
-    intent = json.dumps([kind, message.request_id, None if kind == "quotation" else digest])
+    intent = json.dumps(
+        [kind, message.request_id, None if kind in {"quotation", "no_rates"} else digest]
+    )
     evidence = {
         "kind": kind,
         "request": message.request_id,
@@ -64,7 +66,7 @@ def deliver_once(
     try:
         prior = store.claim_delivery(intent, json.dumps(evidence))
         if prior is not None:
-            if kind == "review" and json.loads(prior)["state"] == "accepted":
+            if kind in {"review", "no_rates"} and json.loads(prior)["state"] == "accepted":
                 return
             raise DeliveryHeld(
                 "Prior delivery intent exists. Check Gmail Sent and the request audit."

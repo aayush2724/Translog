@@ -253,6 +253,23 @@ def test_start_hands_over_the_login_hint_a_challenge_and_a_binding(rig: Rig) -> 
     assert started.browser_binding not in started.url
 
 
+def test_existing_pending_invite_works_after_required_scopes_are_upgraded(rig: Rig) -> None:
+    rig.service._required = frozenset({"read-scope"})
+    link = rig.invite("a")
+    invite_id = link.split(".", 1)[0]
+    prior = rig.store.invite_for_slot("a")
+    assert prior is not None and prior.id == invite_id
+
+    rig.service._required = SCOPES
+    outcome, _ = rig.finish(link)
+
+    assert outcome is Outcome.CONNECTED
+    current = rig.store.invite_for_slot("a")
+    credential = rig.credentials.load("a")
+    assert current is not None and current.id == prior.id
+    assert credential is not None and credential.scopes == SCOPES
+
+
 # --- the callback ---------------------------------------------------------------
 
 
@@ -493,7 +510,17 @@ def test_a_failed_live_pickup_does_not_undo_the_connection(rig: Rig) -> None:
 def test_reconnecting_replaces_the_credential_without_revoking_at_google(rig: Rig) -> None:
     # Google's revoke can remove the whole grant for this user and client, which
     # would kill the token just saved; the replaced one is normally dead already.
-    rig.finish(rig.invite("a"))
+    rig.credentials.save(
+        "a",
+        MailboxCredential(
+            address=ADDRESS,
+            refresh_token="1//read-only-refresh",
+            scopes=frozenset({"read-scope"}),
+            connected_at=rig.clock(),
+        ),
+    )
+    previous = rig.credentials.load("a")
+    assert previous is not None and previous.scopes == frozenset({"read-scope"})
     rig.consent.grant = ConsentGrant(
         access_token=ACCESS, refresh_token="1//second-refresh", scopes=SCOPES
     )
@@ -504,6 +531,32 @@ def test_reconnecting_replaces_the_credential_without_revoking_at_google(rig: Ri
     stored = rig.credentials.load("a")
     assert stored is not None
     assert stored.refresh_token == "1//second-refresh"
+    assert stored.scopes == SCOPES
+    assert rig.consent.revoked == []
+
+
+def test_failed_scope_upgrade_keeps_the_live_readonly_credential(rig: Rig) -> None:
+    rig.credentials.save(
+        "a",
+        MailboxCredential(
+            address=ADDRESS,
+            refresh_token="1//old-active-refresh",
+            scopes=frozenset({"read-scope"}),
+            connected_at=rig.clock(),
+        ),
+    )
+    previous = rig.credentials.load("a")
+    assert previous is not None
+
+    rig.consent.grant = ConsentGrant(
+        access_token=ACCESS,
+        refresh_token="1//insufficient-upgrade-refresh",
+        scopes=frozenset({"read-scope"}),
+    )
+    outcome, _ = rig.finish(rig.invite("a", reauth=True))
+
+    assert outcome is Outcome.MISSING_SCOPE
+    assert rig.credentials.load("a") == previous
     assert rig.consent.revoked == []
 
 

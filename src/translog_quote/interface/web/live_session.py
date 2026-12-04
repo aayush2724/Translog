@@ -2787,17 +2787,10 @@ class LiveSession:
         Idempotency and the crash window (deliberate, documented):
         - In-memory: ``final_reply_sent`` / already-``CLOSED_NO_RATES`` stops a
           second send when the same finished job is re-applied on a later poll.
-        - Across a restart: rate outcomes are NOT persisted, so a restored
-          request re-runs its search — the durable ``CLOSED_NO_RATES`` state,
-          committed here right after the send, is what stops it re-notifying.
-        - Residual window: the send and the commit are two writes with no
-          transaction between them (the same shape ``QuotationStage`` has). A
-          crash strictly between ``_sink.send`` returning and ``commit_request``
-          completing leaves the notice sent but the durable state still
-          VALIDATED, so the restart re-runs and sends a SECOND notice. This is
-          an at-least-once guarantee, accepted here rather than re-architected:
-          a duplicate apology is the benign failure, and it is not bounded by a
-          human gate the way the quotation send's identical window is.
+        - Across a restart: the durable delivery claim is written before Gmail
+          is contacted. An accepted claim makes a replay finalize the request
+          without resending; an uncertain pending claim holds for a person to
+          check Gmail Sent instead of risking a duplicate.
         """
         self._require_outbound()
         if request.final_reply_sent or request.state is RequestState.CLOSED_NO_RATES:
@@ -2817,7 +2810,9 @@ class LiveSession:
             to_address=request.client_address,
             in_reply_to=request.last_message_id,
         )
-        self._sink.send(notice)
+        from translog_quote.pipeline.outbound import deliver_once
+
+        deliver_once(self._sink, self._durable, "no_rates", notice)
         self._remember_final_reply(request, notice.body_text)
         request.final_reply_sent = True
         request.state = RequestState.CLOSED_NO_RATES
