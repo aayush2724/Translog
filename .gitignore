@@ -26,7 +26,6 @@ runs/
 # OS / editor
 .DS_Store
 .idea/
-.vscode/
 
 # Client-provided evaluation data. Real customer correspondence — never committed.
 # The ZIP as delivered, anything extracted from it, and any report derived from it.
@@ -42,3 +41,5 @@ docs/ai/
 
 # Render is retired; Railway (deploy/railway/) is the only deployment.
 render.yaml
+config.bat
+node_modules
