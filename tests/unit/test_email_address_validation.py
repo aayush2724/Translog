@@ -16,6 +16,7 @@ from translog_quote.errors import ContractViolation
         "Client+rates@example.co.uk",
         '"quoted local"@example.com',
         "user@xn--bcher-kva.example",
+        "Client Name <client@example.com>",
     ],
 )
 def test_accepts_valid_addr_specs(address: str) -> None:
@@ -36,6 +37,8 @@ def test_accepts_valid_addr_specs(address: str) -> None:
         "a@-invalid.example",
         "a@invalid-.example",
         "a@example.com\nBcc:other@example.com",
+        "first@example.com, second@example.com",
+        "Customers: first@example.com, second@example.com;",
         "a" * 65 + "@example.com",
         "a@" + "x" * 64 + ".example",
     ],

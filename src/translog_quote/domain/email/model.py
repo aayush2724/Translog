@@ -7,6 +7,8 @@ import re
 from datetime import datetime
 from email.errors import HeaderParseError
 from email.headerregistry import Address
+from email.parser import HeaderParser
+from email.policy import default
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -14,16 +16,28 @@ _DOMAIN_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 def validate_email_address(value: str) -> str:
-    """Return a bare, syntactically valid mailbox address or raise ValueError.
+    """Return a validated single-recipient header value or raise ValueError.
 
-    HeaderRegistry enforces addr-spec structure; the checks here add mailbox,
-    domain-label, and length limits without a new runtime dependency.
+    The standard header parser permits an established display-name form such
+    as ``Name <user@example.com>`` while rejecting multiple recipients and
+    malformed headers. The checks here add mailbox, domain-label, and length
+    limits without a new runtime dependency.
     """
     candidate = value.strip()
     if not candidate or len(candidate.encode("utf-8")) > 254:
         raise ValueError("Invalid mailbox address")
+    if "\r" in candidate or "\n" in candidate:
+        raise ValueError("Invalid mailbox address") from None
     try:
-        parsed = Address(addr_spec=candidate)
+        header = HeaderParser(policy=default).parsestr(f"To: {candidate}\n\n")["To"]
+        if header is None or header.defects or len(header.addresses) != 1:
+            raise ValueError("Invalid mailbox address")
+        if any(group.display_name is not None for group in header.groups):
+            raise ValueError("Invalid mailbox address")
+        parsed = header.addresses[0]
+        # Rebuild an Address from the parsed bare addr-spec so the same strict
+        # addr-spec validation applies to both bare and display-name inputs.
+        parsed = Address(addr_spec=parsed.addr_spec)
     except (HeaderParseError, TypeError, ValueError):
         raise ValueError("Invalid mailbox address") from None
     local = parsed.username
@@ -51,7 +65,7 @@ def validate_email_address(value: str) -> str:
             raise ValueError("Invalid mailbox address")
     if len(local.encode("utf-8")) + 1 + len(ascii_domain.encode("ascii")) > 254:
         raise ValueError("Invalid mailbox address")
-    return parsed.addr_spec
+    return candidate
 
 
 class RawEmail(BaseModel):
