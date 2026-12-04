@@ -569,7 +569,7 @@ function renderDashboard() {
   } else {
     notice.replaceChildren();
   }
-  const historyNotice = history && !maintenance ? el("div", { class: "banner banner-amber", role: "status" },
+  const historyNotice = history && document.body.dataset.maintenance === "true" ? el("div", { class: "banner banner-amber", role: "status" },
     history.read_only ? "Historical records · Gmail disconnected" : "Stored history and live mailboxes",
     el("span", { class: "sub" },
       "Historical viewing does not read Gmail or process enquiries. " +
