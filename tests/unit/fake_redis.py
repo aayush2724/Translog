@@ -48,6 +48,26 @@ class FakeRedis:
         return self.hset(name, key, value)
 
     def eval(self, script: str, numkeys: int, *args: object) -> int:
+        if "local current" in script and "ARGV[5]" in script:
+            drafts, claims, requests, threads, key, expected, replacement, record, thread = args
+            current = self.hget(str(drafts), key)
+            if current != _b(expected):
+                if replacement:
+                    return int(current == _b(replacement))
+                return int(
+                    current is None
+                    and self.hget(str(requests), key) == _b(record)
+                    and self.hget(str(threads), key) == _b(thread)
+                )
+            if self.hget(str(claims), key):
+                return 0
+            if replacement:
+                self.hset(str(drafts), key, replacement)
+            else:
+                self.hset(str(requests), key, record)
+                self.hset(str(threads), key, thread)
+                self.hdel(str(drafts), key)
+            return 1
         assert numkeys == 4 and "HSETNX" in script
         drafts, claims, requests, threads, key, expected, state, message_ids = args
         if self.hget(str(drafts), key) != _b(expected):

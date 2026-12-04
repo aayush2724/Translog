@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from translog_quote.domain.conversation import AmbiguousCorrelation, NewRequest, Thread
+from translog_quote.errors import IllegalTransition
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -93,9 +94,11 @@ class InboundRouter:
         self._store = store
         self._new_request_id = new_request_id
 
-    def route(self, email: RawEmail) -> RoutedMessage:
+    def route(self, email: RawEmail, *, unsent_reply_to: str | None = None) -> RoutedMessage:
         """Place one message and process it. Never merges into a maybe."""
         decision = self._policy.correlate(email, self._store.all_threads())
+        if unsent_reply_to is not None and decision != unsent_reply_to:
+            raise IllegalTransition("Reply does not correlate to the selected unsent draft")
 
         if isinstance(decision, AmbiguousCorrelation):
             # Deliberately not handed to the workflow. A message that cannot be
@@ -132,7 +135,7 @@ class InboundRouter:
 
         request_id = self._new_request_id(email) if isinstance(decision, NewRequest) else decision
 
-        outcome = self._workflow.handle(request_id, email)
+        outcome = self._workflow.handle(request_id, email, unsent_reply=unsent_reply_to is not None)
         self._record(request_id, email.message_id)
 
         # A reply to a request that can no longer take one (validated, quoted,

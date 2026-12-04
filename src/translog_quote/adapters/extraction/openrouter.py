@@ -231,6 +231,21 @@ class OpenRouterExtractionAdapter:
             )
 
         _move_cargo_type_out_of_commodity(payload)
+        delivery = payload.get("delivery_type")
+        if isinstance(delivery, dict) and delivery.get("status") == FieldStatus.STATED:
+            value = delivery.get("value")
+            if isinstance(value, str):
+                wording = " ".join(value.casefold().replace("-", " ").split())
+                codes = {
+                    "airport": "airport",
+                    "a2a": "airport",
+                    "airport to airport": "airport",
+                    "door": "door",
+                    "d2d": "door",
+                    "door to door": "door",
+                }
+                if wording in codes:
+                    delivery["value"] = codes[wording]
         # Normalising untrusted model numbers must never crash the caller's
         # poll loop: an unexpected parse error becomes a ContractViolation, the
         # same contract `model_validate` failures use below, so `handle` can
