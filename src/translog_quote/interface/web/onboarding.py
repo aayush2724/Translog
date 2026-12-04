@@ -603,16 +603,16 @@ def build_onboarding_service(
 def build_reconnection_service(
     settings: Settings, history: HistoricalProvider
 ) -> OnboardingService:
-    """Accept owner consent without constructing or attaching a mailbox session."""
+    """Keep owner consent and its pending grants separate from live intake."""
     from translog_quote import bootstrap
     from translog_quote.interface.web.admin_store import FileAdminStore
     from translog_quote.interface.web.onboarding_store import FileOnboardingStore
 
     directory = settings.onboarding.credentials_dir
     bindings = {row.slot: row.address for row in history.manifest.mailboxes if row.kind == "hosted"}
+    partial = settings.onboarding.active_slots is not None
     if (
-        not settings.demo.history_only
-        or not settings.demo.maintenance_read_only
+        (not partial and not (settings.demo.history_only and settings.demo.maintenance_read_only))
         or settings.gmail.send_enabled
         or not bindings
         or directory is None

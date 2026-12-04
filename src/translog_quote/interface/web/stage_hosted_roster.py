@@ -5,11 +5,11 @@ from __future__ import annotations
 import os
 
 from translog_quote import bootstrap
-from translog_quote.config import Settings, load_settings
+from translog_quote.config import GmailAccount, Settings, load_settings
 from translog_quote.interface.web.history_store import HistoryManifest
 
 
-def stage(settings: Settings) -> None:
+def expected_accounts(settings: Settings) -> tuple[GmailAccount, ...]:
     if settings.gmail.send_enabled or settings.onboarding.reconnect_only:
         raise ValueError("hosted roster requires read-only operations")
     directory = settings.gmail.accounts_dir
@@ -27,12 +27,22 @@ def stage(settings: Settings) -> None:
     store = bootstrap.build_hosted_credential_store(settings)
     if store is None or not manifest.mailboxes:
         raise ValueError("hosted credential store and manifest required")
+    slots = settings.onboarding.active_slots
+    hosted_slots = {box.slot for box in manifest.mailboxes if box.kind == "hosted"}
+    if slots is not None:
+        if not slots or len(set(slots)) != len(slots) or not set(slots) <= hosted_slots:
+            raise ValueError("invalid active hosted roster")
+        if {path.stem for path in credentials.glob("*.cred")} != set(slots):
+            raise ValueError("active credential inventory does not match the authorized roster")
     accounts = []
     for box in manifest.mailboxes:
+        if slots is not None and box.slot not in slots:
+            continue
         credential = store.load(box.slot)
         if (
             box.kind != "hosted"
             or credential is None
+            or not credential.refresh_token
             or credential.address != box.address
             or credential.scopes != bootstrap.hosted_required_scopes(settings)
         ):
@@ -43,10 +53,22 @@ def stage(settings: Settings) -> None:
         if account.state_id != box.namespace:
             raise ValueError("mailbox namespace mismatch")
         accounts.append(account)
+    return tuple(accounts)
+
+
+def stage(settings: Settings) -> None:
+    accounts = expected_accounts(settings)
+    directory = settings.gmail.accounts_dir
+    assert directory is not None
     expected = {f"account-{account.account_id}.json" for account in accounts}
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if any(path.name not in expected for path in directory.glob("*.json")):
         raise ValueError("unexpected roster file")
+    if settings.onboarding.active_slots is not None:
+        for account in accounts:
+            path = directory / f"account-{account.account_id}.json"
+            if path.exists() and GmailAccount.model_validate_json(path.read_bytes()) != account:
+                raise ValueError("unexpected roster metadata")
     # Validate every grant before replacing any account file. A retry repeats
     # the same metadata staging and leaves encrypted grants untouched.
     for account in accounts:

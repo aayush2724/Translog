@@ -368,6 +368,9 @@ class OnboardingSettings(BaseModel):
     travels inside a settings object that gets logged or dumped.
     """
 
+    active_slots: tuple[str, ...] | None = None
+    """Explicit hosted intake roster. Other historical slots stay disconnected."""
+
     reconnect_only: bool = False
     """Accept grants into quarantine on a disconnected, non-polling dashboard."""
 
