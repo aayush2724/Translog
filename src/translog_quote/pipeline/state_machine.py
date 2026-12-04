@@ -21,7 +21,15 @@ class StateMachine:
     def can_transition(self, current: RequestState, target: RequestState) -> bool:
         return target in TRANSITIONS[current]
 
-    def assert_transition(self, current: RequestState, target: RequestState) -> None:
+    def assert_transition(
+        self, current: RequestState, target: RequestState, *, verified_unsent_reply: bool = False
+    ) -> None:
+        if (
+            verified_unsent_reply
+            and current is RequestState.NEEDS_INFO
+            and target is RequestState.EXTRACTED
+        ):
+            return
         if not self.can_transition(current, target):
             allowed = sorted(s.value for s in TRANSITIONS[current])
             permitted = ", ".join(allowed) if allowed else "none (terminal state)"

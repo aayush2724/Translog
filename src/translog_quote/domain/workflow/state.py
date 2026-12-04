@@ -88,11 +88,9 @@ TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
             RequestState.MANUAL_REVIEW,
         }
     ),
-    # A verified unsolicited customer reply can reopen extraction while the
-    # clarification remains unsent. Approval and closure still require a person.
-    RequestState.NEEDS_INFO: frozenset(
-        {RequestState.CLARIFICATION_SENT, RequestState.RESOLVED, RequestState.EXTRACTED}
-    ),
+    # Ordinary actions can only send or close a held draft. The state machine
+    # has a separate guard for verified unsolicited customer replies.
+    RequestState.NEEDS_INFO: frozenset({RequestState.CLARIFICATION_SENT, RequestState.RESOLVED}),
     # The one loop in scope. A request may traverse it any number of times while
     # information is still missing.
     RequestState.CLARIFICATION_SENT: frozenset(
