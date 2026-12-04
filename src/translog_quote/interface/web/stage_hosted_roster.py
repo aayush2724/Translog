@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 
 from translog_quote import bootstrap
-from translog_quote.adapters.email.gmail import GMAIL_READONLY_SCOPE
 from translog_quote.config import GmailAccount, Settings, load_settings
 from translog_quote.interface.web.history_store import HistoryManifest
 
@@ -32,7 +31,13 @@ def expected_accounts(settings: Settings) -> tuple[GmailAccount, ...]:
     if not settings.gmail.send_enabled:
         # Keep current read-only sessions online while accepting a completed
         # scope upgrade. A later send-enabled deployment requires the full grant.
-        accepted_scopes.add(frozenset({GMAIL_READONLY_SCOPE}))
+        readonly_scopes = frozenset(
+            scope
+            for scope in bootstrap.hosted_required_scopes(settings)
+            if scope.endswith("/gmail.readonly")
+        )
+        if readonly_scopes:
+            accepted_scopes.add(readonly_scopes)
     slots = settings.onboarding.active_slots
     hosted_slots = {box.slot for box in manifest.mailboxes if box.kind == "hosted"}
     if slots is not None:

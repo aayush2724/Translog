@@ -721,7 +721,6 @@ def test_read_only_run_never_calls_operational_startup_with_zero_gmail_credentia
 
 def test_reconnection_website_with_zero_grants(tmp_path, monkeypatch):
     from translog_quote.adapters.credentials import new_key
-    from translog_quote.adapters.email.gmail import GMAIL_READONLY_SCOPE
     from translog_quote.interface.web import server
     from translog_quote.interface.web.onboarding_store import OnboardingRefused
 
@@ -754,7 +753,8 @@ def test_reconnection_website_with_zero_grants(tmp_path, monkeypatch):
         assert instance.history.view().sessions[row.slot]
         assert instance.reconnection and instance.live is None and instance.poller is None
         service = instance.onboarding
-        assert service._on_connected is None and service._required == {GMAIL_READONLY_SCOPE}
+        assert service._on_connected is None
+        assert service._required == bootstrap.hosted_required_scopes(settings)
         with pytest.raises(OnboardingRefused):
             service.create_invite(slot=row.slot, address="other@example.invalid", operator="Owner")
         link = service.create_invite(slot=row.slot, address=row.address, operator="Owner")
