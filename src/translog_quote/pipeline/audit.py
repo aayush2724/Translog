@@ -24,6 +24,7 @@ class AuditEventType(StrEnum):
     OUTBOUND_UNAVAILABLE = "outbound_unavailable"
     SHIP_DATE_IN_PAST = "ship_date_in_past"
     MANUAL_REVIEW_RESOLVED = "manual_review_resolved"
+    MANUAL_REPLY_DETECTED = "manual_reply_detected"
     REPLY_NOT_ACCEPTED = "reply_not_accepted"
     RECORD_MERGED = "record_merged"
     VALIDATED = "validated"

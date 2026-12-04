@@ -1,13 +1,52 @@
-# Pins for the Railway worker image. The base image
-# mcr.microsoft.com/playwright/python:v1.62.0-noble ships the Chromium build
-# that Playwright 1.62.0 expects under /ms-playwright; a newer playwright wheel
-# would look for a different browser build and fail at launch. pyproject keeps
-# the open range (>=1.47) for local installs; this file freezes it for the image.
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.16.0
+ast-serialize==0.13.1
+certifi==2026.10.23
+cffi==2.1.1 ; platform_python_implementation != 'PyPy'
+charset-normalizer==3.5.2
+click==8.5.1
+colorama==0.4.6 ; sys_platform == 'win32'
+croniter==6.2.4
+cryptography==50.0.2
+fastapi==0.162.2
+google-auth==2.62.1
+google-auth-oauthlib==1.5.0
+greenlet==3.5.6
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+iniconfig==2.3.1
+librt==0.16.0 ; platform_python_implementation != 'PyPy'
+mypy==2.4.1
+mypy-extensions==1.2.0
+oauthlib==4.0.1
+opentelemetry-api==1.45.2
+packaging==26.3
+pathspec==1.1.1
 playwright==1.62.0
-# The queue pair, for BOTH images (web enqueues, worker dequeues). Unpinned, a
-# same-commit rebuild on 2026-11-09 pulled rq 3.0.0 into production while the
-# tests and the worker's RQ hooks (dequeue window, heartbeat, job monitoring)
-# are written against 2.12; found 2026-11-11. Move these only together with
-# the venv and the tests.
-rq==2.12.0
+pluggy==1.7.0
+pyasn1==0.6.5
+pyasn1-modules==0.4.2
+pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+pydantic==2.14.3
+pydantic-core==2.50.4
+pydantic-settings==2.16.2
+pyee==13.0.1
+pygments==2.21.0
+pypdf==7.0.0
+pytest==9.2.0
+python-dateutil==4.0.0
+python-dotenv==1.2.4
 redis==8.1.0
+requests==2.34.2
+requests-oauthlib==2.0.0
+rq==2.12.0
+ruff==0.17.4
+starlette==1.10.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+tzdata==2026.6
+urllib3==2.8.0
+uvicorn==0.54.0

@@ -24,6 +24,7 @@ Two rules make it safe to leave running:
 
 from __future__ import annotations
 
+import copy
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -62,6 +63,47 @@ def resident_kb() -> int | None:
     return None
 
 
+def _make_frozen(
+    session: LiveSession | MultiAccountSession,
+) -> LiveSession | MultiAccountSession:
+    """Shallow-copy the session so the state endpoint can read it lock-free.
+
+    Called under the server lock before polling starts or after an update.
+    Copy mutable containers independently so the next poll cannot change the view.
+
+    Containers that require an independent copy:
+    - ``session.requests``: copy the dict, each request and its message lists.
+      Domain objects such as records and rates are replaced wholesale.
+    - ``session._demonstration``: its current value can be replaced on a poll.
+    - ``session.audit.events``: the list is appended to by ``audit.record()``.
+    For ``MultiAccountSession`` the same applies to each sub-session.
+    """
+    from translog_quote.interface.web.multi_account_session import MultiAccountSession
+
+    def _freeze_one(sess: LiveSession) -> LiveSession:
+        frozen = copy.copy(sess)
+        frozen_requests = {}
+        for rid, req in sess.requests.items():
+            r = copy.copy(req)
+            r.waiting_replies = list(req.waiting_replies)
+            r.late_messages = list(req.late_messages)
+            r.messages = list(req.messages)
+            frozen_requests[rid] = r
+        frozen.requests = frozen_requests
+        frozen._demonstration = copy.copy(sess._demonstration)
+        audit_copy = copy.copy(sess.audit)
+        audit_copy.events = list(sess.audit.events)
+        frozen.audit = audit_copy
+        return frozen
+
+    if isinstance(session, MultiAccountSession):
+        frozen_multi = copy.copy(session)
+        frozen_multi.sessions = {aid: _freeze_one(s) for aid, s in session.sessions.items()}
+        return frozen_multi
+
+    return _freeze_one(session)
+
+
 class LivePoller:
     """Reads the mailbox on a timer for as long as the server is up.
 
@@ -83,9 +125,12 @@ class LivePoller:
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._polls = 0
-        """How many polls this process has run. Logged beside RSS so a memory
-        curve can be read against poll count rather than against wall time,
-        which varies with how slow the instance is that minute."""
+        self.frozen_session: LiveSession | MultiAccountSession | None = None
+        """A snapshot of restored or refreshed requests for lock-free reads.
+
+        Updated atomically after each successful poll and after each live
+        action completes. Seeded before the first poll starts.
+        """
 
     @property
     def is_running(self) -> bool:
@@ -96,6 +141,8 @@ class LivePoller:
         """Begin polling. Idempotent, so a double start cannot make two threads."""
         if self.is_running:
             return
+        with self._lock:
+            self.frozen_session = _make_frozen(self._session)
         _log.info(
             "Mailbox poll starting: interval=%.1fs poll=0 rss=%s kB",
             self._interval,
@@ -107,13 +154,16 @@ class LivePoller:
         self._thread = threading.Thread(target=self._run, name="translog-live-poll", daemon=True)
         self._thread.start()
 
-    def stop(self, *, timeout: float = 5.0) -> None:
+    def stop(self, *, timeout: float = 5.0) -> bool:
         """Ask the thread to finish the poll it is in, and stop. Sends nothing."""
         self._stopped.set()
         thread = self._thread
         if thread is not None:
             thread.join(timeout=timeout)
+            if thread.is_alive():
+                return False
         self._thread = None
+        return True
 
     def poll_once(self) -> bool:
         """One poll under the server lock. True when it read the mailbox.
@@ -126,12 +176,25 @@ class LivePoller:
         try:
             with self._lock:
                 self._session.poll()
+                # Snapshot while still holding the lock: _make_frozen iterates
+                # requests and audit.events, both of which action handlers
+                # mutate under this same lock.  The copy is cheap (O(n) shallow
+                # copies); extending the hold by it is negligible against the
+                # ~30 s poll.  The state endpoint reads frozen_session lock-free.
+                self.frozen_session = _make_frozen(self._session)
         except Exception as exc:  # noqa: BLE001 - the top of a thread
             # Deliberately every exception. There is nobody above this frame to
             # catch anything: letting one out ends polling for the life of the
             # process, and the only symptom would be a dashboard that quietly
             # stopped moving.
-            self._session.last_poll_error = type(exc).__name__
+            with self._lock:
+                error = type(exc).__name__
+                self._session.last_poll_error = error
+                if self.frozen_session is not None:
+                    # Keep the last consistent view and report the failure.
+                    frozen = copy.copy(self.frozen_session)
+                    frozen.last_poll_error = error
+                    self.frozen_session = frozen
             _log.warning(
                 "Background mailbox poll %d failed after %.1fs (rss=%s kB): %s",
                 self._polls,

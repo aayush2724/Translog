@@ -32,9 +32,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import tempfile
 from typing import TYPE_CHECKING, Any
 
+from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.conversation import Thread
 from translog_quote.domain.workflow import QuotationRequest
 from translog_quote.errors import ContractViolation
@@ -103,6 +105,7 @@ class JsonFileStore:
 
     def __init__(self, directory: Path) -> None:
         self._directory = directory
+        self._drafts_path = directory / "clarification-drafts.json"
         self._requests_path = directory / REQUESTS_FILE
         self._threads_path = directory / THREADS_FILE
 
@@ -150,3 +153,69 @@ class JsonFileStore:
             self._threads_path,
             {key: value.model_dump(mode="json") for key, value in self._threads.items()},
         )
+
+    def _delivery_db(self) -> sqlite3.Connection:
+        # A uniqueness constraint coordinates overlapping processes on this mailbox directory.
+        self._directory.mkdir(parents=True, exist_ok=True)
+        return sqlite3.connect(self._directory / "delivery-intents.sqlite3")
+
+    def claim_delivery(self, intent: str, evidence: str) -> str | None:
+        with contextlib.closing(self._delivery_db()) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS intents (id TEXT PRIMARY KEY, record TEXT NOT NULL)"
+            )
+            inserted = db.execute("INSERT OR IGNORE INTO intents VALUES (?, ?)", (intent, evidence))
+            if inserted.rowcount:
+                return None
+            return str(db.execute("SELECT record FROM intents WHERE id=?", (intent,)).fetchone()[0])
+
+    def confirm_delivery(self, intent: str, evidence: str) -> None:
+        with contextlib.closing(self._delivery_db()) as db, db:
+            if (
+                db.execute("UPDATE intents SET record=? WHERE id=?", (evidence, intent)).rowcount
+                != 1
+            ):
+                raise ContractViolation("Missing outbound delivery intent.")
+
+    def all_drafts(self) -> tuple[DraftSnapshot, ...]:
+        return tuple(
+            DraftSnapshot.model_validate(entry["snapshot"])
+            for entry in _read_object(self._drafts_path).values()
+        )
+
+    def save_draft(self, snapshot: DraftSnapshot) -> None:
+        drafts = _read_object(self._drafts_path)
+        request_id = snapshot.request.request_id
+        if request_id not in drafts:
+            drafts[request_id] = {"snapshot": snapshot.model_dump(mode="json"), "claimed": False}
+            _write_object(self._drafts_path, drafts)
+
+    def claim_draft(self, snapshot: DraftSnapshot) -> bool:
+        drafts = _read_object(self._drafts_path)
+        request_id = snapshot.request.request_id
+        entry = drafts.get(request_id)
+        if (
+            entry is None
+            or entry["claimed"]
+            or entry["snapshot"] != snapshot.model_dump(mode="json")
+        ):
+            return False
+        drafts[request_id]["claimed"] = True
+        _write_object(self._drafts_path, drafts)
+        return True
+
+    def draft_claimed(self, request_id: str) -> bool:
+        return bool(_read_object(self._drafts_path)[request_id]["claimed"])
+
+    def release_draft(self, request_id: str) -> None:
+        drafts = _read_object(self._drafts_path)
+        drafts[request_id]["claimed"] = False
+        _write_object(self._drafts_path, drafts)
+
+    def finish_draft(self, request: QuotationRequest, thread: Thread | None) -> None:
+        self.save_request(request)
+        if thread is not None:
+            self.save_thread(thread)
+        drafts = _read_object(self._drafts_path)
+        drafts.pop(request.request_id, None)
+        _write_object(self._drafts_path, drafts)

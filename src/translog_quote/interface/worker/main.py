@@ -724,12 +724,51 @@ def run_worker(settings: Settings, *, interactive_login: bool = False) -> int:
     """
     from translog_quote.errors import WebCargoSessionLost, WebCargoUnreachable
 
+    demo = getattr(settings, "demo", None)
+    if getattr(demo, "maintenance_read_only", False) or getattr(demo, "history_only", False):
+        _log.warning("worker: maintenance read-only mode; queue consumption is disabled")
+        return 0
+
     # Fail closed before touching Redis or the browser: a simulated-mode worker on
     # the browser queue would serve invented rates for real jobs. Browser mode
     # passes straight through; mock/demo needs an explicit opt-in.
     refusal = _refuse_simulated_worker(settings)
     if refusal is not None:
         return refusal
+
+    if os.environ.get("TRANSLOG_WORKER_VERIFY") == "1":
+        # Authentication only: do not acquire a lease, inspect a registry,
+        # create a queue, enqueue keepalives or consume any job.
+        expected = "redis://translog-worker-test-redis.railway.internal:6379/0"
+        if (
+            interactive_login
+            or os.environ.get("TRANSLOG_WORKER_LOGIN") != "0"
+            or os.environ.get("TRANSLOG_WORKER_VERIFY_REDIS_URL") != expected
+            or settings.queue.redis_url != expected
+            or settings.gmail.send_enabled
+            or settings.webcargo.mode is not WebCargoMode.BROWSER
+        ):
+            _log.error("worker: verification configuration rejected")
+            return 1
+        verification_provider = build_provider(settings)
+        try:
+            _authenticate_with_retry(
+                verification_provider,
+                interactive=False,
+                unreachable_max_wait=settings.webcargo.startup_unreachable_max_wait_seconds,
+            )
+            _log.info("worker: verification authenticated; search form is ready")
+            return 0
+        except WebCargoSessionLost:
+            _log.error("worker: verification requires operator sign-in")
+            return EXIT_NEEDS_LOGIN
+        except WebCargoUnreachable:
+            _log.error("worker: verification provider unreachable")
+            return EXIT_UNREACHABLE
+        finally:
+            close = getattr(verification_provider, "close", None)
+            if callable(close):
+                close()
 
     lock = acquire_worker_lock(settings)
     heartbeat: LockHeartbeat | None = None

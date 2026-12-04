@@ -7,7 +7,7 @@
 # image is Playwright's own: Ubuntu 24.04, Python 3.12, and the exact Chromium
 # build Playwright 1.62.0 expects, with every browser system dependency
 # (including Xvfb) preinstalled.
-FROM mcr.microsoft.com/playwright/python:v1.62.0-noble
+FROM mcr.microsoft.com/playwright/python:v1.62.0-noble@sha256:51d31fdfacb0cff99a1a724152e34ae408d2bd4e7da310ff157450f49261cc59
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -24,6 +24,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # a browser; idle otherwise.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends xvfb x11vnc novnc websockify python3-venv \
+    && mkdir -p /usr/share/translog \
+    && dpkg-query -W -f='${Package}=${Version}\n' | sort > /usr/share/translog/apt-packages.txt \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin translog \
@@ -37,7 +39,7 @@ ENV PATH=/opt/venv/bin:$PATH
 RUN python3 -m venv /opt/venv
 
 WORKDIR /app
-COPY pyproject.toml README.md deploy/railway/constraints.txt ./
+COPY pyproject.toml README.md deploy/railway/constraints.txt deploy/railway/build-requirements.txt deploy/railway/requirements-worker.txt ./
 COPY src ./src
 # The whole install is retried, not just each download. pip's own retries
 # (PIP_RETRIES) cover a refused or timed-out connection, but not a download
@@ -49,7 +51,9 @@ COPY src ./src
 ENV PIP_RETRIES=10 \
     PIP_DEFAULT_TIMEOUT=60
 RUN for attempt in 1 2 3; do \
-        pip install -c constraints.txt '.[worker]' && exit 0; \
+        pip install --require-hashes --only-binary=:all: -r build-requirements.txt && \
+        pip install --require-hashes --only-binary=:all: -r requirements-worker.txt && \
+        pip install --no-deps --no-build-isolation . && exit 0; \
         echo "pip install failed (attempt ${attempt} of 3); retrying in 15s" >&2; \
         sleep 15; \
     done; \

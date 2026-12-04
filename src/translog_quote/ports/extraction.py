@@ -27,10 +27,21 @@ class ExtractionPort(Protocol):
     of the model, not an empty extraction, and must not be reported as one.
     """
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
+    def extract_shipment(
+        self,
+        text: str,
+        *,
+        asked_about: tuple[str, ...] = (),
+        subject: str | None = None,
+    ) -> ExtractionResult:
         """``asked_about`` lists what the clarification this ``text`` replies
         to asked (see ``QuotationRequest.asked_about``), so a short answer can be
-        read against its question. Empty for a first message."""
+        read against its question. Empty for a first message.
+
+        ``subject`` is the email's subject line, passed only on a first message:
+        it often carries shipment details ("Quote DEL->AMS 400kg") and is read
+        alongside the body. ``None`` on a reply, where the subject is a stale
+        "Re:" echo and the body stands alone."""
         ...
 
     def read_client_intent(self, text: str) -> ClientIntent: ...

@@ -33,6 +33,7 @@ from translog_quote.domain.clarification import (
     location_question,
     past_ship_date_question,
 )
+from translog_quote.domain.clarification.pending import PendingDraft
 from translog_quote.domain.clarification.questions import FIELD_LABELS
 from translog_quote.domain.email import OutboundMessage
 from translog_quote.domain.extraction import (
@@ -42,7 +43,12 @@ from translog_quote.domain.extraction import (
     to_extracted_fields,
 )
 from translog_quote.domain.quotation import Approved
-from translog_quote.domain.scope import sea_freight_markers, sea_freight_note
+from translog_quote.domain.scope import (
+    booking_markers,
+    booking_note,
+    sea_freight_markers,
+    sea_freight_note,
+)
 from translog_quote.domain.shipment import (
     FieldName,
     RequestSource,
@@ -122,8 +128,7 @@ FOLLOWUP_WINDOW = timedelta(minutes=30)
 #: Deterministic, like every other hand-over note: the model reported nothing, so
 #: there is nothing of its to quote.
 FOLLOWUP_WINDOW_EXPIRED_NOTE = (
-    "Client did not provide the required shipment details within the 30-minute "
-    "response window."
+    "Client did not provide the required shipment details within the 30-minute response window."
 )
 
 #: The single follow-up sent after a non-answer. Fixed wording — customer-facing
@@ -140,16 +145,6 @@ FOLLOWUP_BODY = (
     "Kind regards,\n"
     "Translog Express"
 )
-
-
-@dataclass(frozen=True, slots=True)
-class _PendingDraft:
-    """A clarification written but not released, and where it would go."""
-
-    message: ClarificationMessage
-    to_address: str
-    subject: str
-    in_reply_to: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,7 +232,7 @@ class ClarificationWorkflow:
         self._machine = StateMachine()
         self._max_rounds = max_rounds
         self._rounds: dict[str, int] = {}
-        self._pending: dict[str, _PendingDraft] = {}
+        self._pending: dict[str, PendingDraft] = {}
 
     # ------------------------------------------------------------------ api --
 
@@ -301,11 +296,19 @@ class ClarificationWorkflow:
                 if existing is not None and state is RequestState.CLARIFICATION_SENT
                 else ()
             )
-            extraction = (
-                self._extractor.extract_shipment(email.body_text, asked_about=asked)
-                if asked
-                else self._extractor.extract_shipment(email.body_text)
-            )
+            # On first contact the subject often carries shipment details
+            # ("Quote DEL->AMS 400kg"), so it is read alongside the body. On a
+            # reply the subject is only a stale "Re:" echo of what first contact
+            # already yielded, and the reply's own text must answer the question
+            # asked — so the body stands alone there, unchanged.
+            if existing is None:
+                extraction = self._extractor.extract_shipment(
+                    email.body_text, subject=email.subject
+                )
+            elif asked:
+                extraction = self._extractor.extract_shipment(email.body_text, asked_about=asked)
+            else:
+                extraction = self._extractor.extract_shipment(email.body_text)
         except (TransientFailure, PermanentFailure) as exc:
             # The provider could not answer for this message: a timeout, an
             # outage, a rejected or exhausted key (HTTP 402). Translated into
@@ -543,12 +546,19 @@ class ClarificationWorkflow:
         # airports the client cannot give, and searching it prices nonsense
         # (live 2026-10-20: a 20ft FCL treated as air). Handed to a person with
         # nothing drafted or searched. First contact only — a reply belongs to a
-        # thread the desk already accepted.
+        # thread the desk already accepted. Bookings and confirmations use the
+        # same first-contact gate: they need a person, never an RFQ clarification.
         out_of_scope: tuple[str, ...] = ()
         if existing is None and not futile and not analysis.is_stuck:
             out_of_scope = sea_freight_markers(email.subject, email.body_text)
+            reason = "out_of_scope_sea_freight"
+            note = sea_freight_note(out_of_scope)
+            if not out_of_scope:
+                out_of_scope = booking_markers(email.subject, email.body_text)
+                reason = "booking_or_confirmation"
+                note = booking_note(out_of_scope)
             if out_of_scope:
-                notes = [sea_freight_note(out_of_scope)]
+                notes = [note]
                 state = self._advance(request_id, state, RequestState.MANUAL_REVIEW)
                 self._emit(
                     request_id,
@@ -556,7 +566,7 @@ class ClarificationWorkflow:
                     {
                         "fields": [],
                         "notes": notes,
-                        "reason": "out_of_scope_sea_freight",
+                        "reason": reason,
                         "markers": list(out_of_scope),
                     },
                 )
@@ -737,7 +747,7 @@ class ClarificationWorkflow:
         #
         # Nothing is handed to the EmailSink here. Releasing the draft happens
         # in `approve_clarification`, and only a person can call it.
-        self._pending[request_id] = _PendingDraft(
+        self._pending[request_id] = PendingDraft(
             message=clarification,
             to_address=email.from_address,
             subject=_reply_subject(email.subject, clarification.subject),
@@ -836,13 +846,11 @@ class ClarificationWorkflow:
         clarification = compose_clarification(request_id, UnresolvedAnalysis(unresolved=fields))
         assert clarification is not None  # unresolved is non-empty
 
-        cleared = stored.record.model_copy(
-            update={place.field.value: None for place in unresolved}
-        )
+        cleared = stored.record.model_copy(update={place.field.value: None for place in unresolved})
         state = self._advance(request_id, stored.state, RequestState.NEEDS_INFO)
         self._store.save_request(stored.model_copy(update={"state": state, "record": cleared}))
 
-        self._pending[request_id] = _PendingDraft(
+        self._pending[request_id] = PendingDraft(
             message=clarification,
             to_address=to_address,
             subject=_reply_subject(subject, clarification.subject),
@@ -942,7 +950,7 @@ class ClarificationWorkflow:
         state = self._advance(request_id, stored.state, RequestState.NEEDS_INFO)
         self._store.save_request(stored.model_copy(update={"state": state, "record": cleared}))
 
-        self._pending[request_id] = _PendingDraft(
+        self._pending[request_id] = PendingDraft(
             message=clarification,
             to_address=to_address,
             subject=_reply_subject(subject, clarification.subject),
@@ -970,14 +978,19 @@ class ClarificationWorkflow:
 
     # ------------------------------------------------------------- approval --
 
+    def draft_envelope(self, request_id: str) -> tuple[PendingDraft, int]:
+        return self._pending[request_id], self._rounds[request_id]
+
+    def restore_draft(self, request_id: str, draft: PendingDraft, round_number: int) -> None:
+        self._pending[request_id] = draft
+        self._rounds[request_id] = round_number
+
     def pending_draft(self, request_id: str) -> ClarificationMessage | None:
         """The draft waiting on a person, if there is one."""
         held = self._pending.get(request_id)
         return held.message if held else None
 
-    def approve_clarification(
-        self, request_id: str, *, by: str, body_text: str = ""
-    ) -> Approved:
+    def approve_clarification(self, request_id: str, *, by: str, body_text: str = "") -> Approved:
         """A person approved the draft. The only path out of NEEDS_INFO that
         sends anything (the other, ``close_clarification``, sends nothing).
 
@@ -998,13 +1011,14 @@ class ClarificationWorkflow:
         be popped on the way in, which meant a send that raised — an expired
         credential, a scope the token does not hold, a provider outage — took
         the pending draft with it. The request stayed in NEEDS_INFO with nothing
-        left to approve: the operator's next click answered "no clarification
-        draft is awaiting approval", the client's reply stayed deferred behind a
-        clarification that had never gone out, and the audit trail recorded an
-        approval with no send beside it. Holding the draft until the send
-        succeeds makes the operation retryable, which is the correct shape for
-        something that depends on a remote service.
+        left to approve. Keeping the draft lets the caller retry an explicit
+        provider rejection. The live desk holds ambiguous delivery attempts for
+        verification.
         """
+        from translog_quote.pipeline.outbound import DisabledEmailSink
+
+        if isinstance(self._sink, DisabledEmailSink):
+            self._sink.refuse()
         held = self._pending.get(request_id)
         if held is None:
             raise IllegalTransition(f"no clarification draft is awaiting approval for {request_id}")
@@ -1022,11 +1036,12 @@ class ClarificationWorkflow:
 
         # Everything after this line is contingent on the provider accepting the
         # message. If `send` raises, it propagates: the draft is still pending,
-        # the state is still NEEDS_INFO, nothing was persisted, and the operator
-        # can approve again once the cause is fixed.
+        # the state is still NEEDS_INFO, and the caller can reconcile the outcome.
         edited = body_text.replace("\r\n", "\n").strip()
-        self._sink.send(
+        send_once = getattr(self._sink, "send_once", self._sink.send)
+        send_once(
             OutboundMessage(
+                request_id=request_id,
                 to_address=held.to_address,
                 subject=held.subject,
                 body_text=edited or held.message.body_text,
@@ -1159,14 +1174,16 @@ class ClarificationWorkflow:
         *,
         error: str = "",
     ) -> TurnOutcome:
-        """Hand one message that could not be extracted to a person, visibly, and
-        tell the client once that we could not read it.
+        """Hand one message that could not be extracted to a person, visibly.
 
         Called only for a ``ContractViolation`` from extraction. It records the
         request in ``MANUAL_REVIEW`` with an operator-visible reason and returns
         a well-formed ``TurnOutcome`` (empty extraction, nothing merged) so the
         ordinary caller path records the thread, commits the request, and moves
         to the next message — the failure is contained to this one email.
+
+        No automatic email is sent to the client. Every outbound message
+        requires explicit human approval from an operator on the dashboard.
 
         The hand-over goes through the state machine like every other one. A
         first-contact enquiry is at ``RECEIVED`` (the new ``RECEIVED ->
@@ -1175,29 +1192,7 @@ class ClarificationWorkflow:
         (a reply to a closed thread) stays put — ``_advance`` is a no-op when the
         state cannot legally move — and is still recorded, so it is never
         re-fetched and re-raised.
-
-        On top of that, a single client-facing failure notice is sent — on the
-        request's own ``self._sink``, so it leaves from the account that received
-        the message — the same way the no-rates notice tells a client no rate was
-        found. It is deduplicated on the persisted ``failure_notice_sent_at``:
-        set once and never reset, so a second malformed message on the same
-        request, or a restart, never sends a second notice. (The send precedes
-        the persist, so a crash strictly between them can resend once on the next
-        run — the same at-least-once window the no-rates notice accepts.)
         """
-        notice_at = existing.failure_notice_sent_at if existing else None
-        if notice_at is None:
-            self._send_unattended(
-                request_id,
-                OutboundMessage(
-                    to_address=email.from_address,
-                    subject=_reply_subject(email.subject, FAILURE_NOTICE_SUBJECT),
-                    body_text=FAILURE_NOTICE_BODY,
-                    in_reply_to=email.message_id,
-                ),
-            )
-            notice_at = self._clock.now()
-            self._emit(request_id, AuditEventType.FAILURE_NOTICE_SENT, {})
         if state is not RequestState.MANUAL_REVIEW and self._machine.can_transition(
             state, RequestState.MANUAL_REVIEW
         ):
@@ -1216,7 +1211,7 @@ class ClarificationWorkflow:
                 state=state,
                 record=record,
                 client_address=email.from_address,
-                failure_notice_sent_at=notice_at,
+                manual_review_notes=tuple(notes),
             )
         )
         empty = ExtractionResult()
@@ -1244,41 +1239,17 @@ class ClarificationWorkflow:
         extraction: ExtractionResult,
         now: datetime,
     ) -> TurnOutcome:
-        """Send the one reminder a non-answer earns, and hold the request open.
+        """Hold the request open after a non-answer; no automatic email sent.
 
-        The reminder is a courtesy, not a question: it re-asks nothing, so it
-        does not spend a clarification round and needs no human approval — the
-        same shape as the "no eligible rate" notice, which the interface also
-        sends without a gate. It leaves on ``self._sink``, which in a
-        multi-account run is the sink bound to the mailbox this request arrived
-        on, so the follow-up always goes out from the account that received the
-        reply.
+        The request stays at CLARIFICATION_SENT and is visible on the dashboard
+        for the operator to follow up manually. No automatic reminder is sent
+        to the client — every outbound message requires explicit human approval.
 
-        The send is irreversible and happens before the deadline is written; a
-        crash strictly between the two re-sends one reminder on the next run
-        (at-least-once, the benign window the no-rates notice accepts too).
+        ``clarification_followup_sent_at`` is written so the sweep can expire
+        the 30-minute window and escalate to MANUAL_REVIEW if the client goes
+        silent. The save uses model_copy to keep ``asked_about`` so a later
+        terse reply is still read against the original question set.
         """
-        self._send_unattended(
-            request_id,
-            OutboundMessage(
-                to_address=email.from_address,
-                subject=_reply_subject(email.subject, FOLLOWUP_SUBJECT),
-                body_text=FOLLOWUP_BODY,
-                in_reply_to=email.message_id,
-            ),
-        )
-        self._emit(
-            request_id,
-            AuditEventType.CLARIFICATION_FOLLOWUP_SENT,
-            {"window_minutes": int(FOLLOWUP_WINDOW.total_seconds() // 60)},
-        )
-        # A reminder keeps the request at CLARIFICATION_SENT, so the save must
-        # keep `asked_about` too — the questions the NEXT reply is read against
-        # (handle() reads it only in this state). The sibling saves use
-        # `model_copy` for exactly this; rebuilding a fresh request here dropped
-        # it, so a terse answer to the reminder ("cm", "5 Nov") was then read
-        # with no context and mis-escalated. A request with nothing stored yet
-        # has no context to keep, so it falls back to the plain construct.
         stored = self._store.get_request(request_id)
         if stored is not None:
             followup = stored.model_copy(

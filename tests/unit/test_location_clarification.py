@@ -79,7 +79,7 @@ class _ScriptedExtractor:
         self.asked: list[tuple[str, ...]] = []
 
     def extract_shipment(
-        self, _text: str, *, asked_about: tuple[str, ...] = ()
+        self, _text: str, *, asked_about: tuple[str, ...] = (), subject: str | None = None
     ) -> ExtractionResult:
         self.asked.append(asked_about)
         return self._results.pop(0)
@@ -241,9 +241,7 @@ def test_demo_mode_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     assert next(iter(session.requests.values())).state is RequestState.RATE_SELECTED
 
 
-def test_polling_twice_drafts_once(
-    browser: Settings, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_polling_twice_drafts_once(browser: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
     spy = QueueSpy()
     _install_queue(monkeypatch, spy)
     audit = _RecordingAudit()
@@ -590,11 +588,10 @@ def test_repeated_unresolvable_replies_escalate_to_manual_review(
     assert spy.enqueued == []  # never searched under an unresolved place
 
 
-def test_a_restart_before_approval_redrafts_once_and_durable_stays_clean(
+def test_a_restart_restores_the_location_draft_and_preserves_the_legacy_record(
     browser: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Change 4, option (b): the cleared field is never persisted before
-    approval, so a restart re-derives the draft rather than stranding it."""
+    """A location draft restores while the legacy request remains VALIDATED."""
     spy = QueueSpy()
     _install_queue(monkeypatch, spy)
     enquiry = _email("<enq@x>", "Delhi to Dubai", 0)
@@ -622,8 +619,6 @@ def test_a_restart_before_approval_redrafts_once_and_durable_stays_clean(
         resolver=CanonicalLocationResolver(),
         durable=session._durable,  # type: ignore[attr-defined]
     )
-    reborn.poll()  # re-derives the draft from the restored VALIDATED request
-
     restored = reborn.requests[request_id]
     assert restored.clarification is not None
     assert restored.state is RequestState.NEEDS_INFO

@@ -66,6 +66,10 @@ async function load() {
 /* One admin action. The server answers with the whole state again, so the
    page never has to guess what changed. */
 async function post(action, body, successMessage) {
+  if (document.body.dataset.maintenance === "true") {
+    showError("Read-only maintenance. Administrative changes are paused.");
+    return null;
+  }
   if (admin.busy) return null;
   admin.busy = true;
   showError(null);
@@ -105,7 +109,10 @@ function describeSecret(record) {
 
 function renderSecrets() {
   const secrets = (admin.state && admin.state.secrets) || {};
-  for (const [kind, id] of [["dashboard", "dashboard-secret-status"], ["admin", "admin-secret-status"]]) {
+  // Only the admin console secret is rotated here now; the desk password is no
+  // longer a thing an operator types (each signs in with their own password),
+  // so its card was removed. The audit still names historical desk rotations.
+  for (const [kind, id] of [["admin", "admin-secret-status"]]) {
     const info = describeSecret(secrets[kind]);
     document.getElementById(id).replaceChildren(
       el("span", null, "Status"),
@@ -160,6 +167,7 @@ admin.link = null;
 admin.confirming = null;
 
 function slotDetail(row) {
+  if (row.state === "historical") return `${row.address || "Mailbox"} · Gmail disconnected · ${row.history_available ? (row.history_complete ? "historical records available" : "historical records incomplete") : "history unavailable"}`;
   if (row.state === "connected") {
     const when = fmtStamp(row.connected_at);
     return [row.address, when ? `connected ${when}` : null].filter(Boolean).join(" · ");
@@ -185,6 +193,11 @@ function disconnectButton(row) {
 }
 
 function slotActions(row) {
+  if (row.reconnect_only) {
+    const action = ["available", "pending_connection"].includes(row.state) ? "invite" : "reauth";
+    return [actionButton("Create reconnection link", () => mailboxAction(action, row.slot, { address: row.address }))];
+  }
+  if (document.body.dataset.maintenance === "true" || row.read_only || row.state === "historical") return [];
   if (row.state === "file") return [];
   if (row.state === "available") {
     const input = el("input", { type: "email", placeholder: "employee@gmail.com", autocomplete: "off", "aria-label": `Gmail address for slot ${row.slot}` });
@@ -204,7 +217,7 @@ function slotActions(row) {
 }
 
 function slotRow(row) {
-  const label = SLOT_LABELS[row.state] || { text: row.state, cls: "secret-env" };
+  const label = row.state === "historical" ? { text: "Historical · read only", cls: "secret-env" } : SLOT_LABELS[row.state] || { text: row.state, cls: "secret-env" };
   return el("li", { class: "mailbox-row" },
     el("span", { class: "mailbox-slot" }, row.slot.toUpperCase()),
     el("span", { class: "mailbox-main" },
@@ -228,11 +241,32 @@ function renderMailboxLink() {
     : "It works once, for the address you entered only.";
 }
 
+function connectRow() {
+  if (document.body.dataset.maintenance === "true") return null;
+  const available = admin.mailboxes.slots.filter((s) => s.state === "available");
+  if (available.length === 0) return null;
+  const input = el("input", { type: "email", placeholder: "employee@gmail.com", autocomplete: "off", "aria-label": "Gmail address for new slot" });
+  const select = el("select", { "aria-label": "Slot" },
+    ...available.map((s) => el("option", { value: s.slot }, s.slot.toUpperCase())));
+  const btn = actionButton("Connect", () => {
+    const slot = select.value;
+    mailboxAction("invite", slot, { address: input.value });
+  }, "btn-primary");
+  return el("li", { class: "mailbox-row mailbox-connect-row" },
+    el("span", { class: "mailbox-slot" }, "+"),
+    el("span", { class: "mailbox-main" }, el("span", { class: "mailbox-detail" }, "Connect a new mailbox")),
+    el("span", { class: "mailbox-actions" }, input, select, btn));
+}
+
 function renderMailboxes() {
   const section = document.getElementById("mailbox-section");
   section.hidden = !admin.mailboxes.configured;
   if (!admin.mailboxes.configured) return;
-  document.getElementById("mailbox-list").replaceChildren(...admin.mailboxes.slots.map(slotRow));
+  const active = admin.mailboxes.slots.filter((s) => s.reconnect_only || s.state !== "available");
+  const rows = active.map(slotRow);
+  const addRow = connectRow();
+  if (addRow) rows.push(addRow);
+  document.getElementById("mailbox-list").replaceChildren(...rows);
   renderMailboxLink();
 }
 
@@ -258,6 +292,11 @@ const MAILBOX_NOTICES = {
 };
 
 async function mailboxAction(action, slot, extra) {
+  const reconnect = ["invite", "reauth"].includes(action) && admin.mailboxes.slots.some((row) => row.slot === slot && row.reconnect_only);
+  if (document.body.dataset.maintenance === "true" && !reconnect) {
+    showError("Read-only maintenance. Administrative changes are paused.");
+    return null;
+  }
   const by = (document.getElementById("mailbox-by").value || "").trim();
   if (!by) {
     showNotice(null);
@@ -351,15 +390,211 @@ function wireRotationForm(formId, kind) {
   });
 }
 
+const handlers = { all: [], activeFilter: null };
+
+function renderHandlerPills() {
+  const container = document.getElementById("handler-pills");
+  const counts = {};
+  for (const r of handlers.all) {
+    const key = r.handled_by || null;
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  const keys = Object.keys(counts).sort((a, b) => {
+    if (a === null) return 1;
+    if (b === null) return -1;
+    return a.localeCompare(b);
+  });
+
+  const pills = [];
+  const allActive = handlers.activeFilter === null;
+  const allPill = el("button", {
+    class: `handler-pill${allActive ? " handler-pill-active" : ""}`,
+    type: "button",
+    "aria-pressed": String(allActive),
+  }, "All · ", el("span", { class: "handler-pill-count" }, String(handlers.all.length)));
+  allPill.addEventListener("click", () => { handlers.activeFilter = null; renderHandlerPills(); renderHandlerRows(); });
+  pills.push(allPill);
+
+  for (const key of keys) {
+    const label = key === null ? "Unassigned" : key;
+    const active = handlers.activeFilter === key;
+    const pill = el("button", {
+      class: `handler-pill${active ? " handler-pill-active" : ""}`,
+      type: "button",
+      "aria-pressed": String(active),
+    }, label, " · ", el("span", { class: "handler-pill-count" }, String(counts[key])));
+    pill.addEventListener("click", () => { handlers.activeFilter = key; renderHandlerPills(); renderHandlerRows(); });
+    pills.push(pill);
+  }
+  container.replaceChildren(...pills);
+}
+
+function renderHandlerRows() {
+  const tbody = document.getElementById("handlers-body");
+  const empty = document.getElementById("handlers-empty");
+  const visible = handlers.activeFilter === null
+    ? handlers.all
+    : handlers.all.filter((r) => (r.handled_by || null) === handlers.activeFilter);
+  if (visible.length === 0) {
+    tbody.replaceChildren();
+    empty.hidden = false;
+    return;
+  }
+  empty.hidden = true;
+  tbody.replaceChildren(...visible.map((r) =>
+    el("tr", null,
+      el("td", { class: "handlers-id" }, r.request_id || "—"),
+      el("td", null, r.account || "—"),
+      el("td", { class: "handlers-subject" }, r.subject || "(no subject)"),
+      el("td", null, r.status || "—"),
+      el("td", null, r.handled_by || el("span", { class: "muted" }, "—"))
+    )
+  ));
+}
+
+function renderHandlers(requests, availability) {
+  document.getElementById("handlers-empty").textContent = availability?.complete === false
+    ? "Historical request data is unavailable or incomplete."
+    : "No requests yet.";
+  handlers.all = requests || [];
+  handlers.activeFilter = null;
+  if (handlers.all.length === 0) {
+    document.getElementById("handler-pills").replaceChildren();
+    document.getElementById("handlers-body").replaceChildren();
+    document.getElementById("handlers-empty").hidden = false;
+    return;
+  }
+  document.getElementById("handlers-empty").hidden = true;
+  renderHandlerPills();
+  renderHandlerRows();
+}
+
+async function loadHandlers() {
+  const response = await fetch("/api/admin/handlers");
+  if (response.status === 401 || response.status === 503) {
+    window.location.assign("/admin/login");
+    return;
+  }
+  if (!response.ok) return;
+  const payload = await response.json();
+  renderHandlers(payload.requests || [], payload.history_availability);
+}
+
+/* ---- Operator access -------------------------------------------------------
+   Shows who can sign in and their mailbox scope. Admin can add a new operator
+   (email + slot) here; the person still has to visit /signup to set a password.
+   Static entries (from TRANSLOG_USERS) are shown read-only. */
+
+admin.roster = { configured: false, entries: [] };
+admin.confirmingReset = null;
+
+async function resetPassword(email) {
+  const payload = await post("users/reset", { username: email },
+    `${email} password cleared — they can now visit /signup to set a new one.`);
+  admin.confirmingReset = null;
+  if (payload) await loadRoster();
+}
+
+function resetButton(email) {
+  if (document.body.dataset.maintenance === "true") return null;
+  if (admin.confirmingReset === email) {
+    const btn = el("button", { class: "btn btn-danger", type: "button" }, "Confirm reset");
+    btn.addEventListener("click", () => resetPassword(email));
+    const cancel = el("button", { class: "btn", type: "button", style: "margin-left:0.4rem" }, "Cancel");
+    cancel.addEventListener("click", () => { admin.confirmingReset = null; renderRoster(); });
+    return el("span", null, btn, cancel);
+  }
+  const btn = el("button", { class: "btn", type: "button" }, "Reset password");
+  btn.addEventListener("click", () => { admin.confirmingReset = email; renderRoster(); });
+  return btn;
+}
+
+function rosterEntryRow(entry) {
+  const sourcePill = entry.source === "static"
+    ? el("span", { class: "secret-pill secret-env", title: "Set in TRANSLOG_USERS on Railway" }, "static")
+    : el("span", { class: "secret-pill secret-rotated" }, "added here");
+  return el("tr", null,
+    el("td", null, entry.email),
+    el("td", null, entry.slot),
+    el("td", null, sourcePill),
+    el("td", null, resetButton(entry.email)));
+}
+
+function renderRoster() {
+  const section = document.getElementById("roster-section");
+  if (!section) return;
+  const tbody = document.getElementById("roster-body");
+  const empty = document.getElementById("roster-empty");
+  const entries = admin.roster.entries || [];
+  if (entries.length === 0) {
+    tbody.replaceChildren();
+    empty.hidden = false;
+  } else {
+    empty.hidden = true;
+    tbody.replaceChildren(...entries.map(rosterEntryRow));
+  }
+}
+
+async function loadRoster() {
+  const response = await fetch("/api/admin/users");
+  if (response.status === 401 || response.status === 503) {
+    window.location.assign("/admin/login");
+    return;
+  }
+  if (!response.ok) return;
+  const payload = await response.json();
+  admin.roster = { configured: !!payload.configured, entries: payload.entries || [] };
+  renderRoster();
+}
+
+async function submitAddOperator(form) {
+  const values = formValues(form);
+  if (!values.by || !values.by.trim()) {
+    showError("Enter your name for the record.");
+    return;
+  }
+  if (!values.email || !values.email.trim()) {
+    showError("Enter the operator email address.");
+    return;
+  }
+  const email = values.email.trim().toLowerCase();
+  const payload = await post("users/add", { email, by: values.by.trim() }, null);
+  if (payload && payload.ok) {
+    showNotice(`${email} added (${payload.slot}) — they can now visit /signup.`);
+    form.reset();
+    await loadRoster();
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
-  wireRotationForm("dashboard-secret-form", "dashboard");
-  wireRotationForm("admin-secret-form", "admin");
+  const maintenance = document.body.dataset.maintenance === "true";
+  if (maintenance) {
+    document.getElementById("admin-secret-form").hidden = true;
+    document.getElementById("roster-add-form").hidden = true;
+  } else {
+    wireRotationForm("admin-secret-form", "admin");
+  }
   document.getElementById("admin-logout").addEventListener("click", async () => {
     await fetch("/admin/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     window.location.assign("/admin/login");
   });
   document.getElementById("mailbox-link-copy").addEventListener("click", copyLink);
   document.getElementById("mailbox-link-hide").addEventListener("click", hideLink);
+  const rosterForm = document.getElementById("roster-add-form");
+  if (rosterForm && !maintenance) {
+    rosterForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = rosterForm.querySelector("button[type=submit]");
+      if (button) button.disabled = true;
+      try {
+        await submitAddOperator(rosterForm);
+      } finally {
+        if (button) button.disabled = false;
+      }
+    });
+  }
   load();
   loadMailboxes().catch(() => {});
+  loadHandlers().catch(() => {});
+  loadRoster().catch(() => {});
 });

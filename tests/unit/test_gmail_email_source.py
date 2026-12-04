@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import pytest
@@ -452,6 +453,7 @@ def test_the_source_exposes_no_way_to_send_modify_or_delete() -> None:
     source, _ = source_over(inbox_with(message()))
 
     public_names = [name for name in dir(source) if not name.startswith("_")]
+    public_names.remove("find_sent_reply_in_thread")  # Read-only thread metadata lookup.
     for forbidden in ("send", "modify", "delete", "trash", "draft", "reply"):
         assert not any(forbidden in name for name in public_names)
 
@@ -464,8 +466,12 @@ def dated(gmail_id: str, date_str: str, mid: str, *, subject: str | None = None)
     override: dict[str, str | None] = {"Date": date_str, "Message-ID": mid}
     if subject is not None:
         override["Subject"] = subject
+    at = parsedate_to_datetime(date_str)
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
     return message(
         gmail_id=gmail_id,
+        internal_date=str(int(at.timestamp() * 1000)),
         payload={
             "mimeType": "text/plain",
             "headers": headers(**override),
@@ -848,3 +854,47 @@ def test_a_fresh_source_re_parses_and_re_quarantines_after_a_restart() -> None:
     assert "messages/bad" in [path for path, _ in restart_transport.calls]  # re-parsed once
     assert second._unparseable == {"bad"}  # type: ignore[attr-defined]
     assert [e.message_id for e in emails] == ["<good@x>"]
+
+
+@pytest.mark.parametrize(
+    ("labels", "stamp", "extra", "expected"),
+    [
+        (["SENT"], "1001", {}, True),
+        (["SENT"], "1000", {}, False),
+        (["INBOX"], "1001", {}, False),
+        (["SENT"], "1001", {"X-Translog-Request-Id": "R"}, False),
+        (["SENT"], "1001", {"In-Reply-To": "<other>"}, False),
+        (["SENT"], "1001", {"To": "internal@example.com"}, False),
+    ],
+)
+def test_manual_sent_reply_requires_client_parent_and_later_arrival(
+    labels: list[str], stamp: str, extra: dict[str, str], expected: bool
+) -> None:
+    from translog_quote.domain.conversation import Thread
+
+    parent = "<enquiry-1@mail.example.com>"
+    reply = {"To": "client@example.com", "In-Reply-To": parent, "Message-ID": "<reply>", **extra}
+    source, _ = source_over(
+        {
+            "messages/18f0a1b2c3d4e5f6": message(),
+            "threads/t": {
+                "messages": [
+                    message(internal_date="1000"),
+                    message(
+                        labels=labels, internal_date=stamp, payload={"headers": headers(**reply)}
+                    ),
+                ]
+            }
+        }
+    )
+    assert (
+        source.find_sent_reply_in_thread(
+            "t",
+            1.0,
+            original=parent,
+            client="client@example.com",
+            request_id="R",
+            threads=(Thread(request_id="R", message_ids=(parent,)),),
+        )
+        == ("500 kg general cargo, BOM to JFK, 2 pcs." if expected else None)
+    )

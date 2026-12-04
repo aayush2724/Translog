@@ -25,6 +25,7 @@ from translog_quote.domain.extraction import (
     ExtractionResult,
     FieldStatus,
     build_extraction_messages,
+    to_extracted_fields,
 )
 from translog_quote.domain.extraction.prompt import with_reply_context
 from translog_quote.domain.extraction.ship_date import (
@@ -89,8 +90,14 @@ class OpenRouterExtractionAdapter:
         if callable(closer):
             closer()
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
-        payload = self._build_payload(with_reply_context(asked_about, text))
+    def extract_shipment(
+        self,
+        text: str,
+        *,
+        asked_about: tuple[str, ...] = (),
+        subject: str | None = None,
+    ) -> ExtractionResult:
+        payload = self._build_payload(with_reply_context(asked_about, text), subject=subject)
         body = self._transport.post_chat_completion(payload)
         try:
             content = self._content_of(body)
@@ -118,7 +125,7 @@ class OpenRouterExtractionAdapter:
 
     # ------------------------------------------------------------- request --
 
-    def _build_payload(self, email_body: str) -> dict[str, Any]:
+    def _build_payload(self, email_body: str, *, subject: str | None = None) -> dict[str, Any]:
         """Assemble the request. The email never leaves its own user turn.
 
         `build_extraction_messages` (Phase 4) returns the instructions as system
@@ -129,7 +136,7 @@ class OpenRouterExtractionAdapter:
         """
         messages = [
             {"role": role, "content": content}
-            for role, content in build_extraction_messages(email_body)
+            for role, content in build_extraction_messages(email_body, subject)
         ]
 
         payload: dict[str, Any] = {
@@ -233,9 +240,7 @@ class OpenRouterExtractionAdapter:
         except ContractViolation:
             raise
         except Exception as exc:  # noqa: BLE001 - malformed model output stays inside the extraction contract
-            raise ContractViolation(
-                f"Model output could not be normalised: {exc}"
-            ) from exc
+            raise ContractViolation(f"Model output could not be normalised: {exc}") from exc
         _flag_ambiguous_day_month(payload)
         _flag_weekday_mismatch(payload)
         _mark_impossible_values_invalid(payload)
@@ -250,6 +255,26 @@ class OpenRouterExtractionAdapter:
         _log.debug(
             "extraction complete: %d field(s) stated",
             len(result.fields_by_status(FieldStatus.STATED)),
+        )
+        _fields = to_extracted_fields(result)
+        _log.info(
+            "extraction fields: %s",
+            {
+                f: getattr(_fields, f)
+                for f in (
+                    "pcs",
+                    "weight_kg",
+                    "dimensions_in",
+                    "origin",
+                    "destination",
+                    "ship_date",
+                    "commodity",
+                    "cargo_type",
+                    "is_chemical",
+                    "delivery_type",
+                )
+                if getattr(_fields, f) is not None
+            },
         )
         return result
 
@@ -291,17 +316,17 @@ def _normalise_units(payload: dict[str, Any]) -> None:
     contract (kilograms / inches only), so older-format output still parses.
     Anything malformed is also left untouched and still fails ``model_validate``.
 
-    On any status other than ``stated`` a ``unit`` key carries no information
-    and is simply dropped: the live model writes ``"unit": null`` on a
-    ``not_stated`` weight, and rejecting the whole extraction over it would hand
-    a perfectly good reply to a person.
+    Some responses put an explicit null placeholder on unrelated field
+    envelopes. Only that placeholder is removed. A non-null unit outside a
+    stated measurement remains subject to strict validation.
     """
-    for field in ("weight_kg", "dimensions_in"):
+    for field in ExtractionResult.model_fields:
         cell = payload.get(field)
-        if isinstance(cell, dict) and cell.get("status") != "stated":
+        if not isinstance(cell, dict):
+            continue
+        measurement = field in {"weight_kg", "dimensions_in"}
+        if (not measurement or cell.get("status") != "stated") and cell.get("unit") is None:
             cell.pop("unit", None)
-            if isinstance(cell.get("value"), dict):
-                cell["value"].pop("unit", None)
 
     weight = payload.get("weight_kg")
     if isinstance(weight, dict) and weight.get("status") == "stated" and "unit" in weight:
@@ -373,6 +398,21 @@ def _normalise_units(payload: dict[str, Any]) -> None:
         return
     if "unit" in dims:
         raw = dims.pop("unit")
+        if "unit" in value:
+            inner_unit = value.pop("unit")
+            if raw is None:
+                raw = inner_unit
+            elif (
+                inner_unit is not None
+                and inner_unit != raw
+                and (
+                    not isinstance(raw, str)
+                    or not isinstance(inner_unit, str)
+                    or units.length_unit(raw) is None
+                    or units.length_unit(raw) != units.length_unit(inner_unit)
+                )
+            ):
+                raise ContractViolation("Conflicting dimension units in the model response")
     elif "unit" in value:
         raw = value.pop("unit")
     else:

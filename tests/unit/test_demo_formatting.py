@@ -69,7 +69,9 @@ class StubExtractor:
     def __init__(self, result: ExtractionResult | Exception) -> None:
         self._result = result
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
+    def extract_shipment(
+        self, text: str, *, asked_about: tuple[str, ...] = (), subject: str | None = None
+    ) -> ExtractionResult:
         if isinstance(self._result, Exception):
             raise self._result
         return self._result

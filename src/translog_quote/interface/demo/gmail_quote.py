@@ -508,6 +508,7 @@ def run_gmail_quote(  # noqa: C901 - a linear demo script; splitting it hides th
         gate = bootstrap.build_quotation_stage(
             settings,
             sink=sink,
+            delivery_store=durable,
             approval=bootstrap.build_console_approval(approver=approved_by),
             store=store,
             audit=audit,

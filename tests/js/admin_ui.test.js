@@ -45,6 +45,7 @@ class Node {
 function load(fetchStub, assign) {
   const byId = {};
   const document = {
+    body: { dataset: {} },
     createElement: (tag) => new Node(tag),
     createTextNode: (text) => { const n = new Node("#text"); n._text = text; return n; },
     getElementById: (id) => (byId[id] = byId[id] || new Node("div")),
@@ -55,7 +56,7 @@ function load(fetchStub, assign) {
     setTimeout, clearTimeout, Date, Number, JSON, Math, Object, Array, String,
   });
   const source = fs.readFileSync(SOURCE, "utf8") +
-    "\n;globalThis.__t = { admin, render, post, submitRotation, renderMailboxes, mailboxAction, loadMailboxes, hideLink," +
+    "\n;globalThis.__t = { admin, render, post, submitRotation, renderMailboxes, mailboxAction, loadMailboxes, loadHandlers, hideLink, document," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
   return context.__t;
@@ -89,15 +90,14 @@ function okReply(payload) {
   return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
 }
 
-check("each card says where its secret comes from", () => {
+check("the admin console secret card says where its secret comes from", () => {
   const t = load();
   t.admin.state = state();
   t.render();
-  eq(/Set from the environment/.test(t.holderFor("dashboard-secret-status").textContent), true, "dashboard");
   eq(/Changed in this console/.test(t.holderFor("admin-secret-status").textContent), true, "admin");
-  t.admin.state = state({ secrets: { dashboard: { configured: false, source: null }, admin: { configured: true, source: "env" } } });
+  t.admin.state = state({ secrets: { admin: { configured: false, source: null } } });
   t.render();
-  eq(/Not configured/.test(t.holderFor("dashboard-secret-status").textContent), true, "unset");
+  eq(/Not configured/.test(t.holderFor("admin-secret-status").textContent), true, "unset");
 });
 
 check("the record of changes reads as sentences, newest first, with the name", () => {
@@ -208,7 +208,7 @@ check("the mailbox section stays hidden until onboarding is configured", () => {
   eq(t.holderFor("mailbox-list").children.length, 0, "no rows");
 });
 
-check("sixteen rows, each with only the actions its state allows", () => {
+check("only active slots are shown; available slots collapse into a single connect row", () => {
   const t = mailboxPage(null, slots({
     a: { state: "connected", address: "emp@example.com", connected_at: "2026-11-01T09:00:00+00:00" },
     b: { state: "reauth_required", address: "b@example.com" },
@@ -217,16 +217,17 @@ check("sixteen rows, each with only the actions its state allows", () => {
     p: { state: "file" },
   }));
   const rows = t.holderFor("mailbox-list").children;
-  eq(rows.length, 16, "rows");
+  // 4 active + 1 file + 1 "Connect" row (11 available slots collapsed)
+  eq(rows.length, 6, "rows");
   eq(buttonLabels(rows[0]).join("|"), "Reconnect|Pause|Disconnect", "connected");
   eq(buttonLabels(rows[1]).join("|"), "Reconnect|Disconnect", "needs reconnecting");
   eq(buttonLabels(rows[2]).join("|"), "New link", "pending");
   eq(buttonLabels(rows[3]).join("|"), "Resume|Disconnect", "paused");
-  eq(buttonLabels(rows[4]).join("|"), "Create link", "available");
-  eq(buttonLabels(rows[15]).length, 0, "account-file slot is read-only");
+  eq(buttonLabels(rows[4]).length, 0, "account-file slot is read-only");
+  eq(buttonLabels(rows[5]).join("|"), "Connect", "connect row has one button");
   eq(/emp@example.com/.test(rows[0].textContent) && /Connected/.test(rows[0].textContent), true, "address and state");
   eq(/Needs reconnecting/.test(rows[1].textContent), true, "reauth label");
-  eq(/Set up from account files/.test(rows[15].textContent), true, "file label");
+  eq(/Set up from account files/.test(rows[4].textContent), true, "file label");
 });
 
 checkAsync("an action without a name never reaches the server", async () => {
@@ -320,6 +321,35 @@ checkAsync("loading the table when onboarding is off leaves the section hidden",
   const t = load(() => okReply({ configured: false, slots: [] }));
   await t.loadMailboxes();
   eq(t.holderFor("mailbox-section").hidden, true, "hidden");
+});
+
+checkAsync("maintenance blocks admin and mailbox mutations before fetch", async () => {
+  let calls = 0;
+  const t = load(() => { calls += 1; throw new Error("unexpected fetch"); });
+  t.document.body.dataset.maintenance = "true";
+  await t.post("users/add", {});
+  await t.mailboxAction("invite", "a", {});
+  eq(calls, 0, "no mutation requests");
+});
+
+check("disconnected historical mailbox rows have no onboarding actions", () => {
+  const t = load();
+  t.admin.mailboxes = { configured: true, slots: [{ slot: "e", state: "historical",
+    read_only: true, address: "mailbox@example.invalid", history_available: true,
+    history_complete: true }] };
+  t.renderMailboxes();
+  const row = t.holderFor("mailbox-list").children[0];
+  eq(/historical records available/.test(row.textContent), true, "saved data labelled");
+  eq(/Gmail disconnected/.test(row.textContent), true, "connectivity separate");
+  eq(row.children[2].children.length, 0, "no reconnect or send controls");
+});
+
+checkAsync("unavailable history does not look like an empty desk", async () => {
+  const t = load(() => okReply({ requests: [], history_availability: { complete: false } }));
+  await t.loadHandlers();
+  const empty = t.holderFor("handlers-empty");
+  eq(empty.hidden, false, "status visible");
+  eq(empty.textContent, "Historical request data is unavailable or incomplete.", "history status");
 });
 
 (async () => {

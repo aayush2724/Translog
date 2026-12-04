@@ -86,7 +86,9 @@ class ProviderExtractor:
         self.answers = answers
         self.calls: list[str] = []
 
-    def extract_shipment(self, text: str, *, asked_about: tuple[str, ...] = ()) -> ExtractionResult:
+    def extract_shipment(
+        self, text: str, *, asked_about: tuple[str, ...] = (), subject: str | None = None
+    ) -> ExtractionResult:
         self.calls.append(text)
         answer = self.answers[text]
         if isinstance(answer, Exception):

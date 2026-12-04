@@ -128,6 +128,11 @@ def create_app(settings: Settings | None = None, *, api_token: str | None = None
         "/api/rate-search", status_code=202, response_model=JobAccepted, dependencies=guarded
     )
     def submit_rate_search(request: RateSearchJobRequest) -> JobAccepted:
+        if active.demo.maintenance_read_only or active.demo.history_only:
+            raise HTTPException(
+                status_code=503,
+                detail="maintenance mode is active; new pricing jobs are disabled",
+            )
         try:
             job_id, created = enqueue_rate_search(request, active)
         except AutomationPaused as exc:

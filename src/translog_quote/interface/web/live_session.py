@@ -24,22 +24,24 @@ The two gates are unchanged and unreachable from here without a person:
   `RecordedDecisionGate` one explicit decision and then runs the existing
   `QuotationStage`. Nothing in this module calls the email sink itself.
 
-Persistence follows the same commit-point rule as the CLI: the working store is
-in memory, and the durable store is written only once something irreversible
-has happened. A session that ends at a gate having sent nothing leaves the
-demonstration exactly where it was.
+The working store is in memory. Clarification drafts use a separate durable
+snapshot while they await a decision. Approvals and closures promote the
+request and its thread to the regular durable store.
 """
 
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from typing import TYPE_CHECKING
 
 from translog_quote import bootstrap
 from translog_quote.config import WebCargoMode
 from translog_quote.domain.clarification import UnresolvedPlace
+from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
     INTERNAL_SUBJECT_PREFIX,
@@ -92,7 +94,7 @@ from translog_quote.interface.jobs.automation import (
     pause_reason,
 )
 from translog_quote.interface.web.audit_log import JsonFileAuditLog, build_audit_log
-from translog_quote.interface.web.demonstration import build_demonstration
+from translog_quote.interface.web.demonstration import QuarantineRecord, build_demonstration
 from translog_quote.interface.web.worker_alert import WorkerAlert
 from translog_quote.observability import get_logger
 from translog_quote.pipeline import RateSearchOutcome, RateSearchStage
@@ -100,6 +102,7 @@ from translog_quote.pipeline import RateSearchOutcome, RateSearchStage
 if TYPE_CHECKING:
     import datetime
     from collections.abc import Callable, Collection, Sequence
+    from contextlib import AbstractContextManager
 
     from translog_quote.config import GmailAccount, Settings
     from translog_quote.domain.clarification import ClarificationMessage
@@ -121,8 +124,8 @@ if TYPE_CHECKING:
         EmailSource,
         ExtractionPort,
         LocationResolverPort,
-        StorePort,
     )
+    from translog_quote.ports.store import DraftStorePort
 
 #: How many mailbox messages one poll may read. A conversation is an enquiry
 #: and its replies; a small ceiling, not a mailbox scan.
@@ -252,10 +255,12 @@ class LiveRequest:
     carried_fields: tuple[str, ...] = ()
     stated_count: int = 0
     clarification: ClarificationMessage | None = None
+    clarification_delivery_uncertain: bool = False
     clarification_sent_by: str | None = None
     manual_review_notes: tuple[str, ...] = ()
     resolved_by: str | None = None
     resolved_at: datetime.datetime | None = None
+    final_reply_text: str | None = None
     resolution_note: str | None = None
 
     last_manual_email: tuple[str, str, str] | None = None
@@ -448,13 +453,22 @@ class LiveSession:
         source: EmailSource | None = None,
         sink: EmailSink | None = None,
         extractor: ExtractionPort | None = None,
-        durable: StorePort | None = None,
+        durable: DraftStorePort | None = None,
         clock: ClockPort | None = None,
         audit: CollectingAudit | None = None,
         resolver: LocationResolverPort | None = None,
         automation: AutomationControl | None = None,
+        extra_seen: Callable[[str], bool] | None = None,
     ) -> None:
         self._settings = settings
+        self._is_internal = partial(
+            _is_internal,
+            company_domains=frozenset(
+                domain.strip().casefold()
+                for domain in settings.gmail.company_domains
+                if domain.strip()
+            ),
+        )
         # The mailbox this session speaks for, or None in the single-account
         # deployment. Kept so a later aggregator can tell which account owns a
         # request; nothing else here branches on it beyond choosing this
@@ -481,6 +495,9 @@ class LiveSession:
             if durable is not None
             else bootstrap.build_persistent_store(settings, account_id=account_id)
         )
+        self._draft_snapshots: dict[str, DraftSnapshot] = {}
+        self._drafts_to_save: set[str] = set()
+        self._drafts_to_finish: set[str] = set()
         self._working = bootstrap.build_memory_store()
         bootstrap.seed_store(self._working, self._durable)
 
@@ -489,13 +506,20 @@ class LiveSession:
         # When there is no account, call the builder exactly as before (no
         # ``account`` keyword) so existing stubs of it are unaffected; pass the
         # account only when there is one.
-        if sink is not None:
+        from translog_quote.pipeline.outbound import DisabledEmailSink
+
+        self._sink: EmailSink
+        if not settings.gmail.send_enabled:
+            self._sink = DisabledEmailSink()
+        elif sink is not None:
             self._sink = sink
         elif account is None:
             self._sink = bootstrap.build_gmail_email_sink(settings)
         else:
             self._sink = bootstrap.build_gmail_email_sink(settings, account=account)
+        self._reply_checks: dict[str, str] = {}
         self._source = source
+        self._terminal_skips_restored = False
         # Built here rather than left to the router so shutdown can reach it.
         # `build_inbound_router` would otherwise construct the real adapter
         # itself and keep it private, and the OpenRouter client inside it would
@@ -527,6 +551,7 @@ class LiveSession:
             settings,
             sink=self._sink,
             approval=self._gate,
+            delivery_store=self._durable,
             store=self._working,
             audit=self.audit,
             clock=self._clock,
@@ -540,15 +565,14 @@ class LiveSession:
         self.outside_demonstration = 0
         self.skipped_internal = 0
         self.blocked_messages = 0
-        # Messages this process has already routed. The durable store only
-        # remembers messages whose work was *committed*, and an enquiry waiting
-        # on its clarification commits nothing on purpose — so without this,
-        # every poll would re-extract every open enquiry, at one live model
-        # call each. That was expensive when a person pressed the button; with
-        # the server polling on a timer it would be unbounded. A deferred
-        # message is deliberately not added: it has to be retried once its
-        # clarification has gone out.
+        # Deferred messages stay unseen so they can be retried after approval.
         self._routed: set[str] = set()
+        # Mailbox-local holds suppress Gmail re-downloads only. Neither the
+        # durable deduplication set nor another mailbox considers them handled.
+        self._deferred_replies: dict[str, str] = {}
+        self._intake_checkpoints: dict[str, datetime.datetime] = {}
+        self._intake_writes: dict[str, Callable[[], None]] = {}
+        self._polls_without_progress = 0
         self.last_poll_new = 0
         self.last_poll_at: datetime.datetime | None = None
         """When the mailbox was last read successfully. Displayed, so a room
@@ -585,7 +609,21 @@ class LiveSession:
             automation if automation is not None else build_automation_control(settings)
         )
         self.automation_status: AutomationStatus = self._automation.status()
+        self._extra_seen: Callable[[str], bool] = extra_seen or (lambda _: False)
+        self._message_guard: Callable[[str], AbstractContextManager[object]] = lambda _message_id: (
+            nullcontext()
+        )
         self._restore()
+
+    def coordinate_messages(
+        self,
+        *,
+        extra_seen: Callable[[str], bool],
+        message_guard: Callable[[str], AbstractContextManager[object]],
+    ) -> None:
+        """Coordinate duplicate checks and routing with other mailbox sessions."""
+        self._extra_seen = extra_seen
+        self._message_guard = message_guard
 
     # ------------------------------------------------------------- actions --
 
@@ -614,8 +652,10 @@ class LiveSession:
         # poll survived is still reported rather than shown as a healthy desk.
         self.last_poll_error = None
         self._extraction_failed_this_poll = False
+        self._flush_intake_writes()
+        self._flush_drafts()
         received = self._fetch(since=self._mail_cutoff())
-        client_mail = [email for email in received if not _is_internal(email)]
+        client_mail = [email for email in received if not self._is_internal(email)]
         self.skipped_internal = len(received) - len(client_mail)
 
         # Messages older than the demonstration are history, not this
@@ -626,6 +666,12 @@ class LiveSession:
         # durable already-processed check below de-duplicates the overlap.
         in_scope = [e for e in client_mail if self._covers(e.received_at)]
         self.outside_demonstration = len(client_mail) - len(in_scope)
+        if self.operations_mode:
+            for email in in_scope:
+                if not self._extra_seen(email.message_id):
+                    at = self._checkpoint_time(email)
+                    previous_at = self._intake_checkpoints.get(email.message_id, at)
+                    self._intake_checkpoints[email.message_id] = min(previous_at, at)
 
         conversation = sorted(in_scope, key=lambda email: email.received_at)
         fresh = [
@@ -633,15 +679,19 @@ class LiveSession:
             for email in conversation
             if email.message_id not in self._routed
             and not self._router.already_processed(email.message_id)
+            and not self._extra_seen(email.message_id)
         ]
         self.last_poll_new = len(fresh)
 
         self.blocked_messages = 0
         for request in self.requests.values():
-            # Recomputed from scratch each poll, so a reply that has since been
-            # merged stops being reported as waiting.
             request.waiting_replies = []
+        for message_id, request_id in self._deferred_replies.items():
+            if self._reply_is_deferred(message_id):
+                self.requests[request_id].waiting_replies.append(message_id)
+                self.blocked_messages += 1
 
+        routed_count = 0
         for email in fresh:
             # A cooperative checkpoint between messages: a pause set by another
             # web instance while this poll runs stops it here, before the next
@@ -650,58 +700,71 @@ class LiveSession:
             # picks it up — nothing is lost and nothing is done twice.
             if not self._automation_allows():
                 break
-            # Recomputed each time round: the enquiry processed a moment ago is
-            # exactly what blocks the reply behind it, so a map captured before
-            # the loop would still be empty when it mattered.
-            blocking = self._blocked_request_for(email, self._ids_awaiting_clarification())
-            if blocking is not None:
-                # Deferred without extracting. The costly version of this is
-                # letting it through and catching the refusal below: the
-                # clarification loop calls the model *before* it checks the
-                # transition, so every poll would pay a live call per waiting
-                # reply and every poll would get slower the longer a
-                # conversation stayed open.
-                self.blocked_messages += 1
-                waiting = self.requests[blocking].waiting_replies
-                if email.message_id not in waiting:
-                    waiting.append(email.message_id)
-                continue
-            if self._extraction_held(email.message_id) or self._outbound_held(email.message_id):
-                # Refused permanently a moment ago; asking again every poll would
-                # only spend the key (or fail identically) until someone fixes
-                # the provider side. Unrecorded, so the watermark still holds.
-                continue
-            try:
-                self._route(email)
-            except ExtractionUnavailable as exc:
-                # The model could not be called for *this* message. It is left
-                # unrecorded — not consumed, not a request — so the watermark
-                # holds at it and a later poll retries it; everything after it in
-                # this poll, the rate searches and the watermark still run.
-                self._hold_after_extraction_failure(email, exc)
-            except OutboundUnavailable as exc:
-                # The automatic client email for *this* message could not be
-                # sent. Isolated the same way: unrecorded (watermark holds), held
-                # so its paid extraction is not repeated every poll, and the rest
-                # of this poll still runs.
-                self._hold_after_outbound_failure(email, exc)
-            except IllegalTransition:
-                # This message belongs to a request that is holding a
-                # clarification draft. The table permits no way out of
-                # NEEDS_INFO except CLARIFICATION_SENT, so it cannot be
-                # processed until a person sends that clarification.
-                #
-                # Skipped rather than fatal, and skipped *individually*: this
-                # guard used to stop the whole loop, which meant one ordinary
-                # inbox message holding a draft blocked every other message
-                # behind it. Requests are independent, so the block is too.
-                #
-                # Nothing is recorded for it, so the next poll — after the
-                # clarification has gone out — picks it up normally.
-                self.blocked_messages += 1
-                _log.info("Message deferred: its request is awaiting a clarification send")
-            else:
-                self._routed.add(email.message_id)
+            with self._message_guard(email.message_id):
+                if self.message_seen(email.message_id):
+                    self.last_poll_new -= 1
+                    continue
+                if self._extra_seen(email.message_id):
+                    self.last_poll_new -= 1
+                    self._deferred_replies.pop(email.message_id, None)
+                    self._intake_checkpoints.pop(email.message_id, None)
+                    continue
+                # Recomputed each time round: the enquiry processed a moment ago is
+                # exactly what blocks the reply behind it, so a map captured before
+                # the loop would still be empty when it mattered.
+                blocking = self._blocked_request_for(email, self._ids_awaiting_clarification())
+                if blocking is not None:
+                    # Deferred without extracting. The costly version of this is
+                    # letting it through and catching the refusal below: the
+                    # clarification loop calls the model *before* it checks the
+                    # transition, so every poll would pay a live call per waiting
+                    # reply and every poll would get slower the longer a
+                    # conversation stayed open.
+                    waiting = self.requests[blocking].waiting_replies
+                    if email.message_id not in waiting:
+                        waiting.append(email.message_id)
+                        self.blocked_messages += 1
+                    if self.operations_mode:
+                        self._deferred_replies[email.message_id] = blocking
+                    continue
+                if self._extraction_held(email.message_id) or self._outbound_held(email.message_id):
+                    # Refused permanently a moment ago; asking again every poll would
+                    # only spend the key (or fail identically) until someone fixes
+                    # the provider side. Unrecorded, so the watermark still holds.
+                    continue
+                try:
+                    self._route(email)
+                except ExtractionUnavailable as exc:
+                    # The model could not be called for *this* message. It is left
+                    # unrecorded — not consumed, not a request — so the watermark
+                    # holds at it and a later poll retries it; everything after it in
+                    # this poll, the rate searches and the watermark still run.
+                    self._hold_after_extraction_failure(email, exc)
+                except OutboundUnavailable as exc:
+                    # The automatic client email for *this* message could not be
+                    # sent. Isolated the same way: unrecorded (watermark holds), held
+                    # so its paid extraction is not repeated every poll, and the rest
+                    # of this poll still runs.
+                    self._hold_after_outbound_failure(email, exc)
+                except IllegalTransition:
+                    # This message belongs to a request that is holding a
+                    # clarification draft. The table permits no way out of
+                    # NEEDS_INFO except CLARIFICATION_SENT, so it cannot be
+                    # processed until a person sends that clarification.
+                    #
+                    # Skipped rather than fatal, and skipped *individually*: this
+                    # guard used to stop the whole loop, which meant one ordinary
+                    # inbox message holding a draft blocked every other message
+                    # behind it. Requests are independent, so the block is too.
+                    #
+                    # Nothing is recorded for it, so the next poll — after the
+                    # clarification has gone out — picks it up normally.
+                    self.blocked_messages += 1
+                    _log.info("Message deferred: its request is awaiting a clarification send")
+                else:
+                    self._routed.add(email.message_id)
+                    self._deferred_replies.pop(email.message_id, None)
+                    routed_count += 1
 
         # An extraction the provider refused did not stop this poll, but it is
         # still an outage the desk must see: report it the way a failed poll was
@@ -724,6 +787,7 @@ class LiveSession:
         # applies results and may send the automatic no-rates notice — none of
         # which may happen under a pause.
         if self._automation_allows():
+            self._detect_manual_replies()
             self._escalate_expired_followups()
             self._search_rates_for_validated()
         self._refresh_worker_status()
@@ -733,7 +797,43 @@ class LiveSession:
         # fetch raises before here, so the watermark never moves past mail a
         # broken poll did not actually read.
         if self.operations_mode:
-            self._advance_watermark(in_scope)
+            before = self.demonstration.last_poll_watermark
+            if self._persist_new_quarantines():
+                self._persist_terminal_skips()
+                self._advance_watermark(in_scope)
+            self._log_intake(routed_count, before)
+
+    def _log_intake(self, routed: int, before: datetime.datetime | None) -> None:
+        pages = getattr(self._source, "last_pages", None)
+        if pages is None:
+            return
+        budget_exhausted = getattr(self._source, "last_budget_exhausted", False)
+        self._polls_without_progress = (
+            self._polls_without_progress + 1 if budget_exhausted and not routed else 0
+        )
+        oldest = min(self._intake_checkpoints.values(), default=None)
+        age = (
+            max(0, int((self._clock.now() - oldest).total_seconds()))
+            if oldest is not None
+            else None
+        )
+        _log.info(
+            "Mailbox intake account=%s pages=%d listed=%d gets=%d skipped=%s routed=%d "
+            "deferred=%d get_budget_exhausted=%s watermark_before=%s watermark_after=%s "
+            "oldest_known_unsettled_age_s=%s stalled_polls=%d",
+            self.account.account_id if self.account else "default",
+            pages,
+            getattr(self._source, "last_listed", 0),
+            getattr(self._source, "last_gets", 0),
+            getattr(self._source, "last_skips", {}),
+            routed,
+            self.blocked_messages,
+            budget_exhausted,
+            before,
+            self.demonstration.last_poll_watermark,
+            age,
+            self._polls_without_progress,
+        )
 
     def _refresh_worker_status(self) -> None:
         """Refresh the browser-worker liveness here, on the poll path, so the
@@ -761,41 +861,102 @@ class LiveSession:
         cutoff = self._mail_cutoff()
         return cutoff is None or received_at >= cutoff
 
+    def _checkpoint_time(self, email: RawEmail) -> datetime.datetime:
+        """Use the same timestamp Gmail uses to partition the query."""
+        provider_metadata = getattr(self._source, "provider_metadata", None)
+        meta = provider_metadata(email.message_id) if callable(provider_metadata) else None
+        if meta is None:
+            return email.received_at
+        internal_at = getattr(meta, "internal_at", None)
+        fallback = self.demonstration.last_poll_watermark or email.received_at
+        return internal_at or min(fallback, email.received_at)
+
     def _advance_watermark(self, in_scope: list[RawEmail]) -> None:
-        """Persist the mail cutoff, never past a message not durably committed.
-
-        A message is *settled* only when its id is recorded in a durable thread
-        (``commit_request``/``commit_thread`` write it); a NEEDS_INFO draft and a
-        deferred reply commit nothing, so they stay uncommitted and the cutoff
-        must not pass them — a restart re-reads and re-derives them. When
-        everything handled this poll is settled the cutoff advances to the newest
-        handled; otherwise it holds at the oldest uncommitted message.
-
-        An unresolved NEEDS_INFO draft is now *skipped* by the fetch once it has
-        been handled this run (so it stops starving newer mail), which means it
-        is no longer in ``in_scope`` to pin the cutoff on its own. Its enquiry is
-        added back to the uncommitted set here, from the live requests, so the
-        watermark still never advances past it — the invariant is preserved by
-        holding at the request, not by re-reading it every poll."""
-        if not in_scope:
-            return
+        """Advance only through the examined prefix, preserving unresolved work."""
         previous = self._demonstration.current.last_poll_watermark
+        examined = getattr(self._source, "last_examined_ceiling", None)
+        truncated = getattr(self._source, "last_list_truncated", False)
+        if truncated or getattr(self._source, "last_checkpoint_unsafe", False):
+            _log.warning("Gmail scan could not establish a safe checkpoint; watermark held")
+            return
+
         committed = {mid for thread in self._durable.all_threads() for mid in thread.message_ids}
-        uncommitted = [e.received_at for e in in_scope if e.message_id not in committed]
-        uncommitted += [
-            request.enquiry.received_at
+        self._intake_checkpoints = {
+            mid: at for mid, at in self._intake_checkpoints.items() if mid not in committed
+        }
+        uncommitted = [
+            self._checkpoint_time(email)
+            for email in in_scope
+            if email.message_id not in committed and not self._extra_seen(email.message_id)
+        ]
+        # Keep the source of a draft or deferred reply in the replay window
+        # even after the source starts skipping its full download.
+        uncommitted.extend(self._intake_checkpoints.values())
+        uncommitted.extend(
+            draft.checkpoint_at
+            for draft in self._draft_snapshots.values()
+            if draft.checkpoint_at is not None
+        )
+        uncommitted.extend(
+            self._checkpoint_time(request.enquiry)
             for request in self.requests.values()
             if request.state is RequestState.NEEDS_INFO
             and request.enquiry is not None
             and request.enquiry.message_id not in committed
-        ]
+        )
         if uncommitted:
             watermark = min(uncommitted)
-        else:
-            newest = max(e.received_at for e in in_scope)
+        elif examined is not None or in_scope:
+            newest = examined or max(self._checkpoint_time(email) for email in in_scope)
             watermark = newest if previous is None else max(previous, newest)
+        else:
+            return
+        if getattr(self._source, "last_scan_incomplete", False):
+            # The listing order is useful for scheduling, but a partial read
+            # does not prove an unexamined message is newer than the checkpoint.
+            if previous is None:
+                return
+            watermark = min(watermark, previous)
         if watermark != previous:
             self._demonstration.record_watermark(watermark)
+
+    def _persist_new_quarantines(self) -> bool:
+        """Merge parse failures from this poll into the durable quarantine store.
+
+        Returns True when it is safe to advance the watermark (either no new
+        quarantines, or they were durably persisted).  Returns False when
+        persistence failed — the caller must hold the watermark so that a
+        crash-restart can still find these messages via the overlap window.
+
+        Called before ``_advance_watermark`` on every operations-mode poll.
+        """
+        source = self._source
+        new_timestamps: dict[str, object] = getattr(source, "_unparseable_timestamps", {})
+        if not new_timestamps:
+            return True
+        existing_ids = {r.gmail_id for r in self._demonstration.quarantine_records}
+        additions: list[QuarantineRecord] = []
+        now = self._clock.now()
+        for gmail_id, internal_ts in new_timestamps.items():
+            if gmail_id not in existing_ids:
+                from datetime import datetime as _dt
+
+                ts = internal_ts if isinstance(internal_ts, _dt) else now
+                additions.append(
+                    QuarantineRecord(gmail_id=gmail_id, internal_ts=ts, first_seen=now)
+                )
+        if not additions:
+            return True
+        updated = (*self._demonstration.quarantine_records, *additions)
+        try:
+            self._demonstration.record_quarantine(updated)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _log.warning(
+                "Could not persist quarantine records (%s); watermark held at current position",
+                exc,
+            )
+            return False
 
     def start_demonstration(self) -> None:
         """Begin a fresh demonstration from this moment.
@@ -813,6 +974,7 @@ class LiveSession:
         makes "only the current request is active" true of the session rather
         than of the page rendering it.
         """
+        self._flush_drafts()
         self._demonstration.start(self._clock.now())
         self.requests = {
             request_id: request
@@ -945,6 +1107,10 @@ class LiveSession:
             return self._demonstration.current.last_poll_watermark
         return self._demonstration.current.started_at
 
+    def _require_outbound(self) -> None:
+        if not self._settings.gmail.send_enabled:
+            raise LiveSequenceError("Outbound Gmail is disabled. No email was sent.")
+
     def approve_clarification(
         self, *, by: str, request_id: str | None = None, body_text: str | None = None
     ) -> None:
@@ -966,18 +1132,25 @@ class LiveSession:
         that meant clicking Approve on one request mailed a different client
         about a different shipment, in that client's own thread.
         """
+        self._require_outbound()
         who = by.strip()
         if not who:
             raise LiveSequenceError("A clarification can only be approved by a named person.")
 
         request = self._awaiting_clarification(request_id)
         edited = _checked_edited_body(body_text)
-        self._router.approve(request.request_id, by=who, body_text=edited)
+        self._claim_draft(request)
+        try:
+            self._router.approve(request.request_id, by=who, body_text=edited)
+        except PermanentFailure:
+            # A provider refusal guarantees this attempt did not deliver mail.
+            self._durable.release_draft(request.request_id)
+            request.clarification_delivery_uncertain = False
+            raise
 
-        stored = self._working.get_request(request.request_id)
-        request.state = stored.state if stored else RequestState.CLARIFICATION_SENT
+        request.state = RequestState.CLARIFICATION_SENT
         request.clarification_sent_by = who
-        bootstrap.commit_request(self._working, self._durable, request.request_id)
+        self._finalize_draft(request)
 
     def close_clarification(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
         """Close a request without sending its clarification draft.
@@ -997,10 +1170,10 @@ class LiveSession:
         if not who:
             raise LiveSequenceError("A request can only be closed by a named person.")
         request = self._awaiting_clarification(request_id)
+        self._claim_draft(request)
         self._router.close_clarification(request.request_id, by=who, note=note)
 
         stored = self._working.get_request(request.request_id)
-        bootstrap.commit_request(self._working, self._durable, request.request_id)
         request.state = RequestState.RESOLVED
         request.clarification = None
         if stored is not None:
@@ -1008,6 +1181,7 @@ class LiveSession:
             request.resolved_at = stored.resolved_at
             request.resolution_note = stored.resolution_note
             request.settled_at = stored.settled_at
+        self._finalize_draft(request)
         return request
 
     def decide(
@@ -1056,6 +1230,7 @@ class LiveSession:
         the packet; blank means the standard text. The subject, the recipient
         and the chosen rate are not affected by it.
         """
+        self._require_outbound()
         request = self.requests.get(request_id)
         if request is None:
             raise LiveSequenceError(f"There is no request {request_id}.")
@@ -1118,7 +1293,8 @@ class LiveSession:
         request.decision = outcome.decision
         request.quotation_sent = outcome.sent
         request.state = outcome.state
-        if outcome.sent:
+        if outcome.sent and outcome.quotation is not None:
+            self._remember_final_reply(request, outcome.quotation.body_text)
             request.packet = packet
             request.quoted_option = chosen
         self._mark_settled(request)
@@ -1310,18 +1486,116 @@ class LiveSession:
             self._working.save_request(stored.model_copy(update={"settled_at": now}))
         request.settled_at = now
 
+    def _detect_manual_replies(self) -> None:
+        from translog_quote.pipeline.audit import AuditEventType
+        from translog_quote.ports.email import SentReplySource
+
+        source = self._source
+        if not isinstance(source, SentReplySource):
+            return
+        revision = source.mailbox_revision
+        threads = self._working.all_threads()
+        originals = {t.request_id: t.message_ids[0] for t in threads if t.message_ids}
+        forbidden = {"needs_info", "clarification_sent", "pending_approval"}
+        detected = {}
+        seen_origin = set()
+        ambiguous = set()
+        for event in self.audit.events:
+            if event.event == AuditEventType.MANUAL_REPLY_DETECTED:
+                detected[event.request_id] = event.detail.get("thread_id")
+            if event.event == AuditEventType.EMAIL_RECEIVED and event.detail.get(
+                "message_id"
+            ) == originals.get(event.request_id):
+                seen_origin.add(event.request_id)
+            if (
+                event.detail.get("from") in forbidden
+                or event.detail.get("to") in forbidden
+                or event.event
+                in {
+                    AuditEventType.CLARIFICATION_DRAFTED,
+                    AuditEventType.CLARIFICATION_SENT,
+                    AuditEventType.APPROVAL_REQUESTED,
+                    AuditEventType.FAILURE_NOTICE_SENT,
+                    AuditEventType.MANUAL_EMAIL_SENT,
+                }
+            ):
+                ambiguous.add(event.request_id)
+        eligible = {
+            RequestState.RECEIVED,
+            RequestState.EXTRACTED,
+            RequestState.VALIDATED,
+            RequestState.MANUAL_REVIEW,
+        }
+        for rid, request in self.requests.items():
+            # Older resolutions have the audited thread, but no saved reply body.
+            historical = (
+                request.state is RequestState.RESOLVED
+                and rid in detected
+                and request.final_reply_text is None
+                and request.resolved_at is not None
+            )
+            if (
+                (not historical and request.state not in eligible)
+                or request.awaiting_quotation_decision
+                or (not historical and rid in ambiguous)
+                or (not historical and rid not in seen_origin)
+                or rid not in originals
+                or (revision and self._reply_checks.get(rid) == revision)
+            ):
+                continue
+            stored = self._working.get_request(rid)
+            if stored is None or (
+                not historical and (stored.state not in eligible or stored.failure_notice_sent_at)
+            ):
+                continue
+            try:
+                thread_id = detected[rid] if historical else source.enquiry_thread(originals[rid])
+                matched = thread_id and source.find_sent_reply_in_thread(
+                    thread_id,
+                    0.0,
+                    before_timestamp=request.resolved_at.timestamp()
+                    if historical and request.resolved_at
+                    else None,
+                    original=originals[rid],
+                    client=request.client_address,
+                    request_id=rid,
+                    threads=threads,
+                )
+            except TranslogError as exc:
+                self.last_poll_error = type(exc).__name__
+                return
+            if historical and matched is not None and thread_id:
+                updated = stored.model_copy(update={"final_reply_text": matched})
+                self._durable.save_request(updated)
+                self._working.save_request(updated)
+                request.final_reply_text = matched
+            elif matched is not None and thread_id:
+                self._resolve(
+                    rid,
+                    by="Gmail",
+                    note="Resolved: manual reply detected in Gmail",
+                    thread_id=thread_id,
+                    reply_text=matched,
+                )
+            elif revision:
+                self._reply_checks[rid] = revision
+
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
-        """An operator has settled a request that was handed to a person.
+        """An operator marked an eligible request complete."""
+        return self._resolve(request_id, by=by, note=note)
 
-        The one exit from MANUAL_REVIEW (MANUAL_REVIEW -> RESOLVED): the request
-        moves to History, automation never touches it again, and a later client
-        reply is recorded without a model call (RESOLVED cannot take a reply).
-        Who, when and the optional note are persisted with the request and
-        audited. Nothing is sent to anyone.
+    def _resolve(
+        self,
+        request_id: str,
+        *,
+        by: str,
+        note: str,
+        thread_id: str | None = None,
+        reply_text: str | None = None,
+    ) -> LiveRequest:
+        from translog_quote.pipeline.audit import AuditEvent, AuditEventType
+        from translog_quote.pipeline.state_machine import StateMachine
 
-        Idempotent: resolving an already-resolved request changes nothing and
-        records nothing further. Any other state is refused as out of sequence.
-        """
         request = self.requests.get(request_id)
         if request is None:
             raise LiveSequenceError(f"There is no request {request_id}.")
@@ -1330,19 +1604,20 @@ class LiveSession:
             raise LiveSequenceError("A request can only be resolved by a named person.")
         if request.state is RequestState.RESOLVED:
             return request
-        if request.state is not RequestState.MANUAL_REVIEW:
-            raise LiveSequenceError(
-                f"{request_id} is not awaiting manual review; only a request handed "
-                "to a person can be marked resolved."
-            )
+        if request.awaiting_quotation_decision:
+            raise LiveSequenceError("A pending quotation requires an approval decision.")
+        if request.awaiting_clarification_approval:
+            return self.close_clarification(request_id, by=who, note=note)
+        previous = request.state
+        machine = StateMachine()
         stored = self._working.get_request(request_id)
-        if stored is None:
-            raise LiveSequenceError(f"There is no stored record for {request_id}.")
-
-        from translog_quote.pipeline.audit import AuditEvent, AuditEventType
-        from translog_quote.pipeline.state_machine import StateMachine
-
-        StateMachine().assert_transition(RequestState.MANUAL_REVIEW, RequestState.RESOLVED)
+        if stored is None or not all(
+            machine.can_transition(state, RequestState.RESOLVED)
+            for state in (previous, stored.state)
+        ):
+            raise LiveSequenceError(f"{request_id} cannot be resolved in its current state.")
+        machine.assert_transition(previous, RequestState.RESOLVED)
+        machine.assert_transition(stored.state, RequestState.RESOLVED)
         now = self._clock.now()
         text = note.strip() or None
         self._working.save_request(
@@ -1352,26 +1627,48 @@ class LiveSession:
                     "resolved_by": who,
                     "resolved_at": now,
                     "resolution_note": text,
+                    "final_reply_text": reply_text if thread_id else stored.final_reply_text,
                     # Resolving IS settling: the same instant starts the History window.
                     "settled_at": now,
                 }
             )
         )
-        bootstrap.commit_request(self._working, self._durable, request_id)
+        try:
+            bootstrap.commit_request(self._working, self._durable, request_id)
+        except Exception:
+            # Leave the working copy eligible for retry if the durable commit failed.
+            self._working.save_request(stored)
+            raise
         request.state = RequestState.RESOLVED
+        request.awaiting_goods_type = False
         request.resolved_by = who
         request.resolved_at = now
+        request.final_reply_text = reply_text if thread_id else stored.final_reply_text
         request.resolution_note = text
         request.settled_at = now
         self.audit.record(
             AuditEvent(
                 request_id=request_id,
-                event=AuditEventType.MANUAL_REVIEW_RESOLVED,
+                event=(
+                    AuditEventType.MANUAL_REPLY_DETECTED
+                    if thread_id
+                    else AuditEventType.MANUAL_REVIEW_RESOLVED
+                ),
                 at=now,
                 detail={
                     "by": who,
                     "note": text or "",
-                    "from": RequestState.MANUAL_REVIEW.value,
+                    **(
+                        {
+                            "thread_id": thread_id,
+                            "mailbox_account": self.account.account_id
+                            if self.account
+                            else self._settings.gmail.test_address,
+                        }
+                        if thread_id
+                        else {}
+                    ),
+                    "from": previous.value,
                     "to": RequestState.RESOLVED.value,
                 },
             )
@@ -1398,6 +1695,7 @@ class LiveSession:
         from translog_quote.domain.email import OutboundMessage
         from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 
+        self._require_outbound()
         who = by.strip()
         if not who:
             raise LiveSequenceError("A manual email must be sent by a named person.")
@@ -1424,15 +1722,24 @@ class LiveSession:
             )
         # The account-scoped sink and the client's thread: the same path the
         # automated replies use, so the right mailbox sends and the thread holds.
-        self._sink.send(
+        from translog_quote.pipeline.outbound import deliver_once
+
+        deliver_once(
+            self._sink,
+            self._durable,
+            "manual",
             OutboundMessage(
+                request_id=request_id,
                 to_address=recipient,
                 subject=subject_text,
                 body_text=body_text,
                 in_reply_to=request.last_message_id,
-            )
+            ),
+            operator=who,
         )
         request.last_manual_email = fingerprint
+        self._remember_final_reply(request, body_text)
+        bootstrap.commit_request(self._working, self._durable, request_id)
         self.audit.record(
             AuditEvent(
                 request_id=request_id,
@@ -1694,14 +2001,19 @@ class LiveSession:
                 # ceiling is the larger per-poll fetch budget, the overlap lets
                 # the boundary be re-listed safely, and internal approval mail
                 # never spends the client budget.
+                _durable_quarantine = frozenset(
+                    r.gmail_id for r in self._demonstration.quarantine_records
+                )
                 if self.account is None:
                     self._source = bootstrap.build_gmail_email_source(
                         self._settings,
                         max_results=self._settings.gmail.fetch_cap,
                         overlap_seconds=self._settings.demo.fetch_overlap_minutes * 60.0,
-                        is_internal=_is_internal,
+                        is_internal=self._is_internal,
                         sent_by_us=self._sent_provider_ids,
                         seen=self._seen_message,
+                        get_budget=self._settings.gmail.fetch_get_budget,
+                        quarantined_ids=_durable_quarantine,
                     )
                 else:
                     self._source = bootstrap.build_gmail_email_source(
@@ -1709,22 +2021,51 @@ class LiveSession:
                         account=self.account,
                         max_results=self._settings.gmail.fetch_cap,
                         overlap_seconds=self._settings.demo.fetch_overlap_minutes * 60.0,
-                        is_internal=_is_internal,
+                        is_internal=self._is_internal,
                         sent_by_us=self._sent_provider_ids,
                         seen=self._seen_message,
+                        get_budget=self._settings.gmail.fetch_get_budget,
+                        quarantined_ids=_durable_quarantine,
                     )
             elif self.account is None:
                 self._source = bootstrap.build_gmail_email_source(
-                    self._settings, max_results=MESSAGE_LIMIT, sent_by_us=self._sent_provider_ids
+                    self._settings,
+                    max_results=MESSAGE_LIMIT,
+                    is_internal=self._is_internal,
+                    sent_by_us=self._sent_provider_ids,
                 )
             else:
                 self._source = bootstrap.build_gmail_email_source(
                     self._settings,
                     account=self.account,
                     max_results=MESSAGE_LIMIT,
+                    is_internal=self._is_internal,
                     sent_by_us=self._sent_provider_ids,
                 )
+        if not self._terminal_skips_restored:
+            restore = getattr(self._source, "restore_terminal_skips", None)
+            if callable(restore):
+                restore(
+                    {
+                        gmail_id: (record.reason, record.internal_ts, record.first_seen)
+                        for gmail_id, record in getattr(
+                            self._demonstration, "terminal_skips", {}
+                        ).items()
+                    }
+                )
+            self._terminal_skips_restored = True
         return self._source.fetch_new(since=since)
+
+    def _persist_terminal_skips(self) -> None:
+        records = getattr(self._source, "terminal_skips", None)
+        persist = getattr(self._demonstration, "record_terminal_skips", None)
+        if isinstance(records, dict) and callable(persist):
+            persist(
+                tuple(
+                    (gmail_id, reason, internal_at, first_seen)
+                    for gmail_id, (reason, internal_at, first_seen) in records.items()
+                )
+            )
 
     @property
     def send_authorization_revoked(self) -> bool:
@@ -1761,15 +2102,25 @@ class LiveSession:
         ids = getattr(self._sink, "sent_provider_ids", None)
         return ids if isinstance(ids, set | frozenset | tuple | list) else ()
 
-    def _seen_message(self, message_id: str) -> bool:
-        """Whether this session has already handled a message.
+    def _reply_is_deferred(self, message_id: str) -> bool:
+        request_id = self._deferred_replies.get(message_id)
+        request = self.requests.get(request_id) if request_id is not None else None
+        return request is not None and request.awaiting_clarification_approval
 
-        Two sources, matching the poll's own freshness test above: durably
-        committed (survives a restart) or routed earlier this run. Used by the
-        operations fetch to skip an already-handled message so the oldest-first
-        budget reaches newer mail. Skipping it there is safe precisely because
-        an unresolved draft is still pinned by ``_advance_watermark`` — the
-        message stops being *re-fetched*, not stops being *waited for*.
+    def _seen_message(self, message_id: str) -> bool:
+        """Skip re-downloading settled messages and still-gated replies."""
+        return (
+            self.message_seen(message_id)
+            or self._extra_seen(message_id)
+            or self._reply_is_deferred(message_id)
+        )
+
+    def message_seen(self, message_id: str) -> bool:
+        """Whether this session's durable store has already recorded a message.
+
+        Used by cross-account dedup in MultiAccountSession so another session
+        can check whether this one already processed a given message_id before
+        routing it again from a different mailbox.
         """
         return message_id in self._routed or self._router.already_processed(message_id)
 
@@ -1828,8 +2179,30 @@ class LiveSession:
             exc,
         )
 
+    def _flush_intake_writes(self) -> None:
+        for message_id, write in tuple(self._intake_writes.items()):
+            write()
+            del self._intake_writes[message_id]
+
+    def _persist_ingested(self, email: RawEmail, write: Callable[[], None]) -> None:
+        self._intake_writes[email.message_id] = write
+        self._flush_intake_writes()
+
+    def _commit_ingested(
+        self,
+        request_id: str,
+        *,
+        thread_only: bool = False,
+        include: bool = False,
+    ) -> None:
+        if include:
+            self._demonstration.include(request_id)
+        commit = bootstrap.commit_thread if thread_only else bootstrap.commit_request
+        commit(self._working, self._durable, request_id)
+
     def _route(self, email: RawEmail) -> None:
         routed = self._router.route(email)
+        preference_changed = False
         if (
             routed.outcome is not None
             and routed.outcome.reply_not_accepted
@@ -1842,14 +2215,19 @@ class LiveSession:
             # Only the client's own words may set their speed-or-price
             # preference; a message from another address is shown, not obeyed.
             if email.from_address.strip().casefold() == late.client_address.strip().casefold():
-                self._note_late_rate_preference(late, email)
+                preference_changed = self._note_late_rate_preference(late, email)
         if routed.ignored and routed.request_id is not None:
             # Unrelated mail (bulk/automated sender, or a first-contact message
             # that stated no shipment detail). The router recorded it as seen;
             # settle that durably so the operations watermark advances past it
             # and it is never re-examined — but create no request and show
             # nothing. This is the whole "only Translog mail enters" guarantee.
-            bootstrap.commit_thread(self._working, self._durable, routed.request_id)
+            self._persist_ingested(
+                email,
+                partial(
+                    self._commit_ingested, routed.request_id, thread_only=not preference_changed
+                ),
+            )
             return
         if routed.was_refused or routed.outcome is None or routed.request_id is None:
             return
@@ -1863,15 +2241,6 @@ class LiveSession:
             validation=outcome.validation,
             enquiry=email,
         )
-        # Recorded on every routed message, not only the first. Membership is
-        # "this demonstration processed mail for it", and the case that needs
-        # the difference is a server restarted mid-conversation: the enquiry is
-        # in the durable store but not in this demonstration's list, and the
-        # client's reply — which arrives after the new cutoff and is therefore
-        # legitimately in scope — must bring its request into focus rather than
-        # advance one the interface refuses to show. `include` is idempotent.
-        self._demonstration.include(routed.request_id)
-
         request.state = outcome.state
         request.record = outcome.record
         request.validation = outcome.validation
@@ -1898,16 +2267,18 @@ class LiveSession:
         self.requests[routed.request_id] = request
         self._note_rate_preference(request, email)
 
-        # A merged reply is worth keeping whatever happens next; a draft that
-        # nobody has approved is not, and persisting it would leave the request
-        # unable to advance in any later session.
-        if outcome.state is not RequestState.NEEDS_INFO:
-            bootstrap.commit_request(self._working, self._durable, routed.request_id)
-        elif not request.looks_like_an_enquiry:
-            # An ordinary inbox message that carried no shipment. Record only
-            # that it was seen, so it is never extracted again, and leave no
-            # request behind for anyone to have to explain.
-            bootstrap.commit_thread(self._working, self._durable, routed.request_id)
+        if request.awaiting_clarification_approval:
+            self._persist_draft(request, checkpoint_at=self._checkpoint_time(email))
+        else:
+            self._persist_ingested(
+                email,
+                partial(
+                    self._commit_ingested,
+                    request.request_id,
+                    thread_only=outcome.state is RequestState.NEEDS_INFO,
+                    include=True,
+                ),
+            )
 
     def _note_rate_preference(self, request: LiveRequest, email: RawEmail) -> None:
         """Read the client's speed-or-price wording from this message and keep it.
@@ -1928,7 +2299,7 @@ class LiveSession:
                 stored.model_copy(update={"rate_preference": request.rate_preference})
             )
 
-    def _note_late_rate_preference(self, request: LiveRequest, email: RawEmail) -> None:
+    def _note_late_rate_preference(self, request: LiveRequest, email: RawEmail) -> bool:
         """A speed-or-price preference in a late (not extracted) client message.
 
         Read with the same deterministic detector and saved like any other, so
@@ -1940,17 +2311,18 @@ class LiveSession:
         decision it changes nothing.
         """
         if request.decision is not None:
-            return
+            return False
         stated = detect_rate_preference(email.subject, email.body_text)
         if stated is None:
-            return
+            return False
         request.rate_preference = stated
         if request.packet is not None:
             request.late_preference = stated
         stored = self._working.get_request(request.request_id)
         if stored is not None and stored.rate_preference is not stated:
             self._working.save_request(stored.model_copy(update={"rate_preference": stated}))
-            bootstrap.commit_request(self._working, self._durable, request.request_id)
+            return True
+        return False
 
     def _search_rates_for_validated(self) -> None:
         """Advance rate search for any request that has just validated.
@@ -2225,7 +2597,12 @@ class LiveSession:
                     {"reason": "no_rates_beyond_search_horizon", "days_ahead": days},
                 )
             elif outcome.returned == 0:
-                self._notify_no_rates(request)
+                self._hand_over_no_rates(
+                    request,
+                    "WebCargo returned no rates for this shipment. "
+                    "Please contact the client manually.",
+                    {"reason": "no_rates_returned"},
+                )
             else:
                 self._hand_over_returned_rates(request, outcome)
 
@@ -2422,6 +2799,7 @@ class LiveSession:
           a duplicate apology is the benign failure, and it is not bounded by a
           human gate the way the quotation send's identical window is.
         """
+        self._require_outbound()
         if request.final_reply_sent or request.state is RequestState.CLOSED_NO_RATES:
             return
         if not request.client_address:
@@ -2433,18 +2811,24 @@ class LiveSession:
                 request.request_id,
             )
             return
-        self._sink.send(
-            no_rates_message(
-                request.record,
-                reference=request.request_id,
-                to_address=request.client_address,
-                in_reply_to=request.last_message_id,
-            )
+        notice = no_rates_message(
+            request.record,
+            reference=request.request_id,
+            to_address=request.client_address,
+            in_reply_to=request.last_message_id,
         )
+        self._sink.send(notice)
+        self._remember_final_reply(request, notice.body_text)
         request.final_reply_sent = True
         request.state = RequestState.CLOSED_NO_RATES
         self._emit_no_rates_notice(request.request_id)
         self._persist_closed_no_rates(request.request_id)
+
+    def _remember_final_reply(self, request: LiveRequest, body: str) -> None:
+        request.final_reply_text = body
+        stored = self._working.get_request(request.request_id)
+        if stored is not None:
+            self._working.save_request(stored.model_copy(update={"final_reply_text": body}))
 
     def _emit_no_rates_notice(self, request_id: str) -> None:
         """Record that a "no eligible rate" notice was sent to the client."""
@@ -2621,6 +3005,7 @@ class LiveSession:
         request.clarification = draft
         request.rate_failure = None
         request.rate_job_id = None
+        self._persist_draft(request)
 
     def _draft_ship_date_clarification(self, request: LiveRequest, stated: datetime.date) -> None:
         """Ask the client for a current shipment date instead of refusing the
@@ -2666,6 +3051,7 @@ class LiveSession:
                 bootstrap.commit_request(self._working, self._durable, request.request_id)
             return
         request.clarification = draft
+        self._persist_draft(request)
 
     def _resolve_goods_type(self, request: LiveRequest) -> tuple[str | None, str | None]:
         """The Goods Type to search under, and its source, or ``(None, None)`` to
@@ -2938,6 +3324,107 @@ class LiveSession:
             )
         return held[0]
 
+    def _persist_draft(
+        self, request: LiveRequest, *, checkpoint_at: datetime.datetime | None = None
+    ) -> None:
+        request_id = request.request_id
+        stored = self._working.get_request(request_id)
+        assert stored is not None
+        draft, round_number = self._router.draft_envelope(request_id)
+        thread = next((t for t in self._working.all_threads() if t.request_id == request_id), None)
+        previous = self._durable.get_request(request_id)
+        previous_thread = next(
+            (t for t in self._durable.all_threads() if t.request_id == request_id), None
+        )
+        self._draft_snapshots[request_id] = DraftSnapshot(
+            request=stored,
+            thread=thread,
+            draft=draft,
+            round_number=round_number,
+            subject=request.subject,
+            enquiry=request.enquiry,
+            checkpoint_at=checkpoint_at,
+            previous_state=previous.state if previous is not None else None,
+            previous_message_ids=previous_thread.message_ids if previous_thread else (),
+        )
+        self._drafts_to_save.add(request_id)
+        self._save_draft(request_id)
+
+    def _save_draft(self, request_id: str) -> None:
+        snapshot = self._draft_snapshots[request_id]
+        self._durable.save_draft(snapshot)
+        if snapshot.checkpoint_at is not None:
+            self._demonstration.include(request_id)
+        self._drafts_to_save.discard(request_id)
+
+    def _claim_draft(self, request: LiveRequest) -> None:
+        request_id = request.request_id
+        if request_id in self._drafts_to_save:
+            self._save_draft(request_id)
+        if request.clarification_delivery_uncertain:
+            raise LiveSequenceError("Check Gmail Sent before retrying this clarification.")
+        # Mark the attempt before contacting Gmail. An exception from the claim
+        # can mean Redis accepted it but its response was lost.
+        request.clarification_delivery_uncertain = True
+        if not self._durable.claim_draft(self._draft_snapshots[request_id]):
+            raise LiveSequenceError(
+                "This clarification was already acted on or changed. Refresh the request."
+            )
+
+    def _finalize_draft(self, request: LiveRequest) -> None:
+        self._drafts_to_finish.add(request.request_id)
+        self._finish_draft(request.request_id)
+
+    def _finish_draft(self, request_id: str) -> None:
+        stored = self._working.get_request(request_id)
+        assert stored is not None
+        self._durable.finish_draft(stored, self._draft_snapshots[request_id].thread)
+        self._draft_snapshots.pop(request_id)
+        self._drafts_to_finish.discard(request_id)
+        self.requests[request_id].clarification_delivery_uncertain = False
+
+    def _flush_drafts(self) -> None:
+        for request_id in tuple(self._drafts_to_save):
+            self._save_draft(request_id)
+        for request_id in tuple(self._drafts_to_finish):
+            self._finish_draft(request_id)
+
+    def _restore_drafts(self, threads: dict[str, Thread]) -> None:
+        for snapshot in self._durable.all_drafts():
+            request_id = snapshot.request.request_id
+            if not self.operations_mode and not self.in_demonstration(request_id):
+                continue
+            committed = self._durable.get_request(request_id)
+            committed_thread = threads.get(request_id)
+            if committed is not None and (
+                committed.state != snapshot.previous_state
+                or (committed_thread.message_ids if committed_thread else ())
+                != snapshot.previous_message_ids
+            ):
+                # An older release may have handled this draft from Gmail before
+                # upgrading again. Its committed decision wins over the sidecar.
+                if committed_thread is None or (
+                    committed_thread.message_ids == snapshot.previous_message_ids
+                    and committed.state in {RequestState.CLARIFICATION_SENT, RequestState.RESOLVED}
+                ):
+                    # The file adapter can have written the decision before its thread.
+                    committed_thread = snapshot.thread
+                self._durable.finish_draft(committed, committed_thread)
+                if committed_thread is not None:
+                    self._working.save_thread(committed_thread)
+                continue
+            self._working.save_request(snapshot.request)
+            if snapshot.thread is not None:
+                self._working.save_thread(snapshot.thread)
+            self._router.restore_draft(request_id, snapshot.draft, snapshot.round_number)
+            request = self._restored_request(snapshot.request, snapshot.thread)
+            request.subject = snapshot.subject
+            request.enquiry = snapshot.enquiry
+            request.clarification = snapshot.draft.message
+            request.clarification_delivery_uncertain = self._durable.draft_claimed(request_id)
+            self.requests[request_id] = request
+            self._draft_snapshots[request_id] = snapshot
+
     def _restore(self) -> None:
         """Rebuild the interface's view of requests an earlier session persisted.
 
@@ -2957,17 +3444,13 @@ class LiveSession:
         way, so correlation and duplicate protection lose no history.
         """
         threads = {thread.request_id: thread for thread in self._durable.all_threads()}
-        if self.operations_mode:
-            for stored in self._durable.all_requests():
-                self.requests[stored.request_id] = self._restored_request(
-                    stored, threads.get(stored.request_id)
-                )
-            return
-        for request_id, thread in threads.items():
-            followed = self._durable.get_request(request_id)
-            if followed is None or not self.in_demonstration(request_id):
-                continue
-            self.requests[request_id] = self._restored_request(followed, thread)
+        for stored in self._durable.all_requests():
+            thread = threads.get(stored.request_id)
+            if self.operations_mode or (
+                thread is not None and self.in_demonstration(stored.request_id)
+            ):
+                self.requests[stored.request_id] = self._restored_request(stored, thread)
+        self._restore_drafts(threads)
 
     #: Pre-send rate states whose in-memory packet is never persisted. A restart
     #: that finds one rewinds it to VALIDATED so the normal rate pass rebuilds a
@@ -3010,6 +3493,7 @@ class LiveSession:
             manual_review_notes=stored.manual_review_notes,
             resolved_by=stored.resolved_by,
             resolved_at=stored.resolved_at,
+            final_reply_text=stored.final_reply_text,
             resolution_note=stored.resolution_note,
             # The client's speed-or-price wording survives the restart, so the
             # re-derived approval card recommends the same option as before.
@@ -3098,15 +3582,16 @@ _RECORD_FIELDS: tuple[str, ...] = (
 )
 
 
-def _is_internal(email: RawEmail) -> bool:
-    """Approval requests we sent ourselves are not client enquiries.
+def _is_internal(email: RawEmail, *, company_domains: frozenset[str] = frozenset()) -> bool:
+    """Skip our approval mail and senders on explicitly configured company domains.
 
-    The approver mailbox is, in this demo, the mailbox Translog reads. Matching
-    on our own subject marker is safe here in a way subject matching is not
-    safe for correlation: this is a refusal, not a merge — the worst case is a
-    message skipped, never two conversations joined.
+    RawEmail carries a parsed sender address. Match the whole domain so a
+    lookalike or an unconfigured subdomain cannot silently hide client mail.
     """
-    return email.subject.strip().startswith(INTERNAL_SUBJECT_PREFIX)
+    domain = email.from_address.rpartition("@")[2].strip().casefold()
+    return email.subject.strip().startswith(INTERNAL_SUBJECT_PREFIX) or bool(
+        domain and domain in company_domains
+    )
 
 
 def build_live_session(settings: Settings) -> LiveSession | MultiAccountSession:
@@ -3134,10 +3619,6 @@ def build_live_session(settings: Settings) -> LiveSession | MultiAccountSession:
     """
     if settings.openrouter.api_key is None:
         raise PermanentFailure("No OpenRouter API key. Set TRANSLOG_OPENROUTER__API_KEY in .env.")
-    if not settings.gmail.send_enabled:
-        raise PermanentFailure(
-            "Outbound Gmail is disabled. Set TRANSLOG_GMAIL__SEND_ENABLED=true in .env."
-        )
     if not settings.gmail.approver_address:
         raise PermanentFailure(
             "No internal approver address. Set TRANSLOG_GMAIL__APPROVER_ADDRESS in .env."

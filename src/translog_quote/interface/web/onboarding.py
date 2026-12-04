@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     from translog_quote.config import Settings
     from translog_quote.interface.web.admin_store import AdminStore
+    from translog_quote.interface.web.historical import HistoricalProvider
     from translog_quote.interface.web.onboarding_store import OnboardingStore
     from translog_quote.ports.mailbox_consent import ConsentGrant, MailboxConsent
     from translog_quote.ports.mailbox_credentials import MailboxCredentialStore
@@ -175,12 +176,14 @@ class OnboardingService:
         public_base_url: str,
         required_scopes: frozenset[str],
         invite_ttl_hours: int = 72,
+        bindings: dict[str, str] | None = None,
         file_slots: frozenset[str] = frozenset(),
         file_addresses: frozenset[str] = frozenset(),
         reauth_slots: Callable[[], frozenset[str]] | None = None,
         on_connected: Callable[[str], None] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+        self.bindings = bindings or {}
         self._store = store
         self._credentials = credentials
         self._consent = consent
@@ -201,6 +204,8 @@ class OnboardingService:
     ) -> IssuedInvite:
         slot = self._checked_slot(slot)
         address = checked_address(address)
+        if self.bindings and (slot not in self.bindings or self.bindings[slot] != address):
+            raise OnboardingRefused("Address does not match this historical mailbox.")
         now = self._clock()
         connected = self._connected_address(slot)
         if connected is not None and not reauth:
@@ -368,6 +373,8 @@ class OnboardingService:
 
     def _finish(self, invite: Invite, code: str, verifier: str) -> CallbackResult:
         slot = invite.slot
+        if self.bindings and (slot not in self.bindings or self.bindings[slot] != invite.address):
+            return CallbackResult(Outcome.INVALID_STATE, slot)
         try:
             grant = self._consent.exchange_code(code=code, code_verifier=verifier)
         except TransientFailure:
@@ -379,7 +386,7 @@ class OnboardingService:
         # when ``_discard`` can show that is safe: Google's revoke may remove the
         # whole grant for that user and client, which could be a live mailbox.
         revocable = grant.refresh_token or grant.access_token
-        if not self._required <= grant.scopes:
+        if not self._required <= grant.scopes or (self.bindings and self._required != grant.scopes):
             self._refuse(slot, revocable, Outcome.MISSING_SCOPE, self._try_address(grant))
             return CallbackResult(Outcome.MISSING_SCOPE, slot)
         if grant.refresh_token is None:
@@ -579,7 +586,7 @@ def build_onboarding_service(
         consent=consent,
         audit=build_admin_store(settings),
         public_base_url=settings.onboarding.public_base_url,
-        required_scopes=bootstrap.hosted_required_scopes(),
+        required_scopes=bootstrap.hosted_required_scopes(settings),
         invite_ttl_hours=settings.onboarding.invite_ttl_hours,
         file_slots=frozenset(a.account_id for a in resolve_gmail_accounts(settings)),
         file_addresses=frozenset(
@@ -590,4 +597,47 @@ def build_onboarding_service(
         ),
         reauth_slots=session.reauth_slots,
         on_connected=session.connect_hosted,
+    )
+
+
+def build_reconnection_service(
+    settings: Settings, history: HistoricalProvider
+) -> OnboardingService:
+    """Accept owner consent without constructing or attaching a mailbox session."""
+    from translog_quote import bootstrap
+    from translog_quote.interface.web.admin_store import FileAdminStore
+    from translog_quote.interface.web.onboarding_store import FileOnboardingStore
+
+    directory = settings.onboarding.credentials_dir
+    bindings = {row.slot: row.address for row in history.manifest.mailboxes if row.kind == "hosted"}
+    if (
+        not settings.demo.history_only
+        or not settings.demo.maintenance_read_only
+        or settings.gmail.send_enabled
+        or not bindings
+        or directory is None
+        or not directory.is_absolute()
+        or not directory.is_dir()
+    ):
+        raise ValueError("Invalid disconnected website configuration")
+    # Ordinary live startup never discovers grants saved under this subdirectory.
+    # Promotion must restore the original intake boundary after replay verification.
+    quarantine = settings.onboarding.model_copy(
+        update={"credentials_dir": directory / "pending-grants"}
+    )
+    credentials = bootstrap.build_hosted_credential_store(
+        settings.model_copy(update={"onboarding": quarantine})
+    )
+    consent = bootstrap.build_mailbox_consent(settings)
+    if credentials is None or consent is None or settings.onboarding.public_base_url is None:
+        raise ValueError("Hosted reconnection client and encryption key are required")
+    return OnboardingService(
+        credentials=credentials,
+        consent=consent,
+        bindings=bindings,
+        required_scopes=bootstrap.hosted_required_scopes(settings),
+        public_base_url=settings.onboarding.public_base_url,
+        store=FileOnboardingStore(directory),
+        audit=FileAdminStore(directory),
+        file_slots=frozenset(SLOT_IDS) - bindings.keys(),
     )

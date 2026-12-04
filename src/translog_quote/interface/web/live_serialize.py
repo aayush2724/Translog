@@ -30,6 +30,7 @@ from translog_quote.domain.shipment_profile import ShipmentProfile, profile_of
 from translog_quote.domain.workflow import RequestState
 from translog_quote.interface.demo.formatting import FIELD_LABELS, render_transit
 from translog_quote.interface.demo.poc_demo import FIELD_TITLES
+from translog_quote.interface.web.historical import HistoricalMailbox, HistoricalView
 from translog_quote.interface.web.serialize import (
     _render_value as render_value,
 )
@@ -38,6 +39,7 @@ from translog_quote.interface.web.serialize import (
     validation_json,
 )
 from translog_quote.pipeline.audit import AuditEventType
+from translog_quote.pipeline.inbound import is_shipment_status
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -529,16 +531,9 @@ def _occurrence(events: list[AuditEvent], name: str, index: int) -> AuditEvent |
 def _nth_distinct_email(events: list[AuditEvent], index: int) -> AuditEvent | None:
     """The nth distinct *message*, in arrival order — not the nth event.
 
-    Counting raw `email_received` events counts the same message twice. A
-    request still awaiting its clarification is deliberately not persisted, so
-    every new session re-ingests its enquiry from the mailbox and appends
-    another event carrying the very same Message-ID. Indexing that made an
-    enquiry processed twice look exactly like a client reply: the timeline
-    showed "Client reply received" beneath "Clarification awaiting approval",
-    which cannot both be true.
-
-    The Message-ID is what actually distinguishes one message from another, so
-    that is what is counted.
+    Older releases re-ingested enquiries that still had an unsent clarification
+    draft at restart. The audit can therefore carry the same Message-ID more
+    than once. Only a different message can advance the reply row.
     """
     first_seen: dict[str, AuditEvent] = {}
     for event in events:
@@ -853,16 +848,11 @@ def add_to_desk_counts(
     stages and every bifurcation add up to ``received``. Load is counted for sea
     only. Called for every request the desk holds, not just those still listed,
     so a settled request does not drop out of "quoted" when it leaves History."""
-    if not request.looks_like_an_enquiry:
+    if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
         return
     profile = shipment_profile(request, sea_markers)
     counts["received"] += 1  # type: ignore[operator]
-    if stage_of(request) == "pending":
-        counts["pending"] += 1  # type: ignore[operator]
-    elif request.state in _QUOTED:
-        counts["quoted"] += 1  # type: ignore[operator]
-    else:
-        counts["closed"] += 1  # type: ignore[operator]
+    counts[bucket_of(request)] += 1  # type: ignore[operator]  # pending | quoted | closed
     counts["outcome"][outcome_of(request)[0]] += 1  # type: ignore[index]
     counts["direction"][profile.direction or "undetermined"] += 1  # type: ignore[index]
     counts["mode"][profile.mode] += 1  # type: ignore[index]
@@ -881,6 +871,29 @@ def stage_of(request: LiveRequest) -> str:
     a request in manual review is pending (a person owes it a decision) and
     the same request never shows in both bands."""
     return "completed" if request.is_settled or request.history else "pending"
+
+
+def bucket_of(request: LiveRequest) -> str:
+    """The desk-totals bucket a request falls in: ``pending``, ``quoted`` or
+    ``closed``. The ONE rule the tiles count by (``add_to_desk_counts``) and the
+    tile filter matches on, so a tile's number and the list it opens can never
+    disagree. Pending takes precedence: a request still on the Pending band is
+    pending even if its state is otherwise a quoted one."""
+    if stage_of(request) == "pending":
+        return "pending"
+    return "quoted" if request.state in _QUOTED else "closed"
+
+
+def base_request_id(request_id: str) -> str:
+    """A request's account-independent identity: the part after the ``account:``
+    prefix a multi-account session adds (``account-b:R-GMAIL-1a2b`` → ``R-GMAIL-1a2b``).
+
+    The same client email sent to several Translog mailboxes yields one request
+    per slot, each prefixed with its own account but all sharing this base id
+    (it is derived from the email's Message-ID). It lets the all-accounts desk
+    totals count that one enquiry once, even though every slot keeps its own
+    card. An id with no prefix is returned unchanged."""
+    return request_id.split(":", 1)[-1]
 
 
 #: The desk's operators read dates in IST, so a calendar day asked of the
@@ -916,6 +929,9 @@ OUTCOME_LABELS: dict[str, str] = {key: label for key, label, _ in OUTCOMES} | {
 #: for "completed", so it never repeats the Pending band), one outcome, and
 #: one value of each bifurcation — or all of any of them.
 ARCHIVE_STAGES: frozenset[str] = frozenset({"all", "pending", "completed"})
+#: The desk-totals buckets the archive can be filtered by — the taxonomy the
+#: totals tiles count in (``bucket_of``), distinct from ``ARCHIVE_STAGES``.
+ARCHIVE_BUCKETS: frozenset[str] = frozenset({"all", "pending", "quoted", "closed"})
 ARCHIVE_OUTCOMES: frozenset[str] = frozenset(OUTCOME_LABELS) | {"all"}
 ARCHIVE_DIRECTIONS: frozenset[str] = frozenset(_DIRECTIONS) | {"all"}
 ARCHIVE_MODES: frozenset[str] = frozenset({"all", "sea", "air"})
@@ -942,6 +958,7 @@ class ArchiveQuery:
     since: datetime | None = None
     until: datetime | None = None
     stage: str = "all"
+    bucket: str = "all"
     outcome: str = "all"
     direction: str = "all"
     mode: str = "all"
@@ -949,11 +966,19 @@ class ArchiveQuery:
     handler: str = ""
     offset: int = 0
     limit: int = ARCHIVE_PAGE
+    account: str = ""
 
     def _wants(
-        self, stage: str, outcome: str, profile: ShipmentProfile, handled_by: str | None
+        self,
+        stage: str,
+        bucket: str,
+        outcome: str,
+        profile: ShipmentProfile,
+        handled_by: str | None,
     ) -> bool:
         if self.stage != "all" and stage != self.stage:
+            return False
+        if self.bucket != "all" and bucket != self.bucket:
             return False
         if self.handler and (handled_by or "").casefold() != self.handler.casefold():
             return False
@@ -985,7 +1010,13 @@ def _haystack(request: LiveRequest, account: str | None, handled_by: str | None)
     return " ".join(str(part) for part in parts if part).casefold()
 
 
-def archive(session: LiveSession | MultiAccountSession, query: ArchiveQuery) -> Json:
+def archive(
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
+    query: ArchiveQuery,
+    *,
+    show_handler: bool = True,
+    account_filter: str | None = None,
+) -> Json:
     """Every enquiry the desk holds, however old, filtered and paged.
 
     Reads the same requests the snapshot reads: in operations mode that is the
@@ -998,28 +1029,40 @@ def archive(session: LiveSession | MultiAccountSession, query: ArchiveQuery) -> 
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
-    owners: list[tuple[str | None, LiveSession]]
-    if isinstance(session, MultiAccountSession):
-        owners = list(session.sessions.items())
+    owners: list[tuple[str | None, LiveSession | HistoricalMailbox]]
+    if isinstance(session, (MultiAccountSession, HistoricalView)):
+        owners = [
+            (acc_id, sess)
+            for acc_id, sess in session.sessions.items()
+            if account_filter is None or acc_id == account_filter
+        ]
     else:
         owners = [(None, session)]
     text = query.text.casefold().strip()
     first_seen_of = {account: first_seen_by_request(sess.audit.events) for account, sess in owners}
     markers = {account: sea_markers_by_request(sess.audit.events) for account, sess in owners}
     handled_of = {account: handled_by_request(sess.audit.events) for account, sess in owners}
-    found: list[tuple[datetime | None, str | None, LiveSession, LiveRequest]] = []
+    found: list[
+        tuple[datetime | None, str | None, LiveSession | HistoricalMailbox, LiveRequest]
+    ] = []
     per_outcome = dict.fromkeys(OUTCOME_LABELS, 0)
     for account, sess in owners:
+        if query.account and account != query.account:
+            continue
         first_seen = first_seen_of[account]
         for request in sess.requests.values():
+            if is_shipment_status(request.subject):
+                continue
             if not sess.operations_mode and not sess.in_demonstration(request.request_id):
                 continue
-            if not request.looks_like_an_enquiry:
+            if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
                 continue
             outcome = outcome_of(request)[0]
             profile = shipment_profile(request, markers[account])
             handled_by = handled_of[account].get(request.request_id)
-            if not query._wants(stage_of(request), outcome, profile, handled_by):
+            if not query._wants(
+                stage_of(request), bucket_of(request), outcome, profile, handled_by
+            ):
                 continue
             seen = _first_seen(sess, request, first_seen)
             if query.since is not None and (seen is None or seen < query.since):
@@ -1028,20 +1071,28 @@ def archive(session: LiveSession | MultiAccountSession, query: ArchiveQuery) -> 
                 continue
             if text and text not in _haystack(request, account, handled_by):
                 continue
-            found.append((seen, account, sess, request))
+            sort_at = (_settled_at(request) or seen) if query.stage == "completed" else seen
+            found.append((sort_at, account, sess, request))
             per_outcome[outcome] += 1
     found.sort(key=lambda item: item[0] or _OLDEST_ACTIVITY, reverse=True)
     page = found[query.offset : query.offset + query.limit]
     rows: list[Json] = []
     for _, account, sess, request in page:
         row = request_summary(
-            sess, request, markers[account], first_seen_of[account], handled_of[account]
+            sess,
+            request,
+            markers[account],
+            first_seen_of[account],
+            handled_of[account],
+            show_handler=show_handler,
         )
         if account is not None:
             row["account"] = account
         # Opening a settled row needs the archived flag: past its History
         # window the ordinary snapshot has no card for it.
         row["archived"] = request.is_settled or request.history
+        if row["archived"]:
+            row["final_reply_text"] = request.final_reply_text
         rows.append(row)
     return {
         "total": len(found),
@@ -1068,7 +1119,86 @@ def archive(session: LiveSession | MultiAccountSession, query: ArchiveQuery) -> 
     }
 
 
-def _paused_notice(session: LiveSession, request: LiveRequest) -> str | None:
+def handlers_report(
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
+) -> Json:
+    """All requests with their handled_by info, for the admin console.
+
+    Returns every enquiry across all accounts, with the person who last acted
+    on it. Used by /api/admin/handlers — not part of the per-user snapshot.
+    """
+    from translog_quote.interface.web.multi_account_session import MultiAccountSession
+
+    owners: list[tuple[str | None, LiveSession | HistoricalMailbox]]
+    if isinstance(session, (MultiAccountSession, HistoricalView)):
+        owners = list(session.sessions.items())
+    else:
+        owners = [(None, session)]
+    rows = []
+    for account_id, sess in owners:
+        handled = handled_by_request(sess.audit.events)
+        for request in sess.requests.values():
+            if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
+                continue
+            rows.append(
+                {
+                    "request_id": request.request_id,
+                    "account": account_id,
+                    "subject": request.subject,
+                    "client": request.client_address,
+                    "status": status_json(request)["label"],
+                    "handled_by": handled.get(request.request_id),
+                }
+            )
+    rows.sort(key=lambda r: str(r.get("request_id") or ""))
+    return {"requests": rows}
+
+
+def admin_mailboxes_summary(
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
+) -> Json:
+    """Count the archive's enquiries by owning mailbox and desk stage."""
+    from translog_quote.interface.web.multi_account_session import MultiAccountSession
+
+    owners: list[tuple[str | None, LiveSession | HistoricalMailbox]]
+    if isinstance(session, (MultiAccountSession, HistoricalView)):
+        owners = sorted(session.sessions.items())
+    else:
+        owners = [(None, session)]
+    mailboxes: list[Json] = []
+    total_completed = 0
+    total_pending = 0
+    for account_id, sess in owners:
+        completed = 0
+        pending = 0
+        for request in sess.requests.values():
+            if is_shipment_status(request.subject):
+                continue
+            if not sess.operations_mode and not sess.in_demonstration(request.request_id):
+                continue
+            if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
+                continue
+            if stage_of(request) == "completed":
+                completed += 1
+            else:
+                pending += 1
+        mailboxes.append(
+            {
+                "account": account_id,
+                "mailbox": sess.mailbox_address or account_id,
+                "completed": completed,
+                "pending": pending,
+            }
+        )
+        total_completed += completed
+        total_pending += pending
+    return {
+        "mailboxes": mailboxes,
+        "totals": {"completed": total_completed, "pending": total_pending},
+    }
+
+
+def _paused_notice(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> str | None:
     """While automation is paused, say so on a request whose next step is the
     desk's own — a search still to queue, or a queued search whose result is
     not applied until the resume. A request waiting on a person (a draft, a
@@ -1108,7 +1238,7 @@ def automation_json(status: AutomationStatus) -> Json:
     }
 
 
-def _worker_notice(session: LiveSession, request: LiveRequest) -> str | None:
+def _worker_notice(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> str | None:
     """A note for a *pending* browser search when the worker is not running.
 
     Only for a request whose search is queued (`rate_search_pending`), and only
@@ -1130,7 +1260,9 @@ def _worker_notice(session: LiveSession, request: LiveRequest) -> str | None:
     return None
 
 
-def _sent_clarification_text(session: LiveSession, request: LiveRequest) -> str | None:
+def _sent_clarification_text(
+    session: LiveSession | HistoricalMailbox, request: LiveRequest
+) -> str | None:
     """The clarification as the approver rewrote it before sending, or ``None``
     when the composed draft went out as drafted.
 
@@ -1153,7 +1285,7 @@ def _sent_clarification_text(session: LiveSession, request: LiveRequest) -> str 
     return body if isinstance(body, str) and body else None
 
 
-def _goods_type_hold(session: LiveSession, request: LiveRequest) -> Json | None:
+def _goods_type_hold(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> Json | None:
     """When a request is held for an operator Goods Type pick: the client's own
     cargo facts to judge by (commodity, cargo type, chemical status) and the
     catalog to pick from — or a note that the catalog is not configured."""
@@ -1225,7 +1357,7 @@ def handled_by_request(events: Iterable[AuditEvent]) -> dict[str, str]:
 
 
 def _handled_by(
-    session: LiveSession,
+    session: LiveSession | HistoricalMailbox,
     request: LiveRequest,
     handled: Mapping[str, str] | None = None,
 ) -> str | None:
@@ -1237,7 +1369,7 @@ def _handled_by(
 
 
 def _first_seen(
-    session: LiveSession,
+    session: LiveSession | HistoricalMailbox,
     request: LiveRequest,
     first_seen: Mapping[str, datetime] | None = None,
 ) -> datetime | None:
@@ -1255,7 +1387,7 @@ def _first_seen(
 
 
 def _first_seen_at(
-    session: LiveSession,
+    session: LiveSession | HistoricalMailbox,
     request: LiveRequest,
     first_seen: Mapping[str, datetime] | None = None,
 ) -> str | None:
@@ -1264,11 +1396,13 @@ def _first_seen_at(
 
 
 def request_summary(
-    session: LiveSession,
+    session: LiveSession | HistoricalMailbox,
     request: LiveRequest,
     sea_markers: Mapping[str, tuple[str, ...]] | None = None,
     first_seen: Mapping[str, datetime] | None = None,
     handled: Mapping[str, str] | None = None,
+    *,
+    show_handler: bool = True,
 ) -> Json:
     """One dashboard row.
 
@@ -1286,6 +1420,8 @@ def request_summary(
         sea_markers = sea_markers_by_request(session.audit.events)
     return {
         "request_id": request.request_id,
+        "read_only": isinstance(session, HistoricalMailbox),
+        "data_source": "historical" if isinstance(session, HistoricalMailbox) else "live",
         # Import/Export, Sea/Air, LCL/FCL — decided from reviewed data only;
         # None means not determined, never a guess (domain/shipment_profile.py).
         "profile": shipment_profile(request, sea_markers).as_json(),
@@ -1320,9 +1456,14 @@ def request_summary(
         # age the operations healthcheck can measure staleness against.
         "first_seen_at": _first_seen_at(session, request, first_seen),
         "status": status_json(request),
+        "has_final_reply": request.is_settled and request.final_reply_text is not None,
         "stage": stage_of(request),
+        # The desk-totals bucket (pending/quoted/closed) this request counts in,
+        # so a click on a totals tile filters the list by exactly what the tile
+        # counted. See ``bucket_of``.
+        "bucket": bucket_of(request),
         "outcome": dict(zip(("key", "label"), outcome_of(request), strict=True)),
-        "handled_by": _handled_by(session, request, handled),
+        "handled_by": _handled_by(session, request, handled) if show_handler else None,
         "awaiting_clarification": request.awaiting_clarification_approval,
         # Why this request has no rates, when it has none. Reported rather
         # than hidden: a request stuck before pricing looks idle otherwise.
@@ -1354,7 +1495,7 @@ def cargo_warnings(request: LiveRequest) -> list[str]:
     return [issue.message for issue in request.validation.warnings]
 
 
-def _manual_email(session: LiveSession, request: LiveRequest) -> Json | None:
+def _manual_email(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> Json | None:
     """The manual-email composer's context, present only while a case is in
     manual review: the customer address to reply to, a default reply subject, and
     how many manual emails have already gone (so the card can confirm sends). The
@@ -1382,10 +1523,10 @@ def _manual_email(session: LiveSession, request: LiveRequest) -> Json | None:
     }
 
 
-def request_detail(session: LiveSession, request: LiveRequest) -> Json:
+def request_detail(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> Json:
     """One request, in full — the screen a presentation is driven from."""
     clarification = request.clarification
-    return {
+    result: Json = {
         "request_id": request.request_id,
         "headline": _headline(request),
         "subject": request.subject or None,
@@ -1446,6 +1587,7 @@ def request_detail(session: LiveSession, request: LiveRequest) -> Json:
             "sent_body": _sent_clarification_text(session, request),
             "edited_body_max_chars": EDITED_BODY_MAX_CHARS,
             "awaiting_approval": request.awaiting_clarification_approval,
+            "delivery_uncertain": request.clarification_delivery_uncertain,
         },
         "clarification_sent_by": request.clarification_sent_by,
         # A reply is already here and cannot be processed until a person sends
@@ -1475,6 +1617,42 @@ def request_detail(session: LiveSession, request: LiveRequest) -> Json:
         "awaiting_decision": request.awaiting_quotation_decision,
         "decision": decision_json(request),
     }
+
+    if isinstance(session, HistoricalMailbox):
+        stored = session.stored
+        result.update(
+            read_only=True,
+            data_source="historical",
+            validation={"is_valid": None, "issues": [], "available": False},
+            cargo_warnings=[],
+            awaiting_decision=False,
+            # No current validation was run; missing fields cannot be labelled
+            # "not required" by the empty validation placeholder.
+            shipment=[
+                {**row, "status": "known" if row["value"] is not None else "unknown"}
+                for row in shipment_json(request)
+            ],
+            historical={
+                "notice": "Stored historical evidence. Gmail disconnected; actions disabled.",
+                "missing": [
+                    "Validation result and rate offers were not durably stored.",
+                    "Email bodies and subject are available only in persisted draft snapshots.",
+                    "Missing drafts are not regenerated.",
+                ],
+                "draft_present": request.request_id in stored.drafts,
+                "draft_matches_request": (
+                    stored.drafts[request.request_id].request
+                    == session.persisted_requests[request.request_id]
+                )
+                if request.request_id in stored.drafts
+                else None,
+                "delivery_claim_present": request.request_id in stored.claims,
+                "persisted_request": session.persisted_requests[request.request_id].model_dump(
+                    mode="json"
+                ),
+            },
+        )
+    return result
 
 
 #: A floor for a request that carries no live email (one restored from the store
@@ -1530,11 +1708,13 @@ def _in_history_window(request: LiveRequest, now: datetime) -> bool:
 
 
 def snapshot(
-    session: LiveSession | MultiAccountSession,
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
     *,
     selected: str | None = None,
     now: datetime | None = None,
     include_archived: bool = False,
+    show_handler: bool = True,
+    account_filter: str | None = None,
 ) -> Json:
     """Everything the browser may know, in one shape.
 
@@ -1569,9 +1749,14 @@ def snapshot(
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
-    if isinstance(session, MultiAccountSession):
+    if isinstance(session, (MultiAccountSession, HistoricalView)):
         return _multi_snapshot(
-            session, selected=selected, now=now, include_archived=include_archived
+            session,
+            selected=selected,
+            now=now,
+            include_archived=include_archived,
+            show_handler=show_handler,
+            account_filter=account_filter,
         )
     at = now or session.now()
 
@@ -1582,6 +1767,7 @@ def snapshot(
         followed = list(session.requests.values())
     else:
         followed = [r for r in session.requests.values() if session.in_demonstration(r.request_id)]
+    followed = [r for r in followed if not is_shipment_status(r.subject)]
     # Two groups only: Active (anything still in play, any age) and History
     # (terminal/completed — a quotation sent, a decline, a no-rates close, or a
     # request restored from the store already terminal). A live-settled request
@@ -1607,6 +1793,8 @@ def snapshot(
     counts = empty_desk_counts()
     for request in followed:
         add_to_desk_counts(counts, request, sea_markers, handled)
+    if not show_handler:
+        counts["handler"] = {}
     return {
         "counts": counts,
         "demonstration": {
@@ -1639,14 +1827,18 @@ def snapshot(
         # last pause/resume) — the render path never reads shared state.
         "automation": automation_json(session.automation_status),
         "requests": [
-            request_summary(session, request, sea_markers, first_seen, handled)
+            request_summary(
+                session, request, sea_markers, first_seen, handled, show_handler=show_handler
+            )
             for request in active
         ],
         # Terminal requests, restored from the store. Sent to the browser but
         # hidden behind a filter by default, so the desk leads with live work
         # while a settled request stays inspectable rather than gone.
         "history": [
-            request_summary(session, request, sea_markers, first_seen, handled)
+            request_summary(
+                session, request, sea_markers, first_seen, handled, show_handler=show_handler
+            )
             for request in history
         ],
         "selected": None if chosen is None else request_detail(session, chosen),
@@ -1675,11 +1867,11 @@ def snapshot(
 _REAUTH_ERRORS = frozenset({"GmailAuthorizationRevoked"})
 
 
-def _has_mailbox_problem(session: LiveSession) -> bool:
+def _has_mailbox_problem(session: LiveSession | HistoricalMailbox) -> bool:
     return bool(session.last_poll_error) or session.send_authorization_revoked
 
 
-def _mailbox_problem(account: str | None, session: LiveSession) -> Json:
+def _mailbox_problem(account: str | None, session: LiveSession | HistoricalMailbox) -> Json:
     """One mailbox whose last poll or last send failed: which, and whether a
     person must re-authorise it (it will not come back by itself) or it is
     retrying. A revoked SEND grant counts even while the read side polls fine."""
@@ -1692,11 +1884,13 @@ def _mailbox_problem(account: str | None, session: LiveSession) -> Json:
 
 
 def _multi_snapshot(
-    session: MultiAccountSession,
+    session: MultiAccountSession | HistoricalView,
     *,
     selected: str | None = None,
     now: datetime | None = None,
     include_archived: bool = False,
+    show_handler: bool = True,
+    account_filter: str | None = None,
 ) -> Json:
     """The unified snapshot across every account's session.
 
@@ -1709,7 +1903,16 @@ def _multi_snapshot(
     active_pairs: list[tuple[datetime, Json]] = []
     history_rows: list[Json] = []
     counts = empty_desk_counts()
+    # The same client email delivered to several mailboxes is ONE enquiry for the
+    # totals, though every slot keeps its own card below. Count each base id once,
+    # the first owning session in iteration order winning — deterministic, and it
+    # keeps ``received = pending + quoted + closed`` (one representative, one
+    # bucket). On a single-account (slot-filtered) view base ids are already
+    # unique, so this never changes that view's totals.
+    counted_base_ids: set[str] = set()
     for account_id, sess in session.sessions.items():
+        if account_filter is not None and account_id != account_filter:
+            continue
         at = now or sess.now()
         sea_markers = sea_markers_by_request(sess.audit.events)
         first_seen = first_seen_by_request(sess.audit.events)
@@ -1719,7 +1922,12 @@ def _multi_snapshot(
         else:
             followed = [r for r in sess.requests.values() if sess.in_demonstration(r.request_id)]
         for request in followed:
-            add_to_desk_counts(counts, request, sea_markers, handled)
+            if is_shipment_status(request.subject):
+                continue
+            base = base_request_id(request.request_id)
+            if base not in counted_base_ids:
+                counted_base_ids.add(base)
+                add_to_desk_counts(counts, request, sea_markers, handled)
             # Two groups only: History is terminal/completed (settled, or restored
             # already terminal) and only while inside its HISTORY_RETENTION
             # window; Active is everything else, any age. A live-settled request
@@ -1728,19 +1936,27 @@ def _multi_snapshot(
             if request.history or request.is_settled:
                 if not _in_history_window(request, at):
                     continue
-                row = request_summary(sess, request, sea_markers, first_seen, handled)
+                row = request_summary(
+                    sess, request, sea_markers, first_seen, handled, show_handler=show_handler
+                )
                 row["account"] = account_id
                 history_rows.append(row)
             else:
-                row = request_summary(sess, request, sea_markers, first_seen, handled)
+                row = request_summary(
+                    sess, request, sea_markers, first_seen, handled, show_handler=show_handler
+                )
                 row["account"] = account_id
                 active_pairs.append((_activity_at(request), row))
     # Newest activity first, across all accounts.
     active_rows = [row for _, row in sorted(active_pairs, key=lambda pair: pair[0], reverse=True)]
+    if not show_handler:
+        counts["handler"] = {}
 
     chosen_detail: Json | None = None
     if selected:
         for account_id, sess in session.sessions.items():
+            if account_filter is not None and account_id != account_filter:
+                continue
             chosen = sess.requests.get(selected)
             if chosen is not None:
                 # Same rule as the single-account path: past its History window a
@@ -1756,27 +1972,32 @@ def _multi_snapshot(
                 chosen_detail["account"] = account_id
                 break
 
+    _visible_sessions = [
+        s
+        for acc_id, s in session.sessions.items()
+        if account_filter is None or acc_id == account_filter
+    ]
     started_ats = [
         s.demonstration.started_at
-        for s in session.sessions.values()
+        for s in _visible_sessions
         if s.demonstration.started_at is not None
     ]
     watermarks = [
         s.demonstration.last_poll_watermark
-        for s in session.sessions.values()
+        for s in _visible_sessions
         if s.demonstration.last_poll_watermark is not None
     ]
     started_at = min(started_ats) if started_ats else None
     watermark = min(watermarks) if watermarks else None
     poll_error = next(
-        (s.last_poll_error for s in session.sessions.values() if s.last_poll_error),
+        (s.last_poll_error for s in _visible_sessions if s.last_poll_error),
         session.last_poll_error,
     )
 
     return {
         "counts": counts,
         "demonstration": {
-            "active": any(s.demonstration.is_active for s in session.sessions.values()),
+            "active": any(s.demonstration.is_active for s in _visible_sessions),
             "startup_mode": "operations" if session.operations_mode else "demonstration",
             "started_at": started_at.isoformat() if started_at else None,
             "last_poll_watermark": watermark.isoformat() if watermark else None,
@@ -1801,7 +2022,12 @@ def _multi_snapshot(
         "requests": active_rows,
         "history": history_rows,
         "selected": chosen_detail,
-        "audit": audit_json(session.audit.events),
+        "audit": audit_json(
+            sorted(
+                [event for owner in _visible_sessions for event in owner.audit.events],
+                key=lambda event: event.at,
+            )
+        ),
         "poll": {
             "new_messages": session.last_poll_new,
             "skipped_internal": session.skipped_internal,
@@ -1815,7 +2041,8 @@ def _multi_snapshot(
             "mailbox_problems": [
                 _mailbox_problem(account_id, sess)
                 for account_id, sess in session.sessions.items()
-                if _has_mailbox_problem(sess)
+                if (account_filter is None or account_id == account_filter)
+                and _has_mailbox_problem(sess)
             ],
         },
     }

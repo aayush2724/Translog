@@ -58,11 +58,16 @@ class HeaderChainCorrelation:
     """
 
     def correlate(self, email: RawEmail, threads: tuple[Thread, ...]) -> CorrelationResult:
+        return self.correlate_headers(email.in_reply_to, email.references, threads)
+
+    def correlate_headers(
+        self, parent: str | None, references: tuple[str, ...], threads: tuple[Thread, ...]
+    ) -> CorrelationResult:
         if not threads:
             return NewRequest()
 
-        if email.in_reply_to:
-            owners = _owners_of((email.in_reply_to,), threads)
+        if parent:
+            owners = _owners_of((parent,), threads)
             if len(owners) == 1:
                 return owners.pop()
             if len(owners) > 1:
@@ -71,8 +76,8 @@ class HeaderChainCorrelation:
                 # reason to merge into whichever one iterates first.
                 return AmbiguousCorrelation()
 
-        if email.references:
-            owners = _owners_of(email.references, threads)
+        if references:
+            owners = _owners_of(references, threads)
             if len(owners) == 1:
                 return owners.pop()
             if len(owners) > 1:

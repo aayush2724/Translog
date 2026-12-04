@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from translog_quote.domain.email import OutboundMessage, RawEmail
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from translog_quote.domain.conversation import Thread
 
 
 class EmailSource(Protocol):
@@ -26,6 +28,27 @@ class EmailSource(Protocol):
         original newest-first slice — which is what demonstration mode and the
         fixtures use."""
         ...
+
+
+@runtime_checkable
+class SentReplySource(EmailSource, Protocol):
+    """Optional mailbox capability for checking a request's outbound replies."""
+
+    mailbox_revision: str | None
+
+    def enquiry_thread(self, message_id: str) -> str | None: ...
+
+    def find_sent_reply_in_thread(
+        self,
+        thread_id: str,
+        after_timestamp: float,
+        *,
+        before_timestamp: float | None = None,
+        original: str,
+        client: str,
+        request_id: str,
+        threads: tuple[Thread, ...],
+    ) -> str | None: ...
 
 
 class EmailSink(Protocol):

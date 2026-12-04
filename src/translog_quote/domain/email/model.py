@@ -36,6 +36,7 @@ class OutboundMessage(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    request_id: str | None = None
     to_address: str
     subject: str
     body_text: str

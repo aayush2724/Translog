@@ -7,7 +7,7 @@
 # from ONE Railway variable into /etc/secrets, stages the account-*.json files
 # into TRANSLOG_GMAIL__ACCOUNTS_DIR exactly like render.yaml's startCommand, and
 # only then drops to an unprivileged user and starts the server.
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -27,7 +27,7 @@ RUN useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin translo
     && chmod 700 /etc/secrets
 
 WORKDIR /app
-COPY pyproject.toml README.md deploy/railway/constraints.txt ./
+COPY pyproject.toml README.md deploy/railway/constraints.txt deploy/railway/build-requirements.txt deploy/railway/requirements-web.txt ./
 COPY src ./src
 # The api extra brings redis/rq for enqueueing and polling rate searches; a
 # plain `pip install .` would break enqueue at runtime (see the operator doc).
@@ -39,7 +39,9 @@ COPY src ./src
 ENV PIP_RETRIES=10 \
     PIP_DEFAULT_TIMEOUT=60
 RUN for attempt in 1 2 3; do \
-        pip install -c constraints.txt '.[api]' && exit 0; \
+        pip install --require-hashes --only-binary=:all: -r build-requirements.txt && \
+        pip install --require-hashes --only-binary=:all: -r requirements-web.txt && \
+        pip install --no-deps --no-build-isolation . && exit 0; \
         echo "pip install failed (attempt ${attempt} of 3); retrying in 15s" >&2; \
         sleep 15; \
     done; \

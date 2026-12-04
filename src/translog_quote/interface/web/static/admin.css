@@ -130,5 +130,43 @@
 .login-foot a { color: var(--muted); }
 .login-foot a:hover { color: var(--teal-ink); }
 
+/* Handler pills — filter row above the "Who handled what" table. */
+.handler-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 1rem;
+}
+.handler-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.3rem 0.75rem;
+  border-radius: 999px;
+  border: 1.5px solid var(--stone-strong);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+  white-space: nowrap;
+}
+.handler-pill:hover {
+  border-color: var(--teal-ink);
+  color: var(--teal-ink);
+}
+.handler-pill-active {
+  background: var(--teal-ink);
+  border-color: var(--teal-ink);
+  color: #fff;
+}
+.handler-pill-active:hover {
+  color: #fff;
+}
+.handler-pill-count {
+  font-weight: 700;
+}
+
 /* The hidden attribute must always win over .banner's display, as on the desk. */
 [hidden] { display: none !important; }
