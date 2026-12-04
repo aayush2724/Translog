@@ -107,6 +107,47 @@ def test_failed_redis_claim_never_contacts_gmail(monkeypatch, applied):
         assert not transport.posts
 
 
+def test_accepted_no_rates_notice_is_idempotent_across_replay():
+    wire, transport = FakeRedis(), Transport()
+    store = RedisStore(wire, account_id="f")
+    msg = OutboundMessage(
+        request_id="q-no-rates",
+        to_address="client@example.invalid",
+        subject="Unable to quote",
+        body_text="Please contact us.",
+    )
+
+    deliver_once(gmail(transport), store, "no_rates", msg)
+    deliver_once(gmail(transport), store, "no_rates", msg)
+
+    assert len(transport.posts) == 1
+
+
+def test_uncertain_no_rates_notice_stays_claimed_and_is_not_retried():
+    wire = FakeRedis()
+
+    class LostReply(Transport):
+        def post_json_once(self, path, payload):
+            super().post_json_once(path, payload)
+            raise TimeoutError
+
+    transport = LostReply()
+    store = RedisStore(wire, account_id="g")
+    msg = OutboundMessage(
+        request_id="q-uncertain-no-rates",
+        to_address="client@example.invalid",
+        subject="Unable to quote",
+        body_text="Please contact us.",
+    )
+
+    with pytest.raises(DeliveryHeld):
+        deliver_once(gmail(transport), store, "no_rates", msg)
+    with pytest.raises(DeliveryHeld):
+        deliver_once(gmail(transport), store, "no_rates", msg)
+
+    assert len(transport.posts) == 1
+
+
 def test_overlapping_file_sessions_do_not_send_twice(tmp_path):
     started, release = Event(), Event()
 

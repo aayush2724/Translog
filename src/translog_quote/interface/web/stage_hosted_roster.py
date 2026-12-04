@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from translog_quote import bootstrap
+from translog_quote.adapters.email.gmail import GMAIL_READONLY_SCOPE
 from translog_quote.config import GmailAccount, Settings, load_settings
 from translog_quote.interface.web.history_store import HistoryManifest
 
@@ -27,6 +28,11 @@ def expected_accounts(settings: Settings) -> tuple[GmailAccount, ...]:
     store = bootstrap.build_hosted_credential_store(settings)
     if store is None or not manifest.mailboxes:
         raise ValueError("hosted credential store and manifest required")
+    accepted_scopes = {bootstrap.hosted_required_scopes(settings)}
+    if not settings.gmail.send_enabled:
+        # Keep current read-only sessions online while accepting a completed
+        # scope upgrade. A later send-enabled deployment requires the full grant.
+        accepted_scopes.add(frozenset({GMAIL_READONLY_SCOPE}))
     slots = settings.onboarding.active_slots
     hosted_slots = {box.slot for box in manifest.mailboxes if box.kind == "hosted"}
     if slots is not None:
@@ -44,9 +50,9 @@ def expected_accounts(settings: Settings) -> tuple[GmailAccount, ...]:
             or credential is None
             or not credential.refresh_token
             or credential.address != box.address
-            or credential.scopes != bootstrap.hosted_required_scopes(settings)
+            or credential.scopes not in accepted_scopes
         ):
-            raise ValueError("promoted read-only mailbox grant required")
+            raise ValueError("promoted hosted mailbox grant required")
         account = bootstrap.hosted_account(
             settings, box.slot, box.address, connected_at=credential.connected_at
         )

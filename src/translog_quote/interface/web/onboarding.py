@@ -171,6 +171,7 @@ class OnboardingService:
         *,
         store: OnboardingStore,
         credentials: MailboxCredentialStore,
+        existing_credentials: MailboxCredentialStore | None = None,
         consent: MailboxConsent,
         audit: AdminStore,
         public_base_url: str,
@@ -186,6 +187,9 @@ class OnboardingService:
         self.bindings = bindings or {}
         self._store = store
         self._credentials = credentials
+        # Reconnection flows write new grants into a pending directory. Keep
+        # the active store available for identity and revoke-safety checks.
+        self._existing_credentials = existing_credentials or credentials
         self._consent = consent
         self._audit = audit
         self._base = public_base_url.rstrip("/")
@@ -480,12 +484,13 @@ class OnboardingService:
         for slot in SLOT_IDS:
             if slot in self._file_slots or slot == excluding:
                 continue
-            try:
-                credential = self._credentials.load(slot)
-            except PermanentFailure:
-                return None
-            if credential is not None:
-                served.add(credential.address.strip().lower())
+            for credentials in self._credential_stores():
+                try:
+                    credential = credentials.load(slot)
+                except PermanentFailure:
+                    return None
+                if credential is not None:
+                    served.add(credential.address.strip().lower())
         return served
 
     def _authentic(self, link: str) -> Invite | None:
@@ -521,11 +526,19 @@ class OnboardingService:
         return slot
 
     def _connected_address(self, slot: str) -> str | None:
-        try:
-            credential = self._credentials.load(slot)
-        except PermanentFailure:
-            return "unreadable"
-        return None if credential is None else credential.address
+        for credentials in self._credential_stores():
+            try:
+                credential = credentials.load(slot)
+            except PermanentFailure:
+                return "unreadable"
+            if credential is not None:
+                return credential.address
+        return None
+
+    def _credential_stores(self) -> tuple[MailboxCredentialStore, ...]:
+        if self._existing_credentials is self._credentials:
+            return (self._credentials,)
+        return (self._existing_credentials, self._credentials)
 
     def _refuse_duplicate_address(self, slot: str, address: str, now: datetime) -> None:
         if address in self._file_addresses:
@@ -533,12 +546,15 @@ class OnboardingService:
         for other in SLOT_IDS:
             if other == slot or other in self._file_slots:
                 continue
-            try:
-                credential = self._credentials.load(other)
-            except PermanentFailure:
-                continue
-            if credential is not None and credential.address.lower() == address:
-                raise OnboardingRefused(f"That address is already connected on slot {other}.")
+            for credentials in self._credential_stores():
+                try:
+                    credential = credentials.load(other)
+                except PermanentFailure:
+                    continue
+                if credential is not None and credential.address.lower() == address:
+                    raise OnboardingRefused(
+                        f"That address is already connected on slot {other}."
+                    )
             invite = self._store.invite_for_slot(other)
             if (
                 invite is not None
@@ -628,11 +644,18 @@ def build_reconnection_service(
     credentials = bootstrap.build_hosted_credential_store(
         settings.model_copy(update={"onboarding": quarantine})
     )
+    existing_credentials = bootstrap.build_hosted_credential_store(settings)
     consent = bootstrap.build_mailbox_consent(settings)
-    if credentials is None or consent is None or settings.onboarding.public_base_url is None:
+    if (
+        credentials is None
+        or existing_credentials is None
+        or consent is None
+        or settings.onboarding.public_base_url is None
+    ):
         raise ValueError("Hosted reconnection client and encryption key are required")
     return OnboardingService(
         credentials=credentials,
+        existing_credentials=existing_credentials,
         consent=consent,
         bindings=bindings,
         required_scopes=bootstrap.hosted_required_scopes(settings),

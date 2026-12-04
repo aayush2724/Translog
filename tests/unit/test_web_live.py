@@ -2701,7 +2701,8 @@ def test_disabled_outbound_keeps_draft_and_refuses_operator_actions(
         with pytest.raises(PermanentFailure, match="Outbound Gmail is disabled"):
             send(message)
     assert bootstrap.hosted_required_scopes(disabled) == {
-        "https://www.googleapis.com/auth/gmail.readonly"
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.send",
     }
 
 
