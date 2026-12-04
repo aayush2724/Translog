@@ -272,7 +272,7 @@ class ClarificationWorkflow:
         # past clarification are recorded without merging their data.
         if state is RequestState.NEEDS_INFO and not unsent_reply:
             raise IllegalTransition("The reply requires verification against its unsent draft")
-        if existing is not None and not _accepts_client_reply(state):
+        if existing is not None and not unsent_reply and not _accepts_client_reply(state):
             return self._reply_not_accepted(request_id, record, state)
 
         # A reply is correlated by its In-Reply-To/References headers alone, and
@@ -472,7 +472,9 @@ class ClarificationWorkflow:
                 {"fields": list(futile), "notes": notes},
             )
         else:
-            state = self._advance(request_id, state, RequestState.EXTRACTED)
+            state = self._advance(
+                request_id, state, RequestState.EXTRACTED, verified_unsent_reply=unsent_reply
+            )
         self._emit(
             request_id,
             AuditEventType.RECORD_MERGED,
@@ -1348,11 +1350,18 @@ class ClarificationWorkflow:
         )
 
     def _advance(
-        self, request_id: str, current: RequestState, target: RequestState
+        self,
+        request_id: str,
+        current: RequestState,
+        target: RequestState,
+        *,
+        verified_unsent_reply: bool = False,
     ) -> RequestState:
         if current is target:
             return current
-        self._machine.assert_transition(current, target)
+        self._machine.assert_transition(
+            current, target, verified_unsent_reply=verified_unsent_reply
+        )
         self._emit(
             request_id,
             AuditEventType.STATE_CHANGED,

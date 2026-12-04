@@ -56,6 +56,14 @@ def test_clarification_loop_returns_to_extracted(machine: StateMachine) -> None:
     assert machine.can_transition(RequestState.CLARIFICATION_SENT, RequestState.EXTRACTED)
 
 
+def test_unsent_reply_transition_requires_explicit_verification(machine: StateMachine) -> None:
+    with pytest.raises(IllegalTransition):
+        machine.assert_transition(RequestState.NEEDS_INFO, RequestState.EXTRACTED)
+    machine.assert_transition(
+        RequestState.NEEDS_INFO, RequestState.EXTRACTED, verified_unsent_reply=True
+    )
+
+
 def test_extracted_can_hand_a_denied_shipment_to_a_person(machine: StateMachine) -> None:
     """A required field the client explicitly denied has nowhere automated to go,
     so EXTRACTED may hand it straight to MANUAL_REVIEW rather than stranding it."""
