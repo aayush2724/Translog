@@ -144,6 +144,141 @@ def test_operations_guard_accepts_bundle_free_and_rejects_legacy_bundle():
         guard["verify"](env, digest)
 
     verify()
+    env["TRANSLOG_ONBOARDING__RECONNECT_ONLY"] = "false"
+    env["TRANSLOG_ONBOARDING__ACTIVE_SLOTS"] = '["f","g"]'
+    verify()
+    for invalid in ("[]", '["f","f"]', '["x"]', '"fg"'):
+        env["TRANSLOG_ONBOARDING__ACTIVE_SLOTS"] = invalid
+        with pytest.raises(ValueError, match="active hosted roster"):
+            verify()
+    env["TRANSLOG_ONBOARDING__ACTIVE_SLOTS"] = '["f","g"]'
+    env["TRANSLOG_ONBOARDING__RECONNECT_ONLY"] = "invalid"
+    with pytest.raises(ValueError, match="invalid reconnect-only"):
+        verify()
+    env["TRANSLOG_ONBOARDING__RECONNECT_ONLY"] = "false"
+    env["TRANSLOG_GMAIL__SEND_ENABLED"] = "true"
+    with pytest.raises(ValueError, match="flags"):
+        verify()
+    env["TRANSLOG_GMAIL__SEND_ENABLED"] = "false"
     env["TRANSLOG_SECRET_FILES_TGZ_B64"] = "synthetic-legacy-bundle"
     with pytest.raises(ValueError, match="legacy credential"):
         verify()
+
+
+def partial_settings(tmp_path, monkeypatch):
+    settings = prepared(tmp_path, monkeypatch)
+    _store(settings).delete("e")
+    return settings.model_copy(
+        update={
+            "onboarding": settings.onboarding.model_copy(update={"active_slots": ("f", "g")}),
+            "demo": settings.demo.model_copy(update={"startup_mode": "operations"}),
+        }
+    )
+
+
+def test_partial_roster_keeps_e_history_and_existing_invite(tmp_path, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    from tests.unit.fake_redis import FakeRedis
+    from tests.unit.test_historical_viewer import ReadTripwire, key, seed
+    from tests.unit.test_onboarding_service import FakeConsent
+
+    from translog_quote.interface.web.historical import HistoricalProvider
+    from translog_quote.interface.web.history_store import HistoryManifest, RedisHistoryReader
+    from translog_quote.interface.web.live_session import build_live_session
+    from translog_quote.interface.web.onboarding import Outcome, build_reconnection_service
+    from translog_quote.pipeline.outbound import DisabledEmailSink
+    from translog_quote.ports.mailbox_consent import ConsentGrant
+
+    settings = partial_settings(tmp_path, monkeypatch)
+    manifest = HistoryManifest.model_validate_json(settings.demo.history_manifest_json)
+    redis = FakeRedis()
+    for box in manifest.mailboxes:
+        seed(redis, box)
+    history = HistoricalProvider(manifest, RedisHistoryReader(ReadTripwire(redis)))
+    e = next(box for box in manifest.mailboxes if box.slot == "e")
+    original_watermark = redis.get(key(e, "watermark"))
+
+    consent = FakeConsent()
+    consent.address = e.address
+    consent.grant = ConsentGrant(
+        access_token="synthetic-access",
+        refresh_token="synthetic-refresh",
+        scopes=bootstrap.hosted_required_scopes(settings),
+    )
+    monkeypatch.setattr(bootstrap, "build_mailbox_consent", lambda _: consent)
+    reconnect = settings.model_copy(
+        update={
+            "onboarding": settings.onboarding.model_copy(
+                update={"active_slots": None, "reconnect_only": True}
+            ),
+            "demo": settings.demo.model_copy(
+                update={"history_only": True, "maintenance_read_only": True}
+            ),
+        }
+    )
+    link = (
+        build_reconnection_service(reconnect, history)
+        .create_invite(slot="e", address=e.address, operator="Admin")
+        .url.split("#", 1)[1]
+    )
+
+    history.require_replay_watermarks(("f", "g"))
+    stage(settings)
+    monkeypatch.setattr(bootstrap, "build_extractor", lambda _: object())
+    monkeypatch.setattr(bootstrap, "build_gmail_email_source", lambda *a, **k: object())
+    monkeypatch.setattr(
+        bootstrap,
+        "build_gmail_email_sink",
+        lambda *a, **k: pytest.fail("outbound transport constructed"),
+    )
+    live = build_live_session(settings)
+    try:
+        service = build_reconnection_service(settings, history)
+        started = service.start(link)
+        state = parse_qs(urlsplit(started.url).query)["state"][0]
+        callback = {
+            "code": "synthetic",
+            "state": state,
+            "error": None,
+            "binding": started.browser_binding,
+        }
+        assert service.complete(**callback).outcome == Outcome.CONNECTED
+        assert service.complete(**callback).outcome == Outcome.INVALID_STATE
+        assert (settings.onboarding.credentials_dir / "pending-grants/e.cred").is_file()
+        assert _store(settings).load("e") is None
+        assert set(live.sessions) == {"f", "g"}
+        assert all(
+            isinstance(session._sink, DisabledEmailSink) for session in live.sessions.values()
+        )
+        rows = {row["account"]: row for row in history.view(live).availability}
+        assert rows["e"]["source"] == "historical"
+        assert rows["e"]["available"] and not rows["e"]["gmail_connected"]
+        assert rows["f"]["source"] == rows["g"]["source"] == "live"
+        assert redis.get(key(e, "watermark")) == original_watermark
+    finally:
+        live.close()
+    redis.delete(key(e, "watermark"))
+    fresh = HistoricalProvider(manifest, RedisHistoryReader(ReadTripwire(redis)))
+    with pytest.raises(ValueError, match="replay watermark"):
+        fresh.require_replay_watermarks(("e", "f", "g"))
+
+
+@pytest.mark.parametrize("fault", ["missing_grant", "extra_grant", "extra_file", "wrong_metadata"])
+def test_partial_roster_fails_closed(tmp_path, monkeypatch, fault):
+    settings = partial_settings(tmp_path, monkeypatch)
+    accounts = settings.gmail.accounts_dir
+    if fault == "missing_grant":
+        _store(settings).delete("g")
+    elif fault == "extra_grant":
+        (settings.onboarding.credentials_dir / "e.cred").write_bytes(b"unexpected")
+    elif fault == "extra_file":
+        (accounts / "account-e.json").write_text("{}")
+    else:
+        stage(settings)
+        path = accounts / "account-f.json"
+        payload = json.loads(path.read_text())
+        payload["query"] = "unexpected query"
+        path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="inventory|unexpected roster"):
+        stage(settings)

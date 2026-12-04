@@ -193,6 +193,18 @@ class HistoricalProvider:
             and (active.mailbox_address or "").strip().lower() == mapping.address
         )
 
+    def require_replay_watermarks(self, slots: tuple[str, ...]) -> None:
+        self.view()
+        for slot in slots:
+            history = self._histories.get(slot)
+            if (
+                history is None
+                or not history.available
+                or history.problems
+                or history.demonstration.last_poll_watermark is None
+            ):
+                raise ValueError("active mailbox history or replay watermark unavailable")
+
     def view(self, live: LiveSession | MultiAccountSession | None = None) -> HistoricalView:
         from translog_quote.interface.web.multi_account_session import MultiAccountSession
 

@@ -529,7 +529,11 @@ class DemoServer(ThreadingHTTPServer):
         # Hosted Gmail onboarding; None when it is not configured, in which
         # case the /onboard routes and the admin mailbox actions answer 404.
         self.onboarding = onboarding
-        self.reconnection = bool(settings and settings.onboarding.reconnect_only and onboarding)
+        self.reconnection = bool(
+            settings
+            and onboarding
+            and (settings.onboarding.reconnect_only or settings.onboarding.active_slots is not None)
+        )
         self.lock = threading.Lock()
         self._session: DemoSession | None = None
         self.history = history
@@ -1943,6 +1947,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if service is None or action not in _MAILBOX_ACTIONS:
             self._send_json({"error": "not found"}, status=404)
             return
+        if self._demo.reconnection and action not in {"invite", "reauth"}:
+            self._send_json({"error": "not found"}, status=404)
+            return
         if not self._admin_authenticated():
             self._send_json({"error": "unauthorized"}, status=401)
             return
@@ -2386,6 +2393,15 @@ def run(
                 "WebCargo runs in the browser worker."
             )
             return 2
+        if live_settings.onboarding.active_slots is not None and (
+            historical_runtime
+            or live_settings.gmail.send_enabled
+            or live_settings.demo.startup_mode != "operations"
+            or live_settings.gmail.accounts_dir is None
+            or not live_settings.demo.history_manifest_json
+        ):
+            print("An explicit hosted roster requires read-only Gmail operations with history.")
+            return 2
         try:
             if (
                 historical_runtime
@@ -2394,6 +2410,9 @@ def run(
             ):
                 history = build_historical_provider(live_settings)
             if not historical_runtime:
+                if live_settings.onboarding.active_slots is not None:
+                    assert history is not None
+                    history.require_replay_watermarks(live_settings.onboarding.active_slots)
                 live_session = build_live_session(live_settings)
                 if history is not None:
                     history.view(live_session)  # validate explicit live identities before binding
@@ -2406,7 +2425,14 @@ def run(
             return 2
 
     onboarding = None
-    if live and history is not None and live_settings.onboarding.reconnect_only:
+    if (
+        live
+        and history is not None
+        and (
+            live_settings.onboarding.reconnect_only
+            or live_settings.onboarding.active_slots is not None
+        )
+    ):
         from translog_quote.interface.web.onboarding import build_reconnection_service
 
         try:

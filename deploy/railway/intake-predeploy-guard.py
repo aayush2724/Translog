@@ -47,7 +47,21 @@ DIGEST_EXCLUDE = {"TRANSLOG_ONBOARDING__GOOGLE_CLIENT_SECRET"}
 
 def verify(env, expected):
     settings = {k: v for k, v in env.items() if k.upper().startswith("TRANSLOG_")}
-    disconnected = "TRANSLOG_ONBOARDING__RECONNECT_ONLY" in settings
+    reconnect_only = settings.get("TRANSLOG_ONBOARDING__RECONNECT_ONLY", "false")
+    if reconnect_only not in {"true", "false"}:
+        raise ValueError("invalid reconnect-only flag")
+    disconnected = reconnect_only == "true"
+    roster = settings.get("TRANSLOG_ONBOARDING__ACTIVE_SLOTS")
+    if roster is not None:
+        slots = json.loads(roster)
+        if (
+            disconnected
+            or not isinstance(slots, list)
+            or not slots
+            or any(not isinstance(slot, str) or slot not in NAMESPACES for slot in slots)
+            or len(slots) != len(set(slots))
+        ):
+            raise ValueError("invalid active hosted roster")
     flags = dict(FLAGS)
     required = list(REQUIRED)
     if disconnected:

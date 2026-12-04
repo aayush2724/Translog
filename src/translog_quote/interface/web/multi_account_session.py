@@ -115,6 +115,19 @@ class MultiAccountSession:
         automation = build_automation_control(settings)
         file_accounts = resolve_gmail_accounts(settings)
         sessions: dict[str, LiveSession] = {}
+        if settings.onboarding.active_slots is not None:
+            from translog_quote.interface.web.stage_hosted_roster import expected_accounts
+
+            expected = expected_accounts(settings)
+            if {account.account_id: account for account in file_accounts} != {
+                account.account_id: account for account in expected
+            }:
+                raise ValueError("account files do not match the authorized hosted roster")
+            for account in expected:
+                sessions[account.account_id] = LiveSession(
+                    settings, account=account, automation=automation
+                )
+            return cls(settings, sessions, disabled=disabled)
 
         for account in file_accounts:
             if account.enabled:
@@ -165,6 +178,8 @@ class MultiAccountSession:
         one is bound to the previous address, and keeping it would poll the wrong
         mailbox and send its approvals from the new person's address.
         """
+        if self._settings.onboarding.active_slots is not None:
+            return
         accounts = bootstrap.resolve_hosted_accounts(self._settings, [slot])
         stored = accounts[0] if accounts else None
         with self._pending_lock:
@@ -240,7 +255,7 @@ class MultiAccountSession:
         prefix = request_id.split(":", 1)[0] if ":" in request_id else None
         if prefix is not None and prefix in self.sessions:
             return self.sessions[prefix]
-        if len(self.sessions) == 1:
+        if len(self.sessions) == 1 and self._settings.onboarding.active_slots is None:
             return next(iter(self.sessions.values()))
         for session in self.sessions.values():
             if request_id in session.requests:
