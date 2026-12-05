@@ -614,6 +614,7 @@ def test_the_live_surfaces_are_closed_whitelists() -> None:
         "goods-type/decide",
         "goods-type/decline",
         "manual-review/resolve",
+        "request/reconcile",
         "manual-review/send-email",
         # The desk-wide override, two actions: both named-operator, both audited.
         "automation/pause",

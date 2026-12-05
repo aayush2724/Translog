@@ -377,6 +377,24 @@ def _live_decide_goods_type(
 
 
 #: Every live action a browser may take. A literal table, like the static one.
+def _live_reconcile_request(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    from pydantic import ValidationError
+
+    from translog_quote.domain.conversation.reconciliation import Reconciliation
+
+    try:
+        decision = Reconciliation.model_validate(body.get("decision"))
+    except ValidationError as exc:
+        raise LiveSequenceError("Invalid review decision or missing evidence") from exc
+    session.reconcile_request(
+        str(body.get("request_id", "")),
+        expected_revision=str(body.get("expected_revision", "")),
+        decision=decision,
+    )
+
+
 def _live_resolve_manual_review(
     session: LiveSession | MultiAccountSession, body: dict[str, object]
 ) -> None:
@@ -473,6 +491,7 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
     "goods-type/decide": _live_decide_goods_type,
     "goods-type/decline": _live_decline_goods_type,
     "manual-review/resolve": _live_resolve_manual_review,
+    "request/reconcile": _live_reconcile_request,
     "manual-review/send-email": _live_send_manual_email,
     # The desk-wide override: stop and restart ALL automated processing.
     "automation/pause": _live_pause_automation,
@@ -2487,6 +2506,7 @@ def run(
         print("  Ctrl+C stops the server.")
         previous_sigterm = None
         if threading.current_thread() is threading.main_thread():
+
             def stop_on_sigterm(_signum: int, _frame: object) -> None:
                 raise KeyboardInterrupt
 

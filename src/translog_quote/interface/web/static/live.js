@@ -609,7 +609,7 @@ function renderDashboard() {
      so there is no "Other messages" group to render. The `is_enquiry` filter is
      kept as a defensive belt: should anything non-enquiry ever slip through, it
      is dropped from the view rather than exposed as a raw Gmail message. */
-  const enquiries = snap.requests.filter((r) => r.is_enquiry);
+  const enquiries = snap.requests.filter((r) => r.is_enquiry || r.intent_review_required);
   const shown = enquiries.filter(matchesFilter);
   const filtering = isFiltering();
 

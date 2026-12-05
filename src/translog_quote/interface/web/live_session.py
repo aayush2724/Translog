@@ -43,6 +43,7 @@ from translog_quote import bootstrap
 from translog_quote.config import WebCargoMode
 from translog_quote.domain.clarification import UnresolvedPlace
 from translog_quote.domain.clarification.pending import DraftSnapshot
+from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
     INTERNAL_SUBJECT_PREFIX,
@@ -263,6 +264,7 @@ class LiveRequest:
     resolved_at: datetime.datetime | None = None
     final_reply_text: str | None = None
     resolution_note: str | None = None
+    reconciliation: Reconciliation | None = None
 
     last_manual_email: tuple[str, str, str] | None = None
     """The (recipient, subject, body) of the most recent operator-sent manual
@@ -383,6 +385,19 @@ class LiveRequest:
         the request they mean. That is why it can afford to be a simple count
         rather than a rule anybody has to maintain a list for.
         """
+        if self.reconciliation is not None:
+            if self.reconciliation.kind in {"non_quotation", "followup"}:
+                return False
+            if (
+                self.reconciliation.kind == "manual_quotation"
+                or self.reconciliation.manually_quoted
+            ):
+                return True
+        if any(
+            "Quotation intent or original conversation requires review" in n
+            for n in self.manual_review_notes
+        ):
+            return False
         return self.shipment_field_count > 0
 
     @property
@@ -615,6 +630,7 @@ class LiveSession:
             nullcontext()
         )
         self._restore()
+        self._restore_reconciliations()
 
     def coordinate_messages(
         self,
@@ -1518,6 +1534,8 @@ class LiveSession:
             RequestState.MANUAL_REVIEW,
         }
         for rid, request in self.requests.items():
+            if not request.looks_like_an_enquiry:
+                continue
             # Older resolutions have the audited thread, but no saved reply body.
             historical = (
                 request.state is RequestState.RESOLVED
@@ -1561,15 +1579,108 @@ class LiveSession:
                 self._working.save_request(updated)
                 request.final_reply_text = matched
             elif matched is not None and thread_id:
-                self._resolve(
-                    rid,
-                    by="Gmail",
-                    note="Resolved: manual reply detected in Gmail",
-                    thread_id=thread_id,
-                    reply_text=matched,
+                note = (
+                    "Employee Sent response found; a named review must establish "
+                    "quotation or completion."
                 )
+                if note not in request.manual_review_notes:
+                    request.manual_review_notes = (*request.manual_review_notes, note)
+                if revision:
+                    self._reply_checks[rid] = revision
             elif revision:
                 self._reply_checks[rid] = revision
+
+    def _restore_reconciliations(self) -> None:
+        load = getattr(self._durable, "all_reconciliations", None)
+        reviews = load() if callable(load) else {}
+        load_history = getattr(self._durable, "all_reconciliation_history", None)
+        history = load_history() if callable(load_history) and reviews else {}
+        aliases = {}
+        for rid, decision in reviews.items():
+            request = self.requests.get(rid)
+            if request is None:
+                raise LiveSequenceError("A reviewed request is missing")
+            request.reconciliation = decision
+            archived = history.get(rid, {}).get("draft")
+            if archived:
+                snapshot = DraftSnapshot.model_validate(archived)
+                request.enquiry = request.enquiry or snapshot.enquiry
+                request.subject = request.subject or snapshot.subject
+            if decision.kind == "followup":
+                target = self.requests.get(decision.canonical_request_id)
+                if rid.split(":")[0] != str(decision.canonical_request_id).split(":")[0]:
+                    raise LiveSequenceError("Reviewed follow-up crosses mailbox ownership")
+                if (
+                    target is None
+                    or target.client_address.casefold() != request.client_address.casefold()
+                ):
+                    raise LiveSequenceError("Invalid reviewed follow-up ownership")
+                aliases[rid] = target.request_id
+        self._router.followup_aliases = aliases
+
+    def reconciliation_revision(self, request_id: str) -> str | None:
+        snapshot = getattr(self._durable, "reconciliation_snapshot", None)
+        return review_revision(snapshot(request_id)) if callable(snapshot) else None
+
+    def reconcile_request(
+        self, request_id: str, *, expected_revision: str, decision: Reconciliation
+    ) -> None:
+        from translog_quote.errors import IllegalTransition
+        from translog_quote.pipeline.audit import AuditEvent, AuditEventType
+
+        request = self.requests.get(request_id)
+        apply = getattr(self._durable, "reconcile_request", None)
+        if request is None or not callable(apply) or request.reconciliation is not None:
+            raise LiveSequenceError("Request cannot be reconciled")
+        if request.rate_job_id or request.packet or request.clarification_delivery_uncertain:
+            raise LiveSequenceError("A job, approval or uncertain delivery requires review first")
+        if self.account is not None and not request_id.startswith(self.account.account_id + ":"):
+            raise LiveSequenceError("Mailbox ownership mismatch")
+        if not set(request.messages).intersection(decision.evidence_ids):
+            raise LiveSequenceError("Evidence must include the owning request message ID")
+        if decision.canonical_request_id:
+            if request_id.split(":")[0] != decision.canonical_request_id.split(":")[0]:
+                raise LiveSequenceError("Follow-up crosses mailbox ownership")
+            target = self.requests.get(decision.canonical_request_id)
+            if (
+                target is None
+                or target is request
+                or target.reconciliation is not None
+                and target.reconciliation.kind == "followup"
+                or target.client_address.casefold() != request.client_address.casefold()
+            ):
+                raise LiveSequenceError("Follow-up must name its same-mailbox original enquiry")
+            if not set(target.messages).intersection(decision.evidence_ids):
+                raise LiveSequenceError("Evidence must include the original enquiry message ID")
+            if self.account is not None and not target.request_id.startswith(
+                self.account.account_id + ":"
+            ):
+                raise LiveSequenceError("Original enquiry belongs to another mailbox")
+        # The server supplies the review timestamp. A caller cannot backdate a decision.
+        decision = decision.model_copy(update={"at": self._clock.now()})
+        event = AuditEvent(
+            request_id=request_id,
+            event=AuditEventType.REQUEST_RECONCILED,
+            at=decision.at,
+            detail=decision.model_dump(mode="json", exclude={"employee_response"}),
+        )
+        try:
+            stored, thread = apply(request_id, expected_revision, decision, event.model_dump_json())
+        except IllegalTransition as exc:
+            raise LiveSequenceError(str(exc)) from exc
+        self._working.save_request(stored)
+        if thread is not None:
+            self._working.save_thread(thread)
+        self._draft_snapshots.pop(request_id, None)
+        self._drafts_to_save.discard(request_id)
+        self._drafts_to_finish.discard(request_id)
+        self.requests[request_id] = self._restored_request(stored, thread)
+        self.requests[request_id].subject = request.subject
+        self.requests[request_id].enquiry = request.enquiry
+        self.requests[request_id].latest_email = request.latest_email
+        self.requests[request_id].reconciliation = decision
+        self.audit.events.append(event)  # already appended atomically to Redis
+        self._restore_reconciliations()
 
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
         """An operator marked an eligible request complete."""
@@ -3316,12 +3427,19 @@ class LiveSession:
 
     def _ids_awaiting_clarification(self) -> dict[str, str]:
         """Message id -> the request holding an unsent draft, for each such request."""
-        return {
+        blocked = {
             message_id: request.request_id
             for request in self.requests.values()
             if request.awaiting_clarification_approval
             for message_id in request.messages
         }
+
+        for child, original in self._router.followup_aliases.items():
+            if original in blocked.values():
+                for thread in self._working.all_threads():
+                    if thread.request_id == child:
+                        blocked.update(dict.fromkeys(thread.message_ids, original))
+        return blocked
 
     @staticmethod
     def _blocked_request_for(email: RawEmail, blocked: dict[str, str]) -> str | None:
@@ -3332,9 +3450,18 @@ class LiveSession:
         retry on the next poll, which is why it is safe to read headers here
         while the real placement stays entirely with `CorrelationPolicy`.
         """
-        if not blocked:
+        from translog_quote.domain.conversation.intent import (
+            MailIntent,
+            quotation_intent,
+            requests_new_quotation,
+        )
+
+        if not blocked or (
+            quotation_intent(email.subject, email.body_text) is MailIntent.QUOTATION
+            and requests_new_quotation(email.body_text)
+        ):
             return None
-        for candidate in (email.in_reply_to, *email.references):
+        for candidate in (email.in_reply_to, *email.references, *email.conversation_message_ids):
             if candidate is not None and candidate in blocked:
                 return blocked[candidate]
         return None

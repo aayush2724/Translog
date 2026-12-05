@@ -679,14 +679,16 @@ def test_restored_manual_review_checks_again_only_when_mailbox_changes(
     session.poll()
     session.poll()
     assert mailbox.checks == (0 if past else 2)
-    assert durable.get_request(MR).state == (
-        RequestState.MANUAL_REVIEW if past else RequestState.RESOLVED
-    )
-    assert _events(session, MR).count(AuditEventType.MANUAL_REPLY_DETECTED) == (0 if past else 1)
+    assert durable.get_request(MR).state is RequestState.MANUAL_REVIEW
+    assert _events(session, MR).count(AuditEventType.MANUAL_REPLY_DETECTED) == 0
+    if not past:
+        assert any("named review" in n for n in session.requests[MR].manual_review_notes)
     assert not sink.sent
 
 
-def test_restored_mailbox_resolves_from_gmail_metadata_in_first_poll(spy: QueueSpy) -> None:
+def test_sent_metadata_requires_review_and_legacy_resolution_keeps_actual_body(
+    spy: QueueSpy,
+) -> None:
     from tests.unit.test_gmail_email_source import MAILBOX, FakeTransport, headers, message
 
     from translog_quote.adapters.email.gmail import GmailEmailSource
@@ -739,9 +741,18 @@ def test_restored_mailbox_resolves_from_gmail_metadata_in_first_poll(spy: QueueS
         )
     )
     session.poll()
-    assert durable.get_request(MR).state is RequestState.RESOLVED
-    assert _events(session, MR).count(AuditEventType.MANUAL_REPLY_DETECTED) == 1
+    assert durable.get_request(MR).state is RequestState.MANUAL_REVIEW
+    assert _events(session, MR).count(AuditEventType.MANUAL_REPLY_DETECTED) == 0
     assert not sink.sent
+    # Historical resolutions still retain their verified body. Simulate a
+    # previously reviewed decision rather than completing arbitrary Sent mail.
+    session._resolve(
+        MR,
+        by="Named reviewer",
+        note="Reviewed legacy completion",
+        thread_id="thread",
+        reply_text="500 kg general cargo, BOM to JFK, 2 pcs.",
+    )
     assert durable.get_request(MR).final_reply_text == "500 kg general cargo, BOM to JFK, 2 pcs."
     archive = live_serialize.archive(session, live_serialize.ArchiveQuery(stage="completed"))
     assert archive["items"][0]["final_reply_text"] == durable.get_request(MR).final_reply_text

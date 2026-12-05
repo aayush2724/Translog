@@ -54,7 +54,7 @@ def _email(msg_id: str, subject: str, minutes: int, *, in_reply_to: str | None =
         message_id=msg_id,
         from_address="client@example.com",
         subject=subject,
-        body_text="See details.",
+        body_text="Please quote. See details." if in_reply_to is None else "See details.",
         received_at=datetime(2026, 9, 1, 10, 0, tzinfo=UTC) + timedelta(minutes=minutes),
         in_reply_to=in_reply_to,
     )

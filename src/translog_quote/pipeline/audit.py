@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict
 
 
 class AuditEventType(StrEnum):
+    REQUEST_RECONCILED = "request_reconciled"
     EMAIL_RECEIVED = "email_received"
     EXTRACTION_CALLED = "extraction_called"
     SHIP_DATE_YEAR_RESOLVED = "ship_date_year_resolved"

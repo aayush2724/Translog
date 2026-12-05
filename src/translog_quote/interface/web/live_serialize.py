@@ -150,6 +150,18 @@ _STATUS_LABELS: dict[RequestState, tuple[str, str]] = {
 
 
 def status_json(request: LiveRequest) -> Json:
+    if request.reconciliation is not None:
+        labels = {
+            "non_quotation": "Excluded: non-quotation correspondence",
+            "followup": "Follow-up linked to original enquiry",
+            "manual_quotation": "Quoted by employee — awaiting customer",
+            "completed": "Completed by employee",
+        }
+        return {
+            "state": request.state.value,
+            "label": labels[request.reconciliation.kind],
+            "tone": "gray",
+        }
     label, tone = _STATUS_LABELS.get(request.state, (request.state.value.upper(), "gray"))
     return {"state": request.state.value, "label": label, "tone": tone}
 
@@ -839,6 +851,18 @@ def empty_desk_counts() -> Json:
     }
 
 
+def counts_as_enquiry(request: LiveRequest) -> bool:
+    review = request.reconciliation
+    if review is not None and review.kind in {"non_quotation", "followup"}:
+        return False
+    if review is None and any(
+        "Quotation intent or original conversation requires review" in n
+        for n in getattr(request, "manual_review_notes", ())
+    ):
+        return False
+    return request.looks_like_an_enquiry or request.state is RequestState.RESOLVED
+
+
 def add_to_desk_counts(
     counts: Json,
     request: LiveRequest,
@@ -849,7 +873,7 @@ def add_to_desk_counts(
     stages and every bifurcation add up to ``received``. Load is counted for sea
     only. Called for every request the desk holds, not just those still listed,
     so a settled request does not drop out of "quoted" when it leaves History."""
-    if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
+    if not counts_as_enquiry(request):
         return
     profile = shipment_profile(request, sea_markers)
     counts["received"] += 1  # type: ignore[operator]
@@ -882,6 +906,10 @@ def bucket_of(request: LiveRequest) -> str:
     pending even if its state is otherwise a quoted one."""
     if stage_of(request) == "pending":
         return "pending"
+    if request.reconciliation is not None and (
+        request.reconciliation.kind == "manual_quotation" or request.reconciliation.manually_quoted
+    ):
+        return "quoted"
     return "quoted" if request.state in _QUOTED else "closed"
 
 
@@ -926,6 +954,14 @@ _IN_PROGRESS = ("in_progress", "Still in progress")
 OUTCOME_LABELS: dict[str, str] = {key: label for key, label, _ in OUTCOMES} | {
     _IN_PROGRESS[0]: _IN_PROGRESS[1]
 }
+OUTCOME_LABELS.update(
+    {
+        "non_quotation": "Non-quotation correspondence",
+        "followup": "Associated follow-up",
+        "manual_quotation": "Quotation sent by employee",
+        "completed": "Completed by employee",
+    }
+)
 #: What the archive can be asked for: a stage (the page's Completed panel asks
 #: for "completed", so it never repeats the Pending band), one outcome, and
 #: one value of each bifurcation — or all of any of them.
@@ -937,10 +973,14 @@ ARCHIVE_OUTCOMES: frozenset[str] = frozenset(OUTCOME_LABELS) | {"all"}
 ARCHIVE_DIRECTIONS: frozenset[str] = frozenset(_DIRECTIONS) | {"all"}
 ARCHIVE_MODES: frozenset[str] = frozenset({"all", "sea", "air"})
 ARCHIVE_LOADS: frozenset[str] = frozenset(_LOADS) | {"all"}
+
 ARCHIVE_PAGE = 25
 
 
 def outcome_of(request: LiveRequest) -> tuple[str, str]:
+    if request.reconciliation is not None:
+        kind = request.reconciliation.kind
+        return kind, OUTCOME_LABELS[kind]
     for key, label, states in OUTCOMES:
         if request.state in states:
             return key, label
@@ -1056,7 +1096,11 @@ def archive(
                 continue
             if not sess.operations_mode and not sess.in_demonstration(request.request_id):
                 continue
-            if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
+            if (
+                not counts_as_enquiry(request)
+                and query.outcome not in {"non_quotation", "followup"}
+                and text != request.request_id.casefold()
+            ):
                 continue
             outcome = outcome_of(request)[0]
             profile = shipment_profile(request, markers[account])
@@ -1177,7 +1221,7 @@ def admin_mailboxes_summary(
                 continue
             if not sess.operations_mode and not sess.in_demonstration(request.request_id):
                 continue
-            if not request.looks_like_an_enquiry and request.state is not RequestState.RESOLVED:
+            if not counts_as_enquiry(request):
                 continue
             if stage_of(request) == "completed":
                 completed += 1
@@ -1433,6 +1477,15 @@ def request_summary(
         # the grouping. Nothing is hidden — an unrecognised message is still
         # listed, still openable, and still explains itself.
         "is_enquiry": request.looks_like_an_enquiry,
+        "intent_review_required": any(
+            "Quotation intent or original conversation requires review" in n
+            for n in request.manual_review_notes
+        ),
+        "reconciliation": request.reconciliation.model_dump(
+            mode="json", exclude={"employee_response"}
+        )
+        if request.reconciliation
+        else None,
         "shipment_fields": fields,
         "not_enquiry_reason": None
         if fields
@@ -1527,11 +1580,22 @@ def _manual_email(session: LiveSession | HistoricalMailbox, request: LiveRequest
 def request_detail(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> Json:
     """One request, in full — the screen a presentation is driven from."""
     clarification = request.clarification
+    revision = getattr(session, "reconciliation_revision", None)
     result: Json = {
+        "review_revision": revision(request.request_id) if callable(revision) else None,
         "request_id": request.request_id,
         "headline": _headline(request),
         "subject": request.subject or None,
         "is_enquiry": request.looks_like_an_enquiry,
+        "intent_review_required": any(
+            "Quotation intent or original conversation requires review" in n
+            for n in request.manual_review_notes
+        ),
+        "reconciliation": request.reconciliation.model_dump(
+            mode="json", exclude={"employee_response"}
+        )
+        if request.reconciliation
+        else None,
         "shipment_fields": request.shipment_field_count,
         "timeline": timeline_json(request, session.audit.events),
         "reply": email_json(request.reply) if request.reply else None,
@@ -1938,7 +2002,8 @@ def _multi_snapshot(
                 continue
             base = base_request_id(request.request_id)
             if base not in counted_base_ids:
-                counted_base_ids.add(base)
+                if request.looks_like_an_enquiry or request.reconciliation is None:
+                    counted_base_ids.add(base)
                 add_to_desk_counts(counts, request, sea_markers, handled)
             # Two groups only: History is terminal/completed (settled, or restored
             # already terminal) and only while inside its HISTORY_RETENTION

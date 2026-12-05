@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from translog_quote.domain.conversation.reconciliation import Reconciliation
 from translog_quote.domain.validation import ValidationResult
 from translog_quote.domain.workflow import TERMINAL_STATES, RequestState
 from translog_quote.interface.jobs.automation import AutomationStatus
@@ -110,6 +111,15 @@ class HistoricalMailbox:
             ]
             if sent and isinstance(sent[-1].detail.get("by"), str):
                 row.clarification_sent_by = sent[-1].detail["by"]
+            reviews = [
+                e
+                for e in stored.events
+                if e.request_id == identity and e.event is AuditEventType.REQUEST_RECONCILED
+            ]
+            if reviews:
+                row.reconciliation = Reconciliation.model_validate(
+                    {**reviews[-1].detail, "employee_response": request.final_reply_text}
+                )
             self.requests[identity] = row
 
     def now(self) -> datetime:

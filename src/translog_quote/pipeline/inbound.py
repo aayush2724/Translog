@@ -23,6 +23,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from translog_quote.domain.conversation import AmbiguousCorrelation, NewRequest, Thread
+from translog_quote.domain.conversation.intent import (
+    MailIntent,
+    quotation_intent,
+    requests_new_quotation,
+)
 from translog_quote.errors import IllegalTransition
 
 if TYPE_CHECKING:
@@ -89,6 +94,7 @@ class InboundRouter:
         store: StorePort,
         new_request_id: Callable[[RawEmail], str],
     ) -> None:
+        self.followup_aliases: dict[str, str] = {}
         self._policy = policy
         self._workflow = workflow
         self._store = store
@@ -96,7 +102,15 @@ class InboundRouter:
 
     def route(self, email: RawEmail, *, unsent_reply_to: str | None = None) -> RoutedMessage:
         """Place one message and process it. Never merges into a maybe."""
-        decision = self._policy.correlate(email, self._store.all_threads())
+        threads = tuple(
+            t.model_copy(
+                update={"request_id": self.followup_aliases.get(t.request_id, t.request_id)}
+            )
+            for t in self._store.all_threads()
+        )
+        decision = self._policy.correlate(email, threads)
+        if isinstance(decision, str):
+            decision = self.followup_aliases.get(decision, decision)
         if unsent_reply_to is not None and decision != unsent_reply_to:
             raise IllegalTransition("Reply does not correlate to the selected unsent draft")
 
@@ -114,7 +128,62 @@ class InboundRouter:
                 ),
             )
 
+        subject = (
+            "Re: " + email.subject if (email.in_reply_to or email.references) else email.subject
+        )
+        intent = quotation_intent(subject, email.body_text)
+        if unsent_reply_to is not None and intent is MailIntent.OPERATIONAL:
+            raise IllegalTransition("Operational correspondence cannot replace an unsent draft")
+        if intent is MailIntent.QUOTATION and requests_new_quotation(email.body_text):
+            # A new shipment explicitly requested inside an old conversation
+            # retains a separate identity and cannot overwrite its predecessor.
+            if unsent_reply_to is not None:
+                raise IllegalTransition("The selected reply requests a separate quotation")
+            decision = NewRequest()
+
         is_reply = not isinstance(decision, NewRequest)
+        if isinstance(decision, str) and (
+            self._store.get_request(decision) is None or intent is MailIntent.OPERATIONAL
+        ):
+            if self._store.get_request(decision) is None and intent is MailIntent.QUOTATION:
+                # A genuine RFQ can follow a thread recorded only as operations.
+                decision = NewRequest()
+                is_reply = False
+            else:
+                self._record(decision, email.message_id)
+                return RoutedMessage(
+                    request_id=decision,
+                    is_reply=True,
+                    needs_manual_review=False,
+                    ignored=True,
+                    reason="Conversation follow-up recorded without modifying shipment facts.",
+                )
+        if (
+            isinstance(decision, NewRequest)
+            and not (_is_automated_sender(email) or is_shipment_status(email.subject))
+            and intent is not MailIntent.QUOTATION
+        ):
+            if intent is MailIntent.OPERATIONAL:
+                request_id = self._new_request_id(email)
+                self._record(request_id, email.message_id)
+                return RoutedMessage(
+                    request_id=request_id,
+                    is_reply=False,
+                    needs_manual_review=False,
+                    ignored=True,
+                    reason="Operational correspondence recorded without a quotation request.",
+                )
+            request_id = self._new_request_id(email)
+            outcome = self._workflow.hold_for_intent_review(request_id, email)
+            self._record(request_id, email.message_id)
+            return RoutedMessage(
+                request_id=request_id,
+                is_reply=False,
+                needs_manual_review=not outcome.is_non_enquiry,
+                outcome=outcome,
+                ignored=outcome.is_non_enquiry,
+                reason="Quotation intent or original conversation requires review.",
+            )
 
         # A NEW message from an automated/bulk sender is not a quotation enquiry
         # and cannot be a reply to one. Recognise it here, before the model is
