@@ -1272,3 +1272,109 @@ def test_a_stored_date_that_has_since_passed_does_not_validate() -> None:
     assert outcome.validation.invalid_fields == (FieldName.SHIP_DATE,)
     assert outcome.clarification is not None
     assert [u.field for u in outcome.clarification.unresolved] == [FieldName.SHIP_DATE]
+
+
+def test_conflict_survives_restart_and_only_explicit_field_correction_resolves_it() -> None:
+    from translog_quote.domain.workflow import QuotationRequest
+
+    first = complete(pcs=ExtractedValue[int].not_stated())
+    conflicting = ExtractionResult(
+        weight_kg=ExtractedValue[float].stated(700.0, evidence="700 kg"),
+        destination=ExtractedValue[str].stated("Dubai", evidence="Dubai"),
+    )
+    wf, _ = workflow(first, conflicting, ExtractionResult(pcs=ExtractedValue[int].stated(10)))
+    wf.handle(REQ, email("initial enquiry", n=1))
+    approve(wf)
+    result = wf.handle(REQ, email("700 kg and Dubai", n=2))
+    before = wf._store.get_request(REQ)
+    assert before is not None
+    assert before.record.weight_kg == 500.0 and before.record.destination == "Bahrain"
+    assert {c.field for c in before.unresolved_conflicts} == {
+        FieldName.WEIGHT_KG,
+        FieldName.DESTINATION,
+    }
+    assert all(
+        c.evidence_message_id == "<m2@clientco.example>" for c in before.unresolved_conflicts
+    )
+    assert result.state is RequestState.NEEDS_INFO
+    assert result.clarification is not None
+
+    # Serialize the durable request and draft as they are after a process restart.
+    draft, round_number = wf.draft_envelope(REQ)
+    saved = QuotationRequest.model_validate_json(before.model_dump_json())
+    store = InMemoryStore()
+    store.save_request(saved)
+    restarted = ClarificationWorkflow(
+        extractor=ScriptedExtractor(ExtractionResult(pcs=ExtractedValue[int].stated(10))),
+        sink=CollectingEmailSink(),
+        store=store,
+        clock=FixedClock(),
+    )
+    restarted.restore_draft(REQ, draft, round_number)
+    after = restarted.handle(REQ, email("10 pieces", n=3), unsent_reply=True)
+    stored = store.get_request(REQ)
+    assert stored is not None
+    assert stored.record.pcs == 10 and stored.record.weight_kg == 500.0
+    assert stored.record.destination == "Bahrain"
+    assert len(stored.unresolved_conflicts) == 2
+    assert after.state is RequestState.NEEDS_INFO
+    assert after.clarification is not None
+    assert {u.field for u in after.clarification.unresolved} == {
+        FieldName.DESTINATION,
+        FieldName.WEIGHT_KG,
+    }
+
+    correction = ExtractionResult(destination=ExtractedValue[str].stated("Dubai", evidence="Dubai"))
+    second_draft, n = restarted.draft_envelope(REQ)
+    another_store = InMemoryStore()
+    another_store.save_request(QuotationRequest.model_validate_json(stored.model_dump_json()))
+    again = ClarificationWorkflow(
+        extractor=ScriptedExtractor(correction),
+        sink=CollectingEmailSink(),
+        store=another_store,
+        clock=FixedClock(),
+    )
+    again.restore_draft(REQ, second_draft, n)
+    updated = again.handle(REQ, email("Correction: destination is Dubai", n=4), unsent_reply=True)
+    final = another_store.get_request(REQ)
+    assert final is not None
+    assert final.record.destination == "Dubai" and final.record.weight_kg == 500.0
+    assert FieldName.DESTINATION in updated.merge.changed
+    assert [c.field for c in final.unresolved_conflicts] == [FieldName.WEIGHT_KG]
+    assert updated.state is RequestState.NEEDS_INFO
+
+
+def test_negated_or_quoted_correction_does_not_settle_conflict() -> None:
+    wf, _ = workflow(
+        complete(pcs=ExtractedValue[int].not_stated()),
+        ExtractionResult(destination=ExtractedValue[str].stated("Dubai", evidence="Dubai")),
+        ExtractionResult(destination=ExtractedValue[str].stated("Dubai", evidence="Dubai")),
+    )
+    wf.handle(REQ, email("initial", n=1))
+    approve(wf)
+    wf.handle(REQ, email("Dubai", n=2))
+    approve(wf)
+    result = wf.handle(REQ, email("The destination is not Dubai", n=3))
+    stored = wf._store.get_request(REQ)
+    assert stored is not None
+    assert stored.record.destination == "Bahrain"
+    assert len(stored.unresolved_conflicts) == 1
+    assert result.state is RequestState.NEEDS_INFO
+
+
+def test_quoted_old_message_cannot_resolve_a_pending_conflict() -> None:
+    wf, _ = workflow(
+        complete(pcs=ExtractedValue[int].not_stated()),
+        ExtractionResult(destination=ExtractedValue[str].stated("Dubai", evidence="Dubai")),
+        ExtractionResult(destination=ExtractedValue[str].stated("Dubai", evidence="Dubai")),
+    )
+    wf.handle(REQ, email("initial", n=1))
+    approve(wf)
+    wf.handle(REQ, email("Dubai", n=2))
+    approve(wf)
+    result = wf.handle(REQ, email("Still checking.\nOn Tuesday wrote:\n> Dubai", n=3))
+    stored = wf._store.get_request(REQ)
+    assert stored is not None and stored.record.destination == "Bahrain"
+    assert len(stored.unresolved_conflicts) == 1
+    assert stored.unresolved_conflicts[0].new_value == "Dubai"
+    assert result.state is RequestState.NEEDS_INFO

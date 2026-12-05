@@ -333,3 +333,23 @@ def test_places_are_not_folded_like_descriptions() -> None:
     result = merge_shipment(_with(origin="Mumbai"), ExtractedFields(origin="Navi Mumbai"))
 
     assert [c.field for c in result.conflicts] == [FieldName.ORIGIN]
+
+
+def test_explicit_airport_code_preserves_original_destination() -> None:
+    existing = ShipmentRecord(
+        request_id="R",
+        source=RequestSource.EMAIL,
+        destination="London Heathrow (LHR) airport (UNITED KINGDOM)",
+    )
+    result = merge_shipment(existing, ExtractedFields(destination="LHR"))
+    assert result.record.destination == existing.destination
+    assert not result.conflicts
+
+
+def test_different_airport_code_remains_a_conflict() -> None:
+    existing = ShipmentRecord(
+        request_id="R", source=RequestSource.EMAIL, destination="London Heathrow (LHR)"
+    )
+    result = merge_shipment(existing, ExtractedFields(destination="LGW"))
+    assert result.record.destination == existing.destination
+    assert len(result.conflicts) == 1

@@ -18,6 +18,7 @@ about completeness, and none can be — the only port this class calls is
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -35,6 +36,7 @@ from translog_quote.domain.clarification import (
 )
 from translog_quote.domain.clarification.pending import PendingDraft
 from translog_quote.domain.clarification.questions import FIELD_LABELS
+from translog_quote.domain.conversation.intent import current_message
 from translog_quote.domain.email import OutboundMessage
 from translog_quote.domain.extraction import (
     ExtractionResult,
@@ -445,7 +447,113 @@ class ClarificationWorkflow:
             {"stated_fields": len(extraction.fields_by_status(FieldStatus.STATED))},
         )
         # --- everything below is deterministic --------------------------------
-        merge = merge_shipment(record, to_extracted_fields(extraction))
+        incoming = to_extracted_fields(extraction)
+        pending = list(existing.unresolved_conflicts if existing else ())
+        # Only verified sender replies reach here. A correction needs a direct
+        # quote from the customer's current text, not quoted conversation history.
+        own_text = current_message(email.body_text)
+        resolved: set[FieldName] = set()
+        corrected: set[FieldName] = set()
+        for field in FieldName:
+            item = getattr(extraction, field.value)
+            evidence = (item.evidence or "").strip()
+            value = getattr(incoming, field.value)
+            if item.status is not FieldStatus.STATED or value is None or not evidence:
+                continue
+            current = getattr(record, field.value)
+            if current is None:
+                continue
+            labels = {field.value.replace("_", " "), FIELD_LABELS[field]}
+            if field is FieldName.WEIGHT_KG:
+                labels.add("weight")
+            elif field is FieldName.DIMENSIONS_IN:
+                labels.add("dimensions")
+            label = "(?:" + "|".join(re.escape(item) for item in sorted(labels)) + ")"
+            marker = r"(?:correct(?:ion|ed)?|change|replace|instead)"
+            pattern = (
+                rf"\b{marker}\b[^\n]{{0,80}}\b{label}\b"
+                rf"|\b{label}\b[^\n]{{0,80}}\b{marker}\b"
+            )
+            explicit = any(
+                evidence.casefold() in line.casefold() and re.search(pattern, line, re.I)
+                for line in own_text.splitlines()
+            )
+            field_was_asked = bool(
+                existing
+                and state is RequestState.CLARIFICATION_SENT
+                and any(
+                    FIELD_LABELS[field].casefold() in question.casefold()
+                    for question in existing.asked_about
+                )
+            )
+            conflicted = any(c.field is field for c in pending)
+            location_question_asked = (
+                field in {FieldName.ORIGIN, FieldName.DESTINATION} and field_was_asked
+            )
+            past_date_question = (
+                field is FieldName.SHIP_DATE
+                and field_was_asked
+                and field in self._validate(record).invalid_fields
+            )
+            relevant = conflicted or location_question_asked or past_date_question
+            if not relevant:
+                continue
+            evidence_lines = [
+                line for line in own_text.splitlines() if evidence.casefold() in line.casefold()
+            ]
+            negative = r"\b(?:not|no|never|incorrect|wrong|cancel)\b"
+            if not evidence_lines or any(
+                re.search(negative, re.sub(re.escape(evidence), "", line, flags=re.I), re.I)
+                for line in evidence_lines
+            ):
+                # Do not treat a negated or quoted value as a new alternative.
+                incoming = incoming.model_copy(update={field.value: None})
+                continue
+            if not (
+                (conflicted and (explicit or field_was_asked))
+                or location_question_asked
+                or past_date_question
+            ):
+                continue
+            candidate = record.model_copy(update={field.value: value})
+            if field in self._validate(candidate).invalid_fields:
+                continue
+            if getattr(record, field.value) != value:
+                corrected.add(field)
+            record = candidate
+            if conflicted:
+                resolved.add(field)
+        pending = [c for c in pending if c.field not in resolved]
+        merge = merge_shipment(record, incoming)
+        if corrected:
+            merge = merge.model_copy(
+                update={
+                    "changed": tuple(f for f in FieldName if f in corrected or f in merge.changed),
+                    "unchanged": tuple(f for f in merge.unchanged if f not in corrected),
+                }
+            )
+        prior_message_ids = next(
+            (
+                thread.message_ids
+                for thread in self._store.all_threads()
+                if thread.request_id == request_id
+            ),
+            (),
+        )
+        new_conflicts = tuple(
+            c.model_copy(
+                update={
+                    "evidence_message_id": email.message_id,
+                    "evidence_text": getattr(extraction, c.field.value).evidence or "",
+                    "prior_message_ids": prior_message_ids,
+                }
+            )
+            for c in merge.conflicts
+        )
+        for conflict in new_conflicts:
+            if conflict not in pending:
+                pending.append(conflict)
+        merge = merge.model_copy(update={"conflicts": tuple(pending)})
 
         # A reply whose answer could not be used will not be fixed by asking
         # the same question again. The known instance: a client asked for
@@ -537,28 +645,35 @@ class ClarificationWorkflow:
             state = self._advance(
                 request_id, state, RequestState.EXTRACTED, verified_unsent_reply=unsent_reply
             )
-        self._emit(
-            request_id,
-            AuditEventType.RECORD_MERGED,
-            {"changed": [f.value for f in merge.changed], "conflicts": len(merge.conflicts)},
-        )
-        if merge.has_conflicts:
-            # Both values are kept here, structured. When the conflict question
-            # is drafted the stored record leaves the field open (see the save
-            # below), so this event is the durable evidence of what the client
-            # said before and what they said instead.
+        merge_detail = {
+            "changed": [f.value for f in merge.changed],
+            "conflicts": len(merge.conflicts),
+            "resolved_conflicts": [
+                {
+                    "field": field.value,
+                    "value": to_jsonable_python(getattr(record, field.value)),
+                    "message_id": email.message_id,
+                    "evidence": getattr(extraction, field.value).evidence,
+                }
+                for field in FieldName
+                if field in resolved
+            ],
+        }
+        self._emit(request_id, AuditEventType.RECORD_MERGED, merge_detail)
+        if new_conflicts:
+            # Keep both values in the audit as well as the durable conflict record.
             self._emit(
                 request_id,
                 AuditEventType.CONFLICT_DETECTED,
                 {
-                    "fields": [c.field.value for c in merge.conflicts],
+                    "fields": [c.field.value for c in new_conflicts],
                     "conflicts": [
                         {
                             "field": c.field.value,
                             "existing_value": to_jsonable_python(c.existing_value),
                             "incoming_value": to_jsonable_python(c.new_value),
                         }
-                        for c in merge.conflicts
+                        for c in new_conflicts
                     ],
                 },
             )
@@ -567,7 +682,11 @@ class ClarificationWorkflow:
         self._emit(
             request_id,
             AuditEventType.VALIDATED,
-            {"valid": validation.is_valid, "missing": len(validation.missing_fields)},
+            {
+                "valid": validation.is_valid and not pending,
+                "missing": len(validation.missing_fields),
+                "unresolved_conflicts": len(pending),
+            },
         )
 
         # The client said no MSDS came with a chemical shipment. It is a valid
@@ -679,37 +798,27 @@ class ClarificationWorkflow:
                     request_id, state, email, analysis, revise_unsent=unsent_reply
                 )
 
-        # A question asking the client which of two values they gave is correct
-        # leaves that field open in the stored record — the same way the location
-        # clarification clears the place it asks about. The answer then fills it
-        # (merge rule 1) instead of conflicting, round after round, with the value
-        # the client is correcting. Only the stored record is cleared: the turn's
-        # outcome still carries the value in question for display, and the draft
-        # itself is never persisted, so a restart re-derives the same conflict.
-        saved_record = merge.record
-        if clarification is not None:
-            asked_to_choose = {
-                u.field.value
-                for u in clarification.unresolved
-                if u.reason is UnresolvedReason.CONFLICT
-            }
-            # A place asked about in this same draft is cleared for the same
-            # reason: the client's airport fills it rather than conflicting with
-            # the wording we could not resolve.
-            asked_to_choose |= asked_places
-            if asked_to_choose:
-                saved_record = merge.record.model_copy(update=dict.fromkeys(asked_to_choose))
-
-        self._store.save_request(
-            QuotationRequest(
+        # The current record and the conflict evidence travel together through
+        # drafts, committed storage, and restarts. Never erase a disputed value.
+        updated = (
+            existing.model_copy(
+                update={
+                    "state": state,
+                    "record": merge.record,
+                    "unresolved_conflicts": tuple(pending),
+                    "clarification_followup_sent_at": None,
+                }
+            )
+            if existing
+            else QuotationRequest(
                 request_id=request_id,
                 state=state,
-                record=saved_record,
-                # The thread's client, fixed at first contact; never re-taken
-                # from a later message (see the sender check above).
-                client_address=existing.client_address if existing else email.from_address,
+                record=merge.record,
+                client_address=email.from_address,
+                unresolved_conflicts=tuple(pending),
             )
         )
+        self._store.save_request(updated)
         if unsent_reply and clarification is None:
             self._pending.pop(request_id, None)
 
@@ -875,14 +984,8 @@ class ClarificationWorkflow:
         ``_max_rounds``): a place answered with the same unusable wording
         escalates to manual review through the existing round cap.
 
-        It clears the unresolved field(s) on the stored record, so the client's
-        reply fills an empty field (merge rule 1 → change) instead of clashing
-        with the wording we could not use (rule 3 → conflict). The client's
-        original wording is kept in each question's ``detail`` and in the audit
-        event, never lost, and never turned into a code. The cleared record is
-        written to the working store only; it reaches the durable store at
-        approval, so a restart before approval re-derives the draft rather than
-        stranding a cleared field.
+        The original wording remains on the record and in the question while
+        the customer supplies a more specific airport.
 
         Idempotent: a second call while a draft is pending returns it without a
         second draft, transition, round or audit event.
@@ -932,9 +1035,8 @@ class ClarificationWorkflow:
         clarification = compose_clarification(request_id, UnresolvedAnalysis(unresolved=fields))
         assert clarification is not None  # unresolved is non-empty
 
-        cleared = stored.record.model_copy(update={place.field.value: None for place in unresolved})
         state = self._advance(request_id, stored.state, RequestState.NEEDS_INFO)
-        self._store.save_request(stored.model_copy(update={"state": state, "record": cleared}))
+        self._store.save_request(stored.model_copy(update={"state": state}))
 
         self._pending[request_id] = PendingDraft(
             message=clarification,
@@ -1145,7 +1247,16 @@ class ClarificationWorkflow:
                 AuditEventType.CLARIFICATION_EDITED,
                 {"by": by, "chars": len(edited), "body": edited},
             )
-        asked = tuple(_asked_item(u) for u in held.message.unresolved)
+        asked = tuple(
+            _asked_item(u)
+            for u in held.message.unresolved
+            if not edited
+            or (
+                u.reason is not UnresolvedReason.CONFLICT
+                and u.field not in {FieldName.ORIGIN, FieldName.DESTINATION}
+            )
+            or u.question in edited
+        )
         self._store.save_request(stored.model_copy(update={"state": state, "asked_about": asked}))
         return approval
 
@@ -1292,7 +1403,11 @@ class ClarificationWorkflow:
             {"notes": notes, "reason": "extraction_contract_violation", "error": error},
         )
         self._store.save_request(
-            QuotationRequest(
+            existing.model_copy(
+                update={"state": state, "record": record, "manual_review_notes": tuple(notes)}
+            )
+            if existing
+            else QuotationRequest(
                 request_id=request_id,
                 state=state,
                 record=record,

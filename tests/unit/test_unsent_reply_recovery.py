@@ -247,3 +247,39 @@ def test_invalid_reply_extraction_does_not_consume_the_draft_or_reply(
     assert reopened._durable.all_drafts() == (draft,)
     assert not reopened.message_seen(REPLY.message_id)
     assert reopened.last_poll_error == "ExtractionUnavailable"
+
+
+def test_conflicting_reply_survives_redis_restart_and_is_not_processed_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from translog_quote.domain.shipment import FieldName
+
+    redis = FakeRedis()
+    monkeypatch.setattr("translog_quote.bootstrap.build_redis_client", lambda _: redis)
+    monkeypatch.setattr(
+        "translog_quote.interface.web.live_session.worker_liveness", lambda _: "online"
+    )
+    reply = REPLY.model_copy(update={"body_text": "The total weight is 700 kg."})
+    settings = recovery_settings(reply)
+    initial = hosted_session(settings, StubSource(ENQUIRY), ScriptedExtractor(ENQUIRY_EXTRACTION))
+    initial.poll()
+    (old,) = initial._durable.all_drafts()
+    extractor = ScriptedExtractor(
+        ExtractionResult(weight_kg=ExtractedValue[float].stated(700.0, evidence="700 kg"))
+    )
+    first = hosted_session(settings, StubSource(reply), extractor)
+    first.poll()
+    (saved,) = first._durable.all_drafts()
+    assert saved.request.record.weight_kg == old.request.record.weight_kg == 500.0
+    assert saved.thread is not None and saved.thread.message_ids.count(reply.message_id) == 1
+    assert len(saved.request.unresolved_conflicts) == 1
+    conflict = saved.request.unresolved_conflicts[0]
+    assert conflict.field is FieldName.WEIGHT_KG
+    assert (conflict.existing_value, conflict.new_value) == (500.0, 700.0)
+    assert conflict.evidence_message_id == reply.message_id and conflict.evidence_text == "700 kg"
+    assert conflict.prior_message_ids == (ENQUIRY.message_id,)
+    second = hosted_session(settings, StubSource(reply), ScriptedExtractor())
+    second.poll()
+    assert second._durable.all_drafts() == (saved,)
+    assert second.requests[saved.request.request_id].state is RequestState.NEEDS_INFO
+    assert extractor.calls == [reply.body_text]

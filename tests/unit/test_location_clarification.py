@@ -460,7 +460,9 @@ def test_a_requeued_job_clears_a_stale_rate_failure(
 
 
 def _reply(destination: str) -> ExtractionResult:
-    return ExtractionResult(destination=ExtractedValue[str].stated(destination))
+    return ExtractionResult(
+        destination=ExtractedValue[str].stated(destination, evidence=destination)
+    )
 
 
 def test_a_reply_before_approval_is_held(
@@ -484,7 +486,7 @@ def test_a_reply_before_approval_is_held(
 
     held = _held(session)
     assert held.state is RequestState.NEEDS_INFO  # not advanced by the held reply
-    assert held.record.destination is None  # still cleared; the reply was not merged
+    assert held.record.destination == "Dubai, UAE"  # original retained; the reply was not merged
     assert spy.enqueued == []
 
 
@@ -494,7 +496,9 @@ def test_a_reply_replaces_the_place_and_enqueues(
     spy = QueueSpy()
     _install_queue(monkeypatch, spy)
     enquiry = _email("<enq@x>", "Delhi to Dubai", 0)
-    reply = _email("<rep@x>", "Re: Delhi to Dubai", 5, in_reply_to="<enq@x>")
+    reply = _email("<rep@x>", "Re: Delhi to Dubai", 5, in_reply_to="<enq@x>").model_copy(
+        update={"body_text": "Dubai (DXB)"}
+    )
     sink = CollectingEmailSink()
     session = _session(
         browser,
@@ -510,7 +514,7 @@ def test_a_reply_replaces_the_place_and_enqueues(
     assert sink.sent == []  # nothing before approval
     session.approve_clarification(by=APPROVER, request_id=held.request_id)
     assert len(sink.sent) == 1  # the clarification went out on approval
-    session.poll()  # the reply merges into the cleared field
+    session.poll()  # the evidenced reply refines the original location
 
     request = session.requests[held.request_id]
     assert request.record.destination == "Dubai (DXB)"  # a change, not a conflict
@@ -529,7 +533,9 @@ def test_the_reply_context_for_a_place_is_the_question_not_the_old_wording(
     handed the request to a person. A place's context is the question asked."""
     _install_queue(monkeypatch, QueueSpy())
     enquiry = _email("<enq@x>", "Delhi to Dubai", 0)
-    reply = _email("<rep@x>", "Re: Delhi to Dubai", 5, in_reply_to="<enq@x>")
+    reply = _email("<rep@x>", "Re: Delhi to Dubai", 5, in_reply_to="<enq@x>").model_copy(
+        update={"body_text": "DXB"}
+    )
     extractor = _ScriptedExtractor(_complete("Delhi, India", "Dubai, UAE"), _reply("DXB"))
     session = _session(
         browser,
@@ -638,7 +644,7 @@ def test_a_missing_field_and_an_unresolvable_place_are_asked_in_one_draft(
 ) -> None:
     """Live 2026-10-20: "3 pallets ... 1.8 CBM, Mumbai to Dubai" asked for the
     dimensions, and only after the client answered, for the Dubai airport. The
-    place is now asked in the first draft, and cleared so the answer fills it."""
+    place is now asked in the first draft while its original wording is preserved."""
     spy = QueueSpy()
     _install_queue(monkeypatch, spy)
     audit = _RecordingAudit()
@@ -660,7 +666,7 @@ def test_a_missing_field_and_an_unresolvable_place_are_asked_in_one_draft(
     assert "Dubai, UAE" in asked[FieldName.DESTINATION].detail
     saved = session._working.get_request(held.request_id)  # noqa: SLF001
     assert saved is not None
-    assert saved.record.destination is None, "cleared, so the client's airport fills it"
+    assert saved.record.destination == "Dubai, UAE", "the stated destination remains available"
     assert saved.record.origin == "Mumbai, India", "a resolvable place is left alone"
     assert audit.events.count(AuditEventType.LOCATION_UNRESOLVED) == 1
     assert audit.events.count(AuditEventType.CLARIFICATION_DRAFTED) == 1
@@ -674,9 +680,11 @@ def test_one_reply_answering_both_goes_straight_to_the_search(
     _install_queue(monkeypatch, spy)
     audit = _RecordingAudit()
     enquiry = _email("<enq@x>", "Mumbai to Dubai", 0)
-    reply = _email("<rep@x>", "Re: Mumbai to Dubai", 5, in_reply_to="<enq@x>")
+    reply = _email("<rep@x>", "Re: Mumbai to Dubai", 5, in_reply_to="<enq@x>").model_copy(
+        update={"body_text": "Dubai (DXB), dimensions as requested"}
+    )
     answer = ExtractionResult(
-        destination=ExtractedValue[str].stated("Dubai (DXB)"),
+        destination=ExtractedValue[str].stated("Dubai (DXB)", evidence="Dubai (DXB)"),
         dimensions_in=ExtractedValue[CargoDimensions].stated(DIMS),
     )
     sink = CollectingEmailSink()
