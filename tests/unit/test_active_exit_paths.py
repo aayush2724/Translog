@@ -674,15 +674,14 @@ def test_restored_manual_review_checks_again_only_when_mailbox_changes(
         )
     session.poll()
     session.poll()
-    assert mailbox.checks == (0 if past else 1)
+    assert mailbox.checks == 1
     mailbox.mailbox_revision = "2"
     session.poll()
     session.poll()
-    assert mailbox.checks == (0 if past else 2)
+    assert mailbox.checks == 2
     assert durable.get_request(MR).state is RequestState.MANUAL_REVIEW
     assert _events(session, MR).count(AuditEventType.MANUAL_REPLY_DETECTED) == 0
-    if not past:
-        assert any("named review" in n for n in session.requests[MR].manual_review_notes)
+    assert any("named review" in n for n in session.requests[MR].manual_review_notes)
     assert not sink.sent
 
 

@@ -175,6 +175,7 @@ def build_gmail_email_source(
     return GmailEmailSource(
         transport,
         mailbox_address=address,
+        employee_review_addresses=gmail.employee_review_addresses,
         query=query,
         max_results=gmail.max_results if max_results is None else max_results,
         overlap_seconds=overlap_seconds,

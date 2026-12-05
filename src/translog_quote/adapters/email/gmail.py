@@ -710,6 +710,7 @@ class GmailEmailSource:
         transport: GmailTransport,
         *,
         mailbox_address: str,
+        employee_review_addresses: Mapping[str, str] | None = None,
         query: str = "in:inbox",
         max_results: int = 1,
         overlap_seconds: float = 0.0,
@@ -727,6 +728,11 @@ class GmailEmailSource:
             )
         self._transport = transport
         self._mailbox_address = mailbox_address
+        self._employee_review_addresses = {
+            address.strip().casefold(): signer.strip().casefold()
+            for address, signer in (employee_review_addresses or {}).items()
+            if address.strip() and signer.strip()
+        }
         self._query = query
         self._max_results = max_results
         self._overlap_seconds = max(0.0, overlap_seconds)
@@ -902,6 +908,104 @@ class GmailEmailSource:
             return _extract_body_text(full["payload"])
         except ContractViolation:
             return ""  # Confirmed sent mail, e.g. an attachment without a text part.
+
+    def review_conversation(
+        self,
+        thread_id: str,
+        *,
+        original: str,
+        client: str,
+        request_id: str,
+        threads: tuple[Thread, ...],
+    ) -> str | None:
+        from translog_quote.domain.conversation.employee_response import review_response
+
+        if not _GMAIL_ID.fullmatch(thread_id):
+            return None
+        try:
+            data = self._transport.get_json(f"threads/{thread_id}", {"format": "full"})
+        except _NotFound:
+            return None
+        messages = []
+        for msg in data.get("messages", []):
+            stamp = msg.get("internalDate", "")
+            if isinstance(stamp, str) and stamp.isdecimal():
+                messages.append((int(stamp), msg, _header_map(msg.get("payload", {}))))
+        anchors = [
+            stamp
+            for stamp, msg, headers in messages
+            if headers.get("message-id") == original
+            and "SENT" not in msg.get("labelIds", [])
+            and parseaddr(headers.get("from", ""))[1].casefold() == client.casefold()
+        ]
+        if len(anchors) != 1:
+            return None
+        conversation: list[tuple[bool, str]] = []
+        policy = HeaderChainCorrelation()
+        scoped = threads
+        for stamp, msg, headers in sorted(messages, key=lambda entry: entry[0]):
+            labels = msg.get("labelIds", [])
+            if (
+                stamp <= anchors[0]
+                or "DRAFT" in labels
+                or "x-translog-request-id" in headers
+                or self._sent_by_us(msg.get("id", ""))
+            ):
+                continue
+            sender = parseaddr(headers.get("from", ""))[1].casefold()
+            recipients = {
+                a.casefold()
+                for _, a in getaddresses([headers.get("to", ""), headers.get("cc", "")])
+            }
+            employee = "SENT" in labels or self._verified_employee_inbox(sender, headers, labels)
+            if (employee and client.casefold() not in recipients) or (
+                not employee and sender != client.casefold()
+            ):
+                continue
+            if (
+                policy.correlate_headers(
+                    headers.get("in-reply-to"), tuple(headers.get("references", "").split()), scoped
+                )
+                != request_id
+            ):
+                continue
+            mid = headers.get("message-id")
+            if mid and not any(mid in t.message_ids for t in scoped):
+                scoped = tuple(
+                    t.model_copy(update={"message_ids": (*t.message_ids, mid)})
+                    if t.request_id == request_id
+                    else t
+                    for t in scoped
+                )
+            try:
+                body = _extract_body_text(msg["payload"])
+            except ContractViolation:
+                body = ""
+            conversation.append((employee, body))
+        return review_response(conversation)
+
+    def _verified_employee_inbox(
+        self, sender: str, headers: dict[str, str], labels: list[str]
+    ) -> bool:
+        if "INBOX" not in labels or sender not in self._employee_review_addresses:
+            return False
+        authentication = headers.get("authentication-results", "")
+        if not authentication.casefold().startswith("mx.google.com;"):
+            return False
+        domain = re.escape(sender.rpartition("@")[2])
+        signer = re.escape(self._employee_review_addresses[sender])
+        return bool(
+            re.search(
+                rf"\bdmarc=pass\b[^;]*\bheader\.from={domain}(?:[;\s]|$)",
+                authentication,
+                re.I,
+            )
+            or re.search(
+                rf"\bdkim=pass\b[^;]*\bheader\.i=[^@;\s]*@{signer}(?:[;\s]|$)",
+                authentication,
+                re.I,
+            )
+        )
 
     def fetch_new(self, *, since: datetime | None = None) -> tuple[RawEmail, ...]:
         """Inbound client messages to consider.
@@ -1170,9 +1274,10 @@ class GmailEmailSource:
     def _record_skip(self, gmail_id: str, reason: str, *, remember: bool = False) -> None:
         self.last_skips[reason] = self.last_skips.get(reason, 0) + 1
         if remember and reason in {"internal", "outbound", "sent_by_us"}:
-            if gmail_id not in self._skipped_by_gmail_id and len(
-                self._skipped_by_gmail_id
-            ) >= MAX_TERMINAL_SKIP_RECORDS:
+            if (
+                gmail_id not in self._skipped_by_gmail_id
+                and len(self._skipped_by_gmail_id) >= MAX_TERMINAL_SKIP_RECORDS
+            ):
                 self.last_checkpoint_unsafe = True
                 self.last_scan_incomplete = True
                 self.last_skips["terminal_skip_capacity"] = (

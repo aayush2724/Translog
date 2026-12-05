@@ -884,17 +884,101 @@ def test_manual_sent_reply_requires_client_parent_and_later_arrival(
                         labels=labels, internal_date=stamp, payload={"headers": headers(**reply)}
                     ),
                 ]
+            },
+        }
+    )
+    assert source.find_sent_reply_in_thread(
+        "t",
+        1.0,
+        original=parent,
+        client="client@example.com",
+        request_id="R",
+        threads=(Thread(request_id="R", message_ids=(parent,)),),
+    ) == ("500 kg general cargo, BOM to JFK, 2 pcs." if expected else None)
+
+
+@pytest.mark.parametrize(
+    ("labels", "sender", "authentication", "expected"),
+    [
+        (["SENT"], MAILBOX, "", True),
+        (
+            ["INBOX"],
+            "desk@example.com",
+            "mx.google.com; dkim=pass header.i=@verified.example header.s=desk",
+            True,
+        ),
+        (
+            ["INBOX"],
+            "desk@example.com",
+            "mx.google.com; dkim=pass header.i=@spoof.example header.s=desk",
+            False,
+        ),
+        (["INBOX"], "desk@example.com", "mx.google.com; dmarc=pass header.from=example.com", True),
+        (["INBOX"], "desk@example.com", "mx.google.com; dmarc=fail header.from=example.com", False),
+        (
+            ["INBOX"],
+            "other@example.com",
+            "mx.google.com; dmarc=pass header.from=example.com",
+            False,
+        ),
+    ],
+)
+def test_full_conversation_reviews_only_linked_employee_quotes(
+    labels: list[str], sender: str, authentication: str, expected: bool
+) -> None:
+    from translog_quote.domain.conversation import Thread
+
+    parent = "<enquiry-1@mail.example.com>"
+    quote = message(
+        labels=labels,
+        internal_date="2000",
+        payload={
+            "mimeType": "text/plain",
+            "body": {"data": b64("Please find rates below: USD 2.35 per kg.")},
+            "headers": headers(
+                **{
+                    "From": sender,
+                    "To": "client@example.com",
+                    "In-Reply-To": parent,
+                    "Message-ID": "<quote>",
+                    "Authentication-Results": authentication,
+                }
+            ),
+        },
+    )
+    accept = message(
+        internal_date="3000",
+        payload={
+            "mimeType": "text/plain",
+            "body": {"data": b64("We have approved your quotation.")},
+            "headers": headers(**{"In-Reply-To": "<quote>", "Message-ID": "<accept>"}),
+        },
+    )
+    transport = FakeTransport(
+        {
+            "threads/t": {
+                "messages": [
+                    message(internal_date="1000"),
+                    quote,
+                    accept,
+                ]
             }
         }
     )
-    assert (
-        source.find_sent_reply_in_thread(
-            "t",
-            1.0,
-            original=parent,
-            client="client@example.com",
-            request_id="R",
-            threads=(Thread(request_id="R", message_ids=(parent,)),),
-        )
-        == ("500 kg general cargo, BOM to JFK, 2 pcs." if expected else None)
+    source = GmailEmailSource(
+        transport,
+        mailbox_address=MAILBOX,
+        employee_review_addresses={"desk@example.com": "verified.example"},
     )
+    note = source.review_conversation(
+        "t",
+        original=parent,
+        client="client@example.com",
+        request_id="R",
+        threads=(Thread(request_id="R", message_ids=(parent,)),),
+    )
+    if expected:
+        assert note is not None and "accept pricing" in note
+    else:
+        assert note is None
+    assert transport.calls == [("threads/t", {"format": "full"})]
