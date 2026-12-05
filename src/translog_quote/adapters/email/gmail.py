@@ -1311,6 +1311,45 @@ class GmailEmailSource:
             self._record_skip(gmail_id, "internal", remember=skip_seen)
             return True
         thread_id = full.get("threadId")
+        if (
+            skip_seen
+            and isinstance(thread_id, str)
+            and _GMAIL_ID.fullmatch(thread_id)
+            and self._seen is not None
+            and (raw.in_reply_to or raw.references)
+            and not any(self._seen(mid) for mid in (raw.in_reply_to, *raw.references) if mid)
+        ):
+            if self._get_budget is not None and self.last_gets + 1 >= self._get_budget:
+                # Leave the reply for the next poll, which can read both its
+                # body and conversation metadata inside the configured budget.
+                self.last_checkpoint_unsafe = True
+                self.last_scan_incomplete = True
+                self.last_budget_exhausted = True
+                return True
+            # A reply can point at an employee Sent message which intake never
+            # recorded. The same mailbox's complete header chain supplies
+            # earlier known anchors without matching by subject or sender.
+            self.last_gets += 1
+            try:
+                conversation = self._transport.get_json(
+                    f"threads/{thread_id}", {"format": "metadata"}
+                )
+            except _NotFound:
+                conversation = {}
+            anchors: list[str] = []
+            for message in conversation.get("messages", []):
+                stamp = message.get("internalDate", "")
+                if not isinstance(stamp, str) or not stamp.isdecimal():
+                    continue
+                if internal_ms is None or int(stamp) >= int(internal_ms):
+                    continue
+                headers = _header_map(message.get("payload", {}))
+                candidates = [headers.get("message-id", "")]
+                if self._is_own_outbound(message):
+                    candidates.extend(headers.get("in-reply-to", "").split())
+                    candidates.extend(headers.get("references", "").split())
+                anchors.extend(mid for mid in candidates if mid and self._seen(mid))
+            raw = raw.model_copy(update={"conversation_message_ids": tuple(anchors)})
         previous = self._metadata.get(raw.message_id)
         if (
             previous is None

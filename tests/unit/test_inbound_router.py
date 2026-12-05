@@ -355,7 +355,7 @@ def test_a_refusal_explains_itself() -> None:
     assert "person" in routed.reason
 
 
-def test_a_reply_to_an_unknown_parent_becomes_its_own_request_not_a_merge() -> None:
+def test_a_reply_to_an_unknown_parent_requires_intent_review() -> None:
     router, _, store = build(ENQUIRY_EXTRACTION, ENQUIRY_EXTRACTION)
     router.route(enquiry())
 
@@ -363,7 +363,12 @@ def test_a_reply_to_an_unknown_parent_becomes_its_own_request_not_a_merge() -> N
     routed = router.route(orphan)
 
     assert routed.is_reply is False
-    assert routed.request_id == f"R-{orphan.message_id}"
+    assert routed.request_id is not None
+    assert routed.needs_manual_review
+    held = store.get_request(routed.request_id)
+    assert held is not None and held.state.value == "manual_review"
+    assert held.record.weight_kg == 500.0
+    assert router.already_processed(orphan.message_id)
     # The original enquiry's record was not touched.
     original = store.get_request(f"R-{ENQUIRY_ID}")
     assert original is not None

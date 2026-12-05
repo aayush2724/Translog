@@ -34,7 +34,9 @@ from typing import Any
 
 from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.conversation import Thread
+from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
 from translog_quote.domain.workflow import QuotationRequest
+from translog_quote.errors import IllegalTransition
 from translog_quote.observability import get_logger
 
 _log = get_logger("adapters.store.redis")
@@ -59,6 +61,7 @@ class RedisStore:
     def __init__(self, client: Any, *, account_id: str | None = None) -> None:
         self._client = client
         account = account_id or "default"
+        self._audit_key = f"{STORE_NAMESPACE}:{account}:audit"
         self._delivery_key = f"{STORE_NAMESPACE}:{account}:delivery-intents"
         self._drafts_key = f"{STORE_NAMESPACE}:{account}:clarification-drafts"
         self._claims_key = f"{STORE_NAMESPACE}:{account}:clarification-claims"
@@ -131,6 +134,116 @@ class RedisStore:
         self._requests[request.request_id] = request
         if thread is not None:
             self._threads[thread.request_id] = thread
+
+    def all_reconciliations(self) -> dict[str, Reconciliation]:
+        return {
+            _text(k): Reconciliation.model_validate_json(_text(v))
+            for k, v in self._client.hgetall(self._requests_key + ":reviews").items()
+        }
+
+    def all_reconciliation_history(self) -> dict[str, Any]:
+        return {
+            _text(k): json.loads(_text(v))
+            for k, v in self._client.hgetall(self._requests_key + ":review-history").items()
+        }
+
+    def reconciliation_snapshot(self, request_id: str) -> dict[str, Any]:
+        return {
+            name: json.loads(_text(raw)) if raw else None
+            for name, raw in (
+                ("request", self._client.hget(self._requests_key, request_id)),
+                ("thread", self._client.hget(self._threads_key, request_id)),
+                ("draft", self._client.hget(self._drafts_key, request_id)),
+            )
+        }
+
+    def reconcile_request(
+        self, request_id: str, expected: str, decision: Reconciliation, event: str
+    ) -> tuple[QuotationRequest, Thread | None]:
+        from translog_quote.domain.workflow import RequestState
+
+        snapshot = self.reconciliation_snapshot(request_id)
+        if review_revision(snapshot) != expected:
+            raise IllegalTransition("The request changed after review")
+        if snapshot["draft"]:
+            draft = DraftSnapshot.model_validate(snapshot["draft"])
+            committed = snapshot["request"] or {}
+            committed_ids = (snapshot["thread"] or {}).get("message_ids", [])
+            state = committed.get("state")
+            if state != draft.previous_state or tuple(committed_ids) != draft.previous_message_ids:
+                raise IllegalTransition("Stale draft cannot replace a committed request")
+        raw = snapshot["draft"]["request"] if snapshot["draft"] else snapshot["request"]
+        if raw is None:
+            raise IllegalTransition("There is no stored request to reconcile")
+        original = QuotationRequest.model_validate(raw)
+        if original.state not in {RequestState.NEEDS_INFO, RequestState.MANUAL_REVIEW}:
+            raise IllegalTransition("Only held, unpriced requests may be reconciled")
+        thread_raw = snapshot["draft"]["thread"] if snapshot["draft"] else snapshot["thread"]
+        thread = Thread.model_validate(thread_raw) if thread_raw else None
+        updated = original.model_copy(
+            update={
+                "state": RequestState.RESOLVED,
+                "resolved_by": decision.by,
+                "resolved_at": decision.at,
+                "settled_at": decision.at,
+                "resolution_note": decision.note,
+                "final_reply_text": decision.employee_response or original.final_reply_text,
+            }
+        )
+        # WATCH prevents a reviewed draft, request, thread or claim changing
+        # between the comparison and the atomic archive/decision/audit commit.
+        from redis.exceptions import WatchError
+
+        pipe = self._client.pipeline()
+        keys = [
+            self._requests_key,
+            self._threads_key,
+            self._drafts_key,
+            self._claims_key,
+            self._requests_key + ":reviews",
+            self._requests_key + ":review-history",
+            self._audit_key,
+        ]
+        try:
+            pipe.watch(*keys)
+            for key in keys:
+                expected_type = "list" if key == self._audit_key else "hash"
+                if _text(pipe.type(key)) not in {"none", expected_type}:
+                    raise IllegalTransition("Unexpected Redis collection type")
+            current = {
+                name: json.loads(_text(value)) if value else None
+                for name, value in (
+                    ("request", pipe.hget(keys[0], request_id)),
+                    ("thread", pipe.hget(keys[1], request_id)),
+                    ("draft", pipe.hget(keys[2], request_id)),
+                )
+            }
+            if review_revision(current) != expected or pipe.hget(keys[3], request_id):
+                raise IllegalTransition("The reviewed record changed or delivery is claimed")
+            if pipe.hget(keys[4], request_id) or pipe.hget(keys[5], request_id):
+                raise IllegalTransition("This request already has a review decision")
+            pipe.multi()
+            pipe.hset(
+                self._requests_key + ":review-history",
+                request_id,
+                json.dumps(snapshot, sort_keys=True),
+            )
+            pipe.hset(keys[4], request_id, decision.model_dump_json())
+            pipe.hset(keys[0], request_id, updated.model_dump_json())
+            if thread is not None:
+                pipe.hset(keys[1], request_id, thread.model_dump_json())
+            if snapshot["draft"]:
+                pipe.hdel(keys[2], request_id)  # exact draft retained in review-history
+            pipe.rpush(self._audit_key, event)
+            pipe.execute()
+        except WatchError as exc:
+            raise IllegalTransition("Concurrent state change; review the request again") from exc
+        finally:
+            pipe.reset()
+        self._requests[request_id] = updated
+        if thread is not None:
+            self._threads[request_id] = thread
+        return updated, thread
 
     def claim_delivery(self, intent: str, evidence: str) -> str | None:
         if self._client.hsetnx(self._delivery_key, intent, evidence):

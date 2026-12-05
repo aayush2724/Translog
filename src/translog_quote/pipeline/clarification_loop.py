@@ -236,6 +236,68 @@ class ClarificationWorkflow:
 
     # ------------------------------------------------------------------ api --
 
+    def hold_for_intent_review(self, request_id: str, email: RawEmail) -> TurnOutcome:
+        """Preserve stated facts for review without establishing quotation intent."""
+        self._emit(request_id, AuditEventType.EMAIL_RECEIVED, {"message_id": email.message_id})
+        record = self._blank(request_id)
+        unreadable = False
+        try:
+            subject = None if (email.in_reply_to or email.references) else email.subject
+            empty = self._extractor.extract_shipment(email.body_text, subject=subject)
+        except ContractViolation:
+            unreadable = True
+            empty = ExtractionResult()
+        except (TransientFailure, PermanentFailure) as exc:
+            raise ExtractionUnavailable(
+                str(exc), permanent=isinstance(exc, PermanentFailure)
+            ) from exc
+        if (
+            not unreadable
+            and not empty.fields_by_status(FieldStatus.STATED)
+            and not empty.fields_by_status(FieldStatus.INVALID)
+        ):
+            return self._not_an_enquiry(request_id, record, empty)
+        self._emit(
+            request_id,
+            AuditEventType.EXTRACTION_CALLED,
+            {
+                "stated_fields": len(empty.fields_by_status(FieldStatus.STATED)),
+                "intent_review": True,
+            },
+        )
+        record = merge_shipment(record, to_extracted_fields(empty)).record
+        note = "Quotation intent or original conversation requires review; no shipment inferred."
+        state = self._advance(request_id, RequestState.RECEIVED, RequestState.MANUAL_REVIEW)
+        self._store.save_request(
+            QuotationRequest(
+                request_id=request_id,
+                state=state,
+                record=record,
+                client_address=email.from_address,
+                manual_review_notes=(note,),
+            )
+        )
+        self._emit(
+            request_id,
+            AuditEventType.MANUAL_REVIEW_ESCALATED,
+            {"notes": [note], "reason": "quotation_intent_uncertain"},
+        )
+        merge = merge_shipment(record, to_extracted_fields(empty))
+        validation = self._validate(record)
+        analysis = identify_unresolved(validation, empty, merge.conflicts)
+        return TurnOutcome(
+            request_id=request_id,
+            state=state,
+            record=record,
+            extraction=empty,
+            merge=merge,
+            validation=validation,
+            analysis=analysis,
+            clarification=None,
+            round_number=0,
+            escalation_notes=(note,),
+        )
+
     def handle(
         self, request_id: str, email: RawEmail, *, unsent_reply: bool = False
     ) -> TurnOutcome:

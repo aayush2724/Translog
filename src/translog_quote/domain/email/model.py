@@ -86,6 +86,12 @@ class RawEmail(BaseModel):
     received_at: datetime
     in_reply_to: str | None = None
     references: tuple[str, ...] = ()
+    conversation_message_ids: tuple[str, ...] = ()
+    """Earlier message IDs corroborated by the provider's conversation.
+
+    Used only when RFC headers cannot locate an existing request. Multiple
+    request owners remain ambiguous and sender identity is still checked.
+    """
 
 
 class OutboundMessage(BaseModel):

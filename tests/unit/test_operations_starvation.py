@@ -63,11 +63,20 @@ def _backlog_transport() -> PagingTransport:
     """Three old drafts and one newer first-contact message, listed newest-first
     the way Gmail returns them (reversed to oldest-first, the drafts lead)."""
     bodies = {
-        "messages/d1": dated("d1", "Mon, 24 Aug 2026 09:00:00 +0000", "<d1@x>", subject="Draft 1"),
-        "messages/d2": dated("d2", "Tue, 25 Aug 2026 09:00:00 +0000", "<d2@x>", subject="Draft 2"),
-        "messages/d3": dated("d3", "Wed, 26 Aug 2026 09:00:00 +0000", "<d3@x>", subject="Draft 3"),
+        "messages/d1": dated(
+            "d1", "Mon, 24 Aug 2026 09:00:00 +0000", "<d1@x>", subject="Rate required - Draft 1"
+        ),
+        "messages/d2": dated(
+            "d2", "Tue, 25 Aug 2026 09:00:00 +0000", "<d2@x>", subject="Rate required - Draft 2"
+        ),
+        "messages/d3": dated(
+            "d3", "Wed, 26 Aug 2026 09:00:00 +0000", "<d3@x>", subject="Rate required - Draft 3"
+        ),
         "messages/new": dated(
-            "new", "Thu, 27 Aug 2026 09:00:00 +0000", "<new@x>", subject="Newer enquiry"
+            "new",
+            "Thu, 27 Aug 2026 09:00:00 +0000",
+            "<new@x>",
+            subject="Rate required - Newer enquiry",
         ),
     }
     return PagingTransport([(["new", "d3", "d2", "d1"], None)], bodies)
@@ -314,10 +323,16 @@ def test_a_minus_zero_date_header_does_not_freeze_the_mailbox(tmp_path: object) 
     routed, on every poll, so the account never moved again."""
     bodies = {
         "messages/zoneless": dated(
-            "zoneless", "Mon, 24 Aug 2026 09:00:00 -0000", "<zoneless@x>", subject="Enquiry A"
+            "zoneless",
+            "Mon, 24 Aug 2026 09:00:00 -0000",
+            "<zoneless@x>",
+            subject="Rate required - Enquiry A",
         ),
         "messages/normal": dated(
-            "normal", "Tue, 25 Aug 2026 09:00:00 +0000", "<normal@x>", subject="Enquiry B"
+            "normal",
+            "Tue, 25 Aug 2026 09:00:00 +0000",
+            "<normal@x>",
+            subject="Rate required - Enquiry B",
         ),
     }
     transport = PagingTransport([(["normal", "zoneless"], None)], bodies)

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from translog_quote.config import Settings
+    from translog_quote.domain.conversation.reconciliation import Reconciliation
     from translog_quote.interface.jobs.automation import AutomationStatus
     from translog_quote.interface.web.live_session import LiveRequest
     from translog_quote.pipeline.audit import AuditEvent
@@ -449,6 +450,13 @@ class MultiAccountSession:
         # Routed to the owning session, so the request's own account mailbox and
         # thread are used — never another account's.
         self._owner(request_id).send_manual_email(request_id, by=by, subject=subject, body=body)
+
+    def reconcile_request(
+        self, request_id: str, *, expected_revision: str, decision: Reconciliation
+    ) -> None:
+        self._owner(request_id).reconcile_request(
+            request_id, expected_revision=expected_revision, decision=decision
+        )
 
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
         return self._owner(request_id).resolve_manual_review(request_id, by=by, note=note)

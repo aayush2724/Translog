@@ -121,6 +121,7 @@ def _request(
     request_id: str, state: RequestState, origin: str, destination: str, enquiry: bool = True
 ) -> Any:
     return SimpleNamespace(
+        reconciliation=None,
         is_settled=state in _SETTLED,
         history=False,
         request_id=request_id,
