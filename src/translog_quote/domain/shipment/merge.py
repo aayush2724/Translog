@@ -32,10 +32,13 @@ bury the two or three fields that actually changed.
 from __future__ import annotations
 
 import re
+from datetime import date
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from translog_quote.domain.shipment.model import (
+    CargoDimensions,
+    DeliveryType,
     ExtractedFields,
     FieldName,
     RequestSource,
@@ -101,6 +104,22 @@ def _restated(existing: str, incoming: str) -> str | None:
     return None
 
 
+def _same_explicit_airport(existing: str, incoming: str) -> bool:
+    """Match a standalone IATA code against the same explicitly parenthesized code."""
+
+    def code_and_label(value: str) -> tuple[str, bool] | None:
+        value = value.strip()
+        if re.fullmatch(r"[A-Z]{3}", value):
+            return value, False
+        codes = re.findall(r"\(([A-Z]{3})\)", value)
+        if len(codes) == 1:
+            return codes[0], True
+        return None
+
+    left, right = code_and_label(existing), code_and_label(incoming)
+    return bool(left and right and left[0] == right[0] and left[1] != right[1])
+
+
 def _same_value(existing: object, incoming: object) -> bool:
     """Equal, treating free text case- and whitespace-insensitively.
 
@@ -127,6 +146,26 @@ class FieldConflict(BaseModel):
     field: FieldName
     existing_value: FieldValue
     new_value: FieldValue
+    evidence_message_id: str = ""
+    evidence_text: str = ""
+    prior_message_ids: tuple[str, ...] = ()
+
+    @model_validator(mode="before")
+    @classmethod
+    def restore_typed_values(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        restored = dict(data)
+        field = restored.get("field")
+        for key in ("existing_value", "new_value"):
+            value = restored.get(key)
+            if field == FieldName.DIMENSIONS_IN and isinstance(value, dict):
+                restored[key] = CargoDimensions.model_validate(value)
+            elif field == FieldName.SHIP_DATE and isinstance(value, str):
+                restored[key] = date.fromisoformat(value)
+            elif field == FieldName.DELIVERY_TYPE and isinstance(value, str):
+                restored[key] = DeliveryType(value)
+        return restored
 
 
 class MergeResult(BaseModel):
@@ -172,7 +211,12 @@ def merge_shipment(existing: ShipmentRecord, incoming: ExtractedFields) -> Merge
         if existing_value is None:
             updates[field.value] = new_value
             changed.append(field)
-        elif _same_value(existing_value, new_value):
+        elif _same_value(existing_value, new_value) or (
+            field in {FieldName.ORIGIN, FieldName.DESTINATION}
+            and isinstance(existing_value, str)
+            and isinstance(new_value, str)
+            and _same_explicit_airport(existing_value, new_value)
+        ):
             unchanged.append(field)
         elif (
             field in _DESCRIPTIVE_FIELDS

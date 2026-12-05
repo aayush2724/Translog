@@ -10,10 +10,18 @@ from __future__ import annotations
 from datetime import datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    TypeAdapter,
+    model_serializer,
+    model_validator,
+)
 
 from translog_quote.domain.rates.preference import RatePreference
-from translog_quote.domain.shipment import ShipmentRecord
+from translog_quote.domain.shipment import FieldConflict, ShipmentRecord
 
 
 class RequestState(StrEnum):
@@ -145,6 +153,14 @@ TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
 }
 
 
+# The previous production release rejects unknown request keys. Store the
+# conflict envelope in its existing review-notes field, including when a
+# request is nested in a draft. The rollback release must run in read-only
+# maintenance: it can read the envelope but cannot apply its workflow rules.
+_CONFLICT_NOTE_PREFIX = "Shipment conflict hold (v1): "
+_CONFLICTS = TypeAdapter(tuple[FieldConflict, ...])
+
+
 class QuotationRequest(BaseModel):
     """One request travelling through the workflow."""
 
@@ -154,6 +170,7 @@ class QuotationRequest(BaseModel):
     state: RequestState
     record: ShipmentRecord
     client_address: str
+    unresolved_conflicts: tuple[FieldConflict, ...] = ()
 
     operator_goods_type: str | None = None
     """An operator's chosen WebCargo Goods Type label, persisted so a restart
@@ -237,3 +254,44 @@ class QuotationRequest(BaseModel):
     reads this to decide workflow — it is display evidence only. ``None`` for a
     request written before this field existed, which the dashboard treats as
     settled long ago (hidden). Set once, never reset."""
+
+    @model_serializer(mode="wrap")
+    def _serialize_request(
+        self, serialize: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> dict[str, object]:
+        data: dict[str, object] = serialize(self)
+        if info.mode == "json":
+            data.pop("unresolved_conflicts", None)
+            if self.unresolved_conflicts:
+                payload = _CONFLICTS.dump_json(self.unresolved_conflicts).decode()
+                data["manual_review_notes"] = [
+                    *self.manual_review_notes,
+                    _CONFLICT_NOTE_PREFIX + payload,
+                ]
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def _restore_conflicts(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        notes = data.get("manual_review_notes")
+        if not isinstance(notes, (list, tuple)):
+            return data
+        envelopes = [
+            note
+            for note in notes
+            if isinstance(note, str) and note.startswith(_CONFLICT_NOTE_PREFIX)
+        ]
+        if not envelopes:
+            return data
+        if len(envelopes) != 1 or "unresolved_conflicts" in data:
+            raise ValueError("Conflicting persisted shipment conflict envelopes")
+        conflicts = _CONFLICTS.validate_json(envelopes[0][len(_CONFLICT_NOTE_PREFIX) :])
+        if not conflicts:
+            raise ValueError("Empty persisted shipment conflict envelope")
+        return {
+            **data,
+            "manual_review_notes": tuple(note for note in notes if note != envelopes[0]),
+            "unresolved_conflicts": conflicts,
+        }

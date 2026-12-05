@@ -1,19 +1,4 @@
-"""A client who corrects a value to a new one can now actually correct it.
-
-The defect: merge rule 3 keeps the stored value when a reply disagrees with it
-and reports a conflict, and the loop drafts "we have received two different
-values, 500 and 700 — which is correct?". But the stored record still held 500,
-so the client's answer "700 is correct" disagreed with it again: conflict,
-conflict, then MANUAL_REVIEW after the round budget ("After 3 clarification
-rounds the shipment still needs: weight_kg"). Only re-confirming the *old* value
-could ever converge.
-
-Now, when a drafted clarification asks the client to choose, the stored record
-leaves that field open (as the location clarification already does for the
-place it asks about), so the answer fills it by merge rule 1. The merge rules,
-the state machine and the persistence model are unchanged; a draft is still
-never persisted durably, so a restart re-derives the same conflict question.
-"""
+"""Conflict questions preserve existing values and require evidenced customer answers."""
 
 from __future__ import annotations
 
@@ -48,7 +33,7 @@ from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 
 
 def _weight(kg: float) -> ExtractionResult:
-    return ExtractionResult(weight_kg=ExtractedValue[float].stated(kg))
+    return ExtractionResult(weight_kg=ExtractedValue[float].stated(kg, evidence=f"{kg:g} kg"))
 
 
 def _to_conflict(*later: ExtractionResult):  # type: ignore[no-untyped-def]
@@ -110,7 +95,10 @@ def test_only_the_field_asked_about_is_left_open() -> None:
     stored = wf._store.get_request(REQ)
     assert stored is not None
     assert stored.state is RequestState.NEEDS_INFO
-    assert stored.record.weight_kg is None, "open for the client's answer"
+    assert stored.record.weight_kg == 500.0, "the original stays available while disputed"
+    assert [(c.existing_value, c.new_value) for c in stored.unresolved_conflicts] == [
+        (500.0, 700.0)
+    ]
     assert stored.record.pcs == 15, "the reply's new, agreeing detail is kept"
     assert stored.record.origin == "Ahmedabad", "everything else is untouched"
 
@@ -123,11 +111,11 @@ def test_an_answer_that_skips_the_conflicted_field_asks_for_it_not_a_guess() -> 
 
     answer = wf.handle(REQ, email("the commodity is industrial adhesive", n=3))
 
-    assert answer.record.weight_kg is None, "neither value is picked for the client"
+    assert answer.record.weight_kg == 500.0, "the original remains while disputed"
     assert answer.state is RequestState.NEEDS_INFO
     assert answer.clarification is not None
     assert [(u.field.value, u.reason) for u in answer.clarification.unresolved] == [
-        ("weight_kg", UnresolvedReason.MISSING)
+        ("weight_kg", UnresolvedReason.CONFLICT)
     ]
 
 
@@ -153,7 +141,7 @@ def test_the_audit_keeps_the_conflicting_field_and_both_values() -> None:
 
     stored = store.get_request(REQ)
     assert stored is not None
-    assert stored.record.weight_kg is None, "the field is open in the stored record"
+    assert stored.record.weight_kg == 500.0, "the original value remains in the stored record"
     assert _conflict_events(audit.events) == [
         {
             "fields": ["weight_kg"],
@@ -201,8 +189,8 @@ def test_two_conflicts_asked_together_both_converge() -> None:
             destination=ExtractedValue[str].stated("Dubai"),
         ),
         ExtractionResult(
-            weight_kg=ExtractedValue[float].stated(700.0),
-            destination=ExtractedValue[str].stated("Dubai"),
+            weight_kg=ExtractedValue[float].stated(700.0, evidence="700 kg"),
+            destination=ExtractedValue[str].stated("Dubai", evidence="Dubai"),
         ),
     )
     wf.handle(REQ, email("500 kg to Bahrain, no piece count", n=1))
@@ -255,9 +243,7 @@ ANSWER = _email(
 def test_live_a_restart_before_the_conflict_question_is_sent_re_asks_it(
     spy: QueueSpy,  # noqa: F811
 ) -> None:
-    """The cleared field lives only in the working store while the draft awaits
-    approval. A restart there re-derives the same conflict from the durable
-    record (still 500) — it never silently accepts the disputed 700."""
+    """The conflict stays unresolved across a restart before draft approval."""
     settings = _ops_browser()
     durable = InMemoryStore()
     answers: dict[str, ExtractionResult | Exception] = {
@@ -304,8 +290,7 @@ def test_live_a_restart_before_the_conflict_question_is_sent_re_asks_it(
 def test_live_the_conflict_evidence_survives_a_restart_after_the_field_is_cleared(
     spy: QueueSpy,  # noqa: F811
 ) -> None:
-    """Once the conflict question is approved, the durable record holds no
-    weight at all; the persisted audit trail still says 500 versus 700."""
+    """The durable record and audit retain the dispute after draft approval."""
     settings = _ops_browser()
     durable = InMemoryStore()
     answers: dict[str, ExtractionResult | Exception] = {
@@ -325,7 +310,10 @@ def test_live_the_conflict_evidence_survives_a_restart_after_the_field_is_cleare
     stored = durable.get_request(rid)
     assert stored is not None
     assert stored.state is RequestState.CLARIFICATION_SENT
-    assert stored.record.weight_kg is None, "cleared durably once the question went out"
+    assert stored.record.weight_kg == 500.0, "preserved durably after the question went out"
+    assert [(c.existing_value, c.new_value) for c in stored.unresolved_conflicts] == [
+        (500.0, 700.0)
+    ]
 
     # Restart while the client has not answered yet.
     second = _session(settings, source=inbox, extractor=ProviderExtractor(answers), durable=durable)
@@ -337,3 +325,14 @@ def test_live_the_conflict_evidence_survives_a_restart_after_the_field_is_cleare
         for c in e.detail["conflicts"]
     ]
     assert conflicts == [{"field": "weight_kg", "existing_value": 500.0, "incoming_value": 700.0}]
+
+
+def test_edited_clarification_without_conflict_question_does_not_authorize_answer() -> None:
+    wf, _, _ = _to_conflict(_weight(700.0))
+    wf.approve_clarification(REQ, by="test.operator", body_text="We are reviewing this shipment.")
+    answer = wf.handle(REQ, email("700 kg is correct", n=3))
+    stored = wf._store.get_request(REQ)
+    assert stored is not None
+    assert stored.record.weight_kg == 500.0
+    assert stored.unresolved_conflicts
+    assert answer.state is RequestState.NEEDS_INFO

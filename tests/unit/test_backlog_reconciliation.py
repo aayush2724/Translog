@@ -7,7 +7,7 @@ import os
 import shutil
 import subprocess
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from uuid import uuid4
 
 import pytest
@@ -18,7 +18,10 @@ from tests.unit.test_redis_store import _request, _thread
 from tests.unit.test_reply_gate_and_extraction_isolation import _ops_browser
 
 from translog_quote.adapters.store.redis import RedisStore
+from translog_quote.domain.clarification.model import ClarificationMessage
+from translog_quote.domain.clarification.pending import DraftSnapshot, PendingDraft
 from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
+from translog_quote.domain.shipment import FieldConflict, FieldName
 from translog_quote.domain.workflow import QuotationRequest, RequestState
 from translog_quote.errors import IllegalTransition
 from translog_quote.interface.web.live_serialize import add_to_desk_counts, empty_desk_counts
@@ -328,3 +331,99 @@ def test_genuine_rfq_after_excluded_operations_starts_new_enquiry(store):
     assert session._working.get_request("f:original").state is RequestState.RESOLVED
     assert result.outcome.state is RequestState.NEEDS_INFO
     assert not sink.sent
+
+
+def test_conflict_values_and_evidence_round_trip_through_real_redis(store):
+    from datetime import date
+
+    from translog_quote.domain.shipment import CargoDimensions, FieldConflict, FieldName
+
+    original = CargoDimensions(length=10, width=20, height=30)
+    alternative = CargoDimensions(length=11, width=20, height=30)
+    conflicts = (
+        FieldConflict(
+            field=FieldName.DIMENSIONS_IN,
+            existing_value=original,
+            new_value=alternative,
+            evidence_message_id="<reply>",
+            evidence_text="11 x 20 x 30 inches",
+            prior_message_ids=("<original>",),
+        ),
+        FieldConflict(
+            field=FieldName.SHIP_DATE,
+            existing_value=date(2027, 1, 1),
+            new_value=date(2027, 1, 2),
+            evidence_message_id="<reply>",
+        ),
+    )
+    request = _request("f:conflict").model_copy(update={"unresolved_conflicts": conflicts})
+    store.save_request(request)
+    restored = RedisStore(store._client, account_id=store._requests_key.split(":")[2])
+    saved = restored.get_request("f:conflict")
+    assert saved is not None and saved.unresolved_conflicts == conflicts
+    assert isinstance(saved.unresolved_conflicts[0].new_value, CargoDimensions)
+    assert isinstance(saved.unresolved_conflicts[1].new_value, date)
+
+
+def test_conflicts_keep_legacy_redis_request_and_draft_shape(store):
+    seed(store)
+    request = store.get_request("f:original")
+    raw_before = store._client.hget(store._requests_key, request.request_id)
+    assert "unresolved_conflicts" not in json.loads(raw_before)
+    conflict = FieldConflict(
+        field=FieldName.SHIP_DATE,
+        existing_value=date(2027, 1, 3),
+        new_value=date(2027, 1, 4),
+        evidence_message_id="<reply>",
+        evidence_text="Correction, Jan 4 instead of Jan 3.",
+        prior_message_ids=("<original>",),
+    )
+    request = request.model_copy(
+        update={"unresolved_conflicts": (conflict,), "manual_review_notes": ("Operator note",)}
+    )
+    store.save_request(request)
+    message = ClarificationMessage(
+        request_id=request.request_id, subject="Re: Shipment", body_text="Confirm?", unresolved=()
+    )
+    snapshot = DraftSnapshot(
+        request=request,
+        thread=store.all_threads()[0],
+        draft=PendingDraft(
+            message=message,
+            to_address=request.client_address,
+            subject=message.subject,
+            in_reply_to="<reply>",
+        ),
+        round_number=2,
+        subject=message.subject,
+    )
+    store.save_draft(snapshot)
+    raw_request = json.loads(store._client.hget(store._requests_key, request.request_id))
+    raw_draft = json.loads(store._client.hget(store._drafts_key, request.request_id))
+    assert raw_request.keys() == json.loads(raw_before).keys()
+    assert raw_draft["request"] == raw_request
+    assert raw_request["manual_review_notes"][0] == "Operator note"
+
+    restarted = RedisStore(store._client, account_id=store._requests_key.split(":")[2])
+    assert restarted.get_request(request.request_id) == request
+    assert restarted.all_drafts() == (snapshot,)
+    assert restarted.get_request(request.request_id).manual_review_notes == ("Operator note",)
+
+    # Closing the draft preserves the hold on the request itself.
+    restarted.finish_draft(request, snapshot.thread)
+    assert restarted.all_drafts() == ()
+    assert restarted.get_request(request.request_id).unresolved_conflicts == (conflict,)
+
+    corrected = request.model_copy(update={"unresolved_conflicts": ()})
+    restarted.save_request(corrected)
+    raw_corrected = json.loads(store._client.hget(store._requests_key, request.request_id))
+    assert raw_corrected["manual_review_notes"] == ["Operator note"]
+    assert "unresolved_conflicts" not in raw_corrected
+    assert restarted.get_request(request.request_id) == corrected
+
+
+def test_invalid_persisted_conflict_hold_fails_closed():
+    raw = json.loads(_request("f:original").model_dump_json())
+    raw["manual_review_notes"] = ["Shipment conflict hold (v1): []"]
+    with pytest.raises(ValueError, match="Empty persisted shipment conflict envelope"):
+        QuotationRequest.model_validate(raw)

@@ -714,3 +714,45 @@ def test_normalized_extraction_reaches_worker_and_quotation_gate(
     assert request.rates is not None and request.rates.selection is not None
     assert not request.quotation_sent
     assert sum(message.to_address == request.client_address for message in sink.sent) == 1
+
+
+def test_unresolved_conflict_blocks_pricing_even_for_validated_record(
+    browser_settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from translog_quote.domain.shipment import FieldConflict, FieldName
+
+    spy = QueueSpy()
+    _install_queue(monkeypatch, spy)
+    session = _validated_session(browser_settings, sink)
+    session.poll()
+    session.approve_clarification(by=APPROVER)
+    # Stop the automatic rate pass until the validated record is constructed.
+    search = session._search_rates_for_validated
+    monkeypatch.setattr(session, "_search_rates_for_validated", lambda: None)
+    session.poll()
+    request = _only(session)
+    stored = session._working.get_request(request.request_id)
+    assert stored is not None and stored.state is RequestState.VALIDATED
+    conflict = FieldConflict(field=FieldName.DESTINATION, existing_value="SIN", new_value="HKG")
+    session._working.save_request(stored.model_copy(update={"unresolved_conflicts": (conflict,)}))
+    search()
+    assert spy.enqueued == []
+    assert request.rate_failure == "Shipment details conflict and require confirmation."
+
+
+def test_missing_stored_request_fails_closed_before_enqueue(
+    browser_settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = QueueSpy()
+    _install_queue(monkeypatch, spy)
+    session = _validated_session(browser_settings, sink)
+    session.poll()
+    session.approve_clarification(by=APPROVER)
+    monkeypatch.setattr(session, "_search_rates_for_validated", lambda: None)
+    session.poll()
+    request = _only(session)
+    assert request.state is RequestState.VALIDATED
+    monkeypatch.setattr(session._working, "get_request", lambda _request_id: None)
+    LiveSession._search_rates_for_validated(session)
+    assert spy.enqueued == []
+    assert request.rate_failure == "Stored shipment state is unavailable."

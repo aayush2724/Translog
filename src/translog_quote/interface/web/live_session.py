@@ -2554,6 +2554,10 @@ class LiveSession:
                 for n in request.manual_review_notes
             ):
                 continue
+            stored = self._working.get_request(request.request_id)
+            if stored is not None and stored.unresolved_conflicts:
+                request.rate_failure = "Shipment details conflict and require confirmation."
+                continue
             # AMB-8: the search runs for the client's stated shipment date.
             # VR-12 makes that date required to validate, so a VALIDATED
             # request has one — the guard is defensive, not expected to fire,
@@ -2575,6 +2579,9 @@ class LiveSession:
             today = self._clock.now().date()
             if request.rate_job_id is None and request.record.ship_date < today:
                 self._draft_ship_date_clarification(request, request.record.ship_date)
+                continue
+            if stored is None:
+                request.rate_failure = "Stored shipment state is unavailable."
                 continue
             # Resolve the stated places before any enqueue. Pure, deterministic,
             # no I/O — safe in the web process. A place that cannot be resolved
@@ -3160,7 +3167,7 @@ class LiveSession:
         self, request: LiveRequest, unresolved: Sequence[UnresolvedPlace]
     ) -> None:
         """Register a held draft asking the client for the airport(s) and mirror
-        the cleared record into the interface's own view, so the UI shows the
+        the preserved record into the interface's own view, so the UI shows the
         request as awaiting clarification approval rather than as a rate failure.
 
         The draft is registered in the workflow's pending set (via the router),
@@ -3173,7 +3180,7 @@ class LiveSession:
             subject=request.subject,
             in_reply_to=request.last_message_id or "",
         )
-        # The working store now holds either the cleared record + NEEDS_INFO (a
+        # The working store now holds either the preserved record + NEEDS_INFO (a
         # fresh draft) or MANUAL_REVIEW (the clarification budget was spent);
         # mirror it either way so `request` matches what the reply will merge
         # against, or shows the hand-over.

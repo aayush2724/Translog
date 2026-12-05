@@ -258,9 +258,8 @@ def test_an_unresolvable_request_does_not_block_a_valid_one(
     assert affected.rate_failure is None
     assert affected.state is RequestState.NEEDS_INFO
     assert affected.packet is None
-    # No code is invented: the unresolvable place is cleared to be re-asked, not
-    # replaced by a guessed airport. Its clarification names it as AMBIGUOUS.
-    assert affected.record.origin is None
+    # Preserve the unresolvable wording and ask the client for the airport.
+    assert affected.record.origin == "Atlantis"
     assert affected.clarification is not None
     assert affected.clarification.asked_for == (FieldName.ORIGIN,)
 
