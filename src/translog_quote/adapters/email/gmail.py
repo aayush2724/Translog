@@ -35,6 +35,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
@@ -711,6 +712,7 @@ class GmailEmailSource:
         *,
         mailbox_address: str,
         employee_review_addresses: Mapping[str, str] | None = None,
+        recovery_trial: tuple[str, str] | None = None,
         query: str = "in:inbox",
         max_results: int = 1,
         overlap_seconds: float = 0.0,
@@ -733,6 +735,7 @@ class GmailEmailSource:
             for address, signer in (employee_review_addresses or {}).items()
             if address.strip() and signer.strip()
         }
+        self._recovery_trial = recovery_trial
         self._query = query
         self._max_results = max_results
         self._overlap_seconds = max(0.0, overlap_seconds)
@@ -1140,7 +1143,20 @@ class GmailEmailSource:
             }
 
         emails: list[RawEmail] = []
+        trial_id = None
+        if self._recovery_trial is not None:
+            selected, digest = self._recovery_trial
+            if selected in listed and self._ingest(
+                selected, emails, skip_seen=True, expected_digest=digest
+            ):
+                self.last_gets += 1
+                if emails:
+                    trial_id = selected
+                    # Reading out of order proves nothing about the unread prefix.
+                    self.last_checkpoint_unsafe = True
         for gmail_id in ids:
+            if gmail_id == trial_id:
+                continue
             if len(emails) >= self._max_results:
                 self.last_scan_incomplete = True
                 break
@@ -1313,7 +1329,14 @@ class GmailEmailSource:
             if internal_at is not None:
                 self._examined_at_by_gmail_id[gmail_id] = internal_at
 
-    def _ingest(self, gmail_id: str, emails: list[RawEmail], *, skip_seen: bool = False) -> bool:
+    def _ingest(
+        self,
+        gmail_id: str,
+        emails: list[RawEmail],
+        *,
+        skip_seen: bool = False,
+        expected_digest: str | None = None,
+    ) -> bool:
         """Append eligible mail and report whether a full Gmail read was used."""
         if skip_seen:
             terminal_skip = self._skipped_by_gmail_id.get(gmail_id)
@@ -1349,6 +1372,17 @@ class GmailEmailSource:
                 self._vanished_until[gmail_id] = self._monotonic() + 60
                 self.last_checkpoint_unsafe = True
             return True
+        if expected_digest is not None:
+            try:
+                identity = _header_map(full.get("payload", {})).get("message-id", "")
+            except ContractViolation:
+                return True
+            if (
+                "INBOX" not in full.get("labelIds", [])
+                or sha256(identity.encode()).hexdigest() != expected_digest
+            ):
+                # A bad selector must not move the wrong message ahead in intake.
+                return True
         self._vanished_until.pop(gmail_id, None)
 
         # Save the ceiling before we potentially advance it from internalDate.

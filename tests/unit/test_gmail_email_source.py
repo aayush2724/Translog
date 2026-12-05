@@ -982,3 +982,35 @@ def test_full_conversation_reviews_only_linked_employee_quotes(
     else:
         assert note is None
     assert transport.calls == [("threads/t", {"format": "full"})]
+
+
+@pytest.mark.parametrize("match", [True, False])
+def test_single_recovery_trial_prioritizes_only_matching_rfc_message(match: bool) -> None:
+    from hashlib import sha256
+
+    old, selected = "old", "selected"
+    earlier = message(gmail_id=old, labels=["INBOX"])
+    later = message(gmail_id=selected, labels=["INBOX"])
+    later["payload"]["headers"] = headers(**{"Message-ID": "<selected@client.example>"})
+    transport = PagingTransport(
+        [([selected, old], None)],
+        {f"messages/{old}": earlier, f"messages/{selected}": later},
+    )
+    digest = sha256(("<selected@client.example>" if match else "<wrong>").encode()).hexdigest()
+    source = GmailEmailSource(
+        transport,
+        mailbox_address=MAILBOX,
+        max_results=2,
+        get_budget=2,
+        recovery_trial=(selected, digest),
+    )
+    result = source.fetch_new(since=datetime(2026, 1, 1, tzinfo=UTC))
+    if match:
+        assert [r.message_id for r in result] == [
+            "<selected@client.example>",
+            "<enquiry-1@mail.example.com>",
+        ]
+        assert source.last_checkpoint_unsafe
+    else:
+        assert [r.message_id for r in result] == ["<enquiry-1@mail.example.com>"]
+        assert source.last_scan_incomplete  # unread selected mail stays in scope

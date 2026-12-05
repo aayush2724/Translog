@@ -172,10 +172,21 @@ def build_gmail_email_source(
             max_retries=gmail.max_retries,
             backoff_seconds=gmail.retry_backoff_seconds,
         )
+    slot, _, trial_digest = settings.demo.unsent_reply_recovery.partition(":")
+    trial = (
+        (settings.demo.unsent_reply_trial_gmail_id, trial_digest)
+        if account is not None
+        and account.credential_source == "hosted"
+        and account.account_id == slot
+        and trial_digest
+        and settings.demo.unsent_reply_trial_gmail_id
+        else None
+    )
     return GmailEmailSource(
         transport,
         mailbox_address=address,
         employee_review_addresses=gmail.employee_review_addresses,
+        recovery_trial=trial,
         query=query,
         max_results=gmail.max_results if max_results is None else max_results,
         overlap_seconds=overlap_seconds,
