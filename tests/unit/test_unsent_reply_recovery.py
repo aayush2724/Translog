@@ -1,5 +1,6 @@
 """Recover one hosted operations reply with no Gmail sends or live jobs."""
 
+import json
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -196,6 +197,34 @@ def test_partial_recovery_updates_one_draft_and_deduplicates_on_restart(
     _, remaining = check_partial_recovery(monkeypatch, REPLY, extraction)
     assert "dimensions_in" not in remaining
     assert {"ship_date", "is_chemical", "delivery_type"} <= remaining
+
+
+def test_legacy_snapshot_without_conversation_context_recovers_on_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = FakeRedis()
+    monkeypatch.setattr("translog_quote.bootstrap.build_redis_client", lambda _: redis)
+    settings = recovery_settings(REPLY)
+    initial = hosted_session(settings, StubSource(ENQUIRY), ScriptedExtractor(ENQUIRY_EXTRACTION))
+    initial.poll()
+    (draft,) = initial._durable.all_drafts()
+    draft_key = next(key for key in redis._hashes if key.endswith(":clarification-drafts"))
+    saved = redis.hget(draft_key, draft.request.request_id)
+    assert saved is not None and draft.thread is not None
+    payload = json.loads(saved)
+    del payload["enquiry"]["conversation_message_ids"]
+    redis.hset(draft_key, draft.request.request_id, json.dumps(payload, indent=2))
+
+    restarted = hosted_session(settings, StubSource(REPLY), ScriptedExtractor(REPLY_EXTRACTION))
+    restarted.poll()
+    (replacement,) = restarted._durable.all_drafts()
+    assert replacement.thread is not None
+    assert replacement.thread.message_ids == (*draft.thread.message_ids, REPLY.message_id)
+    assert replacement.request.client_address == draft.request.client_address
+    assert restarted.message_seen(REPLY.message_id)
+    raw = redis.hget(draft_key, draft.request.request_id)
+    restarted.poll()
+    assert redis.hget(draft_key, draft.request.request_id) == raw
 
 
 def test_invalid_reply_extraction_does_not_consume_the_draft_or_reply(

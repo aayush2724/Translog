@@ -272,6 +272,13 @@ class RedisStore:
         thread: Thread,
     ) -> bool:
         """Replace an unclaimed draft or commit its completed request and thread."""
+        # Older snapshots may omit fields whose defaults were added later.
+        # Compare the validated data first, then CAS the exact bytes we read.
+        # A concurrent edit between the read and the script still fails closed.
+        expected = previous.model_dump_json()
+        current = self._client.hget(self._drafts_key, request.request_id)
+        if current and DraftSnapshot.model_validate_json(current) == previous:
+            expected = _text(current)
         applied = self._client.eval(
             """
             local current = redis.call('HGET', KEYS[1], ARGV[1])
@@ -298,7 +305,7 @@ class RedisStore:
             self._requests_key,
             self._threads_key,
             request.request_id,
-            previous.model_dump_json(),
+            expected,
             replacement.model_dump_json() if replacement else "",
             request.model_dump_json(),
             thread.model_dump_json(),
