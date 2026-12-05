@@ -1617,6 +1617,9 @@ class LiveSession:
                     raise LiveSequenceError("Invalid reviewed follow-up ownership")
                 aliases[rid] = target.request_id
         self._router.followup_aliases = aliases
+        self._router.non_quotation_ids = {
+            rid for rid, decision in reviews.items() if decision.kind == "non_quotation"
+        }
 
     def reconciliation_revision(self, request_id: str) -> str | None:
         snapshot = getattr(self._durable, "reconciliation_snapshot", None)

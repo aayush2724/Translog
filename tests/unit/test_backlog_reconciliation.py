@@ -302,3 +302,29 @@ def test_dashboard_archive_and_admin_totals_agree_but_excluded_evidence_remains_
     evidence = archive(session, ArchiveQuery(outcome="non_quotation"))
     assert evidence["total"] == 1
     assert evidence["items"][0]["request_id"] == "f:original"
+
+
+def test_genuine_rfq_after_excluded_operations_starts_new_enquiry(store):
+    from tests.unit.test_gmail_thread import ENQUIRY_EXTRACTION, ScriptedExtractor
+    from tests.unit.test_inbound_router import enquiry
+
+    seed(store)
+    session, sink = _live(_ops_browser(), store, extractor=ScriptedExtractor(ENQUIRY_EXTRACTION))
+    session.reconcile_request(
+        "f:original",
+        expected_revision=session.reconciliation_revision("f:original"),
+        decision=decision(),
+    )
+    incoming = enquiry("<new-quotation>").model_copy(
+        update={
+            "in_reply_to": "<original>",
+            "subject": "Re: Pickup instructions",
+            "body_text": "Please share rates for 640 kg DEL to SIN.",
+        }
+    )
+    result = session._router.route(incoming)
+    assert result.request_id != "f:original"
+    assert not result.is_reply
+    assert session._working.get_request("f:original").state is RequestState.RESOLVED
+    assert result.outcome.state is RequestState.NEEDS_INFO
+    assert not sink.sent
