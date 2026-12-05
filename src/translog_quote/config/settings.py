@@ -575,6 +575,9 @@ class DemoSettings(BaseModel):
     Set to `all` only after reviewing the waiting replies.
     """
 
+    unsent_reply_trial_gmail_id: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
+    """Optional Gmail identifier for the single-reply trial, never used in all mode."""
+
     fixtures_dir: Path = Path("fixtures/scenarios")
     """Full end-to-end demo bundles (Phase 8): emails, cached model responses
     and rate sets, grouped per S1-S4 business scenario."""

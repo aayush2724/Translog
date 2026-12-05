@@ -731,6 +731,18 @@ class LiveSession:
                 unsent_reply_to = (
                     blocking if blocking and self._can_apply_unsent_reply(email, blocking) else None
                 )
+                slot, _, trial_digest = self._settings.demo.unsent_reply_recovery.partition(":")
+                is_trial_reply = (
+                    self.account is not None
+                    and bool(self._settings.demo.unsent_reply_trial_gmail_id)
+                    and slot == self.account.account_id
+                    and bool(trial_digest)
+                    and sha256(email.message_id.encode()).hexdigest() == trial_digest
+                )
+                if is_trial_reply and blocking is None:
+                    # The named trial authorizes only an update to a held draft.
+                    # A stale association may not fall through as a new enquiry.
+                    continue
                 if blocking is not None and unsent_reply_to is None:
                     # Deferred without extracting. The costly version of this is
                     # letting it through and catching the refusal below: the
