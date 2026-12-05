@@ -95,6 +95,7 @@ class InboundRouter:
         new_request_id: Callable[[RawEmail], str],
     ) -> None:
         self.followup_aliases: dict[str, str] = {}
+        self.non_quotation_ids: set[str] = set()
         self._policy = policy
         self._workflow = workflow
         self._store = store
@@ -134,7 +135,10 @@ class InboundRouter:
         intent = quotation_intent(subject, email.body_text)
         if unsent_reply_to is not None and intent is MailIntent.OPERATIONAL:
             raise IllegalTransition("Operational correspondence cannot replace an unsent draft")
-        if intent is MailIntent.QUOTATION and requests_new_quotation(email.body_text):
+        if intent is MailIntent.QUOTATION and (
+            requests_new_quotation(email.body_text)
+            or isinstance(decision, str) and decision in self.non_quotation_ids
+        ):
             # A new shipment explicitly requested inside an old conversation
             # retains a separate identity and cannot overwrite its predecessor.
             if unsent_reply_to is not None:
