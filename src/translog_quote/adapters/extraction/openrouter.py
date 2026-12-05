@@ -18,6 +18,7 @@ for JSON, and the contract is enforced here regardless of what comes back.
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
@@ -101,7 +102,7 @@ class OpenRouterExtractionAdapter:
         body = self._transport.post_chat_completion(payload)
         try:
             content = self._content_of(body)
-            return self._parse(content)
+            return self._parse(content, source_text=text)
         except ContractViolation as exc:
             # Logged here, once and in full. The pipeline hands the message to a
             # person with only the violation's kind, so without this line a live
@@ -207,7 +208,7 @@ class OpenRouterExtractionAdapter:
 
         return content
 
-    def _parse(self, content: str) -> ExtractionResult:
+    def _parse(self, content: str, *, source_text: str = "") -> ExtractionResult:
         """Strict validation against the Phase 4 contract.
 
         A response that does not satisfy the schema is a failure of the model,
@@ -230,6 +231,7 @@ class OpenRouterExtractionAdapter:
                 f"Model returned a JSON {type(payload).__name__}, expected an object"
             )
 
+        _recover_labelled_pickup_origin(payload, source_text)
         _move_cargo_type_out_of_commodity(payload)
         delivery = payload.get("delivery_type")
         if isinstance(delivery, dict) and delivery.get("status") == FieldStatus.STATED:
@@ -292,6 +294,29 @@ class OpenRouterExtractionAdapter:
             },
         )
         return result
+
+
+def _recover_labelled_pickup_origin(payload: dict[str, Any], text: str) -> None:
+    """Recover a single explicit origin missed by the model on a labelled RFQ."""
+    from translog_quote.domain.conversation.intent import current_message
+
+    origin = payload.get("origin")
+    if not isinstance(origin, dict) or origin.get("status") != FieldStatus.NOT_STATED:
+        return
+    labels = re.findall(
+        r"(?im)^\s*(?:\*{1,2}origin\*{1,2}\s*:?|origin\s*:)\s+([^\n]{1,160})$",
+        current_message(text),
+    )
+    if len(labels) != 1:
+        return
+    written = labels[0].strip()
+    pickup = re.fullmatch(r"EXW pickup,\s*(.+?)", written, re.IGNORECASE)
+    if pickup and re.fullmatch(r"[\w][\w ,.'’/-]{1,119}", pickup[1]):
+        payload["origin"] = {
+            "status": "stated",
+            "value": pickup[1],
+            "evidence": written,
+        }
 
 
 #: Internal notes recorded on a field rewritten to INVALID. Client-facing wording

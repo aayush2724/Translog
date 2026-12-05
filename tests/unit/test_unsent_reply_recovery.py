@@ -69,8 +69,10 @@ def hosted_session(
     return session
 
 
+@pytest.mark.parametrize("whole_roster", [False, True])
 def test_recovery_enqueues_one_search_and_builds_review_without_sending(
     monkeypatch: pytest.MonkeyPatch,
+    whole_roster: bool,
 ) -> None:
     redis = FakeRedis()
     monkeypatch.setattr("translog_quote.bootstrap.build_redis_client", lambda _: redis)
@@ -79,6 +81,8 @@ def test_recovery_enqueues_one_search_and_builds_review_without_sending(
     )
     jobs: list[RateSearchJobRequest] = []
     settings = recovery_settings(REPLY)
+    if whole_roster:
+        settings.demo.unsent_reply_recovery = "all"
 
     def enqueue(job: RateSearchJobRequest, _: Settings) -> tuple[str, bool]:
         jobs.append(job)

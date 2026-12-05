@@ -128,7 +128,9 @@ status is `stated`, a value.
 Fields, with the exact representation required:
 
   origin             text, the place the cargo moves FROM for this
-                     shipment. Not the sender's office or letterhead city.
+                     shipment. Read an explicit labelled EXW pickup as origin,
+                     even if an airport is listed separately as a gateway.
+                     Not the sender's office or letterhead city.
                      A route written as shorthand always reads origin first:
                      "BOM-SIN", "BOM to SIN", "BOM > SIN", "BOM / SIN" and
                      "BOM ✈ SIN" (any arrow or plane symbol) are origin BOM,
@@ -212,7 +214,9 @@ Fields, with the exact representation required:
                      "next week", "urgent" - is NOT a date: mark it `ambiguous`
                      with the phrase in `note`, or `not_stated` if the email
                      says nothing about timing. Never guess today, tomorrow or
-                     any default date.
+                     any default date. An availability date (such as Cargo Ready)
+                     or a Reply By deadline is not a requested departure or
+                     pickup date. Keep them distinct.
 
 Include a short `evidence` quote from the email for every field you mark
 `stated`, `denied` or `ambiguous`. For `weight_kg` and `ship_date` the evidence

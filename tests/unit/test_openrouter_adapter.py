@@ -518,3 +518,28 @@ def test_conflicting_dimension_units_are_never_silently_selected() -> None:
 
     with pytest.raises(ContractViolation, match="Conflicting dimension units"):
         adapter.extract_shipment("24 x 24 x 24")
+
+
+def test_labelled_exw_pickup_is_origin_and_ready_date_is_not_departure() -> None:
+    adapter, _ = adapter_for(
+        envelope(
+            json.dumps(
+                {
+                    "origin": {"status": "not_stated"},
+                    "destination": {"status": "stated", "value": "Colombo"},
+                }
+            )
+        )
+    )
+    result = adapter.extract_shipment(
+        "Please quote for this air shipment.\n"
+        "*Origin* EXW pickup, Vadodara 390010, Gujarat, India\n"
+        "*Destination* Colombo (CMB), Sri Lanka\n"
+        "*Gateway* Ahmedabad (AMD)\n"
+        "*Cargo Ready* Now, 1 December 2026\n"
+        "*Reply By* 10:00 India time, Wednesday 2 December"
+    )
+    assert result.origin.value == "Vadodara 390010, Gujarat, India"
+    assert result.destination.value == "Colombo"
+    assert result.ship_date.status is FieldStatus.NOT_STATED
+    assert result.is_chemical.status is FieldStatus.NOT_STATED

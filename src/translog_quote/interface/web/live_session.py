@@ -43,6 +43,10 @@ from translog_quote import bootstrap
 from translog_quote.config import WebCargoMode
 from translog_quote.domain.clarification import UnresolvedPlace
 from translog_quote.domain.clarification.pending import DraftSnapshot
+from translog_quote.domain.conversation.employee_response import (
+    REVIEW_PREFIX,
+    prior_quotation_needs_review,
+)
 from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
@@ -1145,6 +1149,10 @@ class LiveSession:
             raise LiveSequenceError("A clarification can only be approved by a named person.")
 
         request = self._awaiting_clarification(request_id)
+        if prior_quotation_needs_review(request.manual_review_notes):
+            raise LiveSequenceError(
+                "Review the existing employee quotation before approving this draft."
+            )
         edited = _checked_edited_body(body_text)
         self._claim_draft(request)
         try:
@@ -1503,10 +1511,8 @@ class LiveSession:
         revision = source.mailbox_revision
         threads = self._working.all_threads()
         originals = {t.request_id: t.message_ids[0] for t in threads if t.message_ids}
-        forbidden = {"needs_info", "clarification_sent", "pending_approval"}
         detected = {}
         seen_origin = set()
-        ambiguous = set()
         for event in self.audit.events:
             if event.event == AuditEventType.MANUAL_REPLY_DETECTED:
                 detected[event.request_id] = event.detail.get("thread_id")
@@ -1514,24 +1520,15 @@ class LiveSession:
                 "message_id"
             ) == originals.get(event.request_id):
                 seen_origin.add(event.request_id)
-            if (
-                event.detail.get("from") in forbidden
-                or event.detail.get("to") in forbidden
-                or event.event
-                in {
-                    AuditEventType.CLARIFICATION_DRAFTED,
-                    AuditEventType.CLARIFICATION_SENT,
-                    AuditEventType.APPROVAL_REQUESTED,
-                    AuditEventType.FAILURE_NOTICE_SENT,
-                    AuditEventType.MANUAL_EMAIL_SENT,
-                }
-            ):
-                ambiguous.add(event.request_id)
+        review_conversation = getattr(source, "review_conversation", None)
+        checked = 0
         eligible = {
             RequestState.RECEIVED,
             RequestState.EXTRACTED,
             RequestState.VALIDATED,
             RequestState.MANUAL_REVIEW,
+            RequestState.NEEDS_INFO,
+            RequestState.CLARIFICATION_SENT,
         }
         for rid, request in self.requests.items():
             if not request.looks_like_an_enquiry:
@@ -1546,7 +1543,9 @@ class LiveSession:
             if (
                 (not historical and request.state not in eligible)
                 or request.awaiting_quotation_decision
-                or (not historical and rid in ambiguous)
+                or request.rate_job_id is not None
+                or request.reconciliation is not None
+                or (not historical and callable(review_conversation) and not revision)
                 or (not historical and rid not in seen_origin)
                 or rid not in originals
                 or (revision and self._reply_checks.get(rid) == revision)
@@ -1557,8 +1556,26 @@ class LiveSession:
                 not historical and (stored.state not in eligible or stored.failure_notice_sent_at)
             ):
                 continue
+            if revision and callable(review_conversation) and checked >= 4:
+                break  # At most four conversation lookups per mailbox poll.
+            checked += 1
             try:
                 thread_id = detected[rid] if historical else source.enquiry_thread(originals[rid])
+                if not historical and callable(review_conversation) and thread_id:
+                    note = review_conversation(
+                        thread_id,
+                        original=originals[rid],
+                        client=request.client_address,
+                        request_id=rid,
+                        threads=threads,
+                    )
+                    notes = tuple(
+                        n for n in request.manual_review_notes if not n.startswith(REVIEW_PREFIX)
+                    )
+                    request.manual_review_notes = (*notes, note) if note else notes
+                    if revision:
+                        self._reply_checks[rid] = revision
+                    continue
                 matched = thread_id and source.find_sent_reply_in_thread(
                     thread_id,
                     0.0,
@@ -2324,6 +2341,11 @@ class LiveSession:
         request = self.requests[request_id]
         return (
             request_id in self._draft_snapshots
+            and not any(
+                n.startswith(REVIEW_PREFIX + "quotation")
+                or n.startswith(REVIEW_PREFIX + "customer")
+                for n in request.manual_review_notes
+            )
             and not request.clarification_delivery_uncertain
             and email.from_address.strip().casefold() == request.client_address.strip().casefold()
             and callable(getattr(self._durable, "apply_unsent_reply", None))
@@ -2513,6 +2535,12 @@ class LiveSession:
         )
         for request in self.requests.values():
             if request.rates is not None or request.state is not RequestState.VALIDATED:
+                continue
+            if request.rate_job_id is None and any(
+                n.startswith(REVIEW_PREFIX + "quotation")
+                or n.startswith(REVIEW_PREFIX + "customer")
+                for n in request.manual_review_notes
+            ):
                 continue
             # AMB-8: the search runs for the client's stated shipment date.
             # VR-12 makes that date required to validate, so a VALIDATED
