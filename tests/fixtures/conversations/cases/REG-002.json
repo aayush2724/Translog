@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-002",
+  "title": "Attachment-only first-contact RFQ",
+  "split": "regression",
+  "counterparty_group": "borealis",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [
+      "G7"
+    ],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<reg002.rfq@mail.example>",
+      "gmail_id": "reg002rfq",
+      "thread": "reg002a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "logistics@borealis-pharma.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Shipment details",
+      "body": "Hi,\nPlease see attached.\nThanks",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [
+        {
+          "name": "rfq-sept.pdf",
+          "mime": "application/pdf",
+          "size": 48211
+        }
+      ],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      }
+    ]
+  }
+}

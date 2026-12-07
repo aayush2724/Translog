@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-005",
+  "title": "Carrier reply: unable to quote",
+  "split": "regression",
+  "counterparty_group": "carrier-b",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "regret",
+      "message_id": "<reg005.regret@mail.example>",
+      "gmail_id": "reg005regret",
+      "thread": "reg005a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "sales@meridian-cargo.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "RE: Rates BOM-JFK 500 kg",
+      "body": "Dear Desk,\nWe regret unable to offer rates on this sector due to space constraints.\nMeridian",
+      "body_kind": "plain",
+      "in_reply_to": "<desk-outbound-request.881@translog.example>",
+      "references": [
+        "<desk-outbound-request.881@translog.example>"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [],
+    "inbound": [
+      {
+        "key": "regret",
+        "intake": "exclude",
+        "category": "supplier_response"
+      }
+    ]
+  }
+}

@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "case_id": "ADV-008",
+  "title": "Two verified colleagues quote different prices",
+  "split": "adversarial",
+  "counterparty_group": "tango",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": "Requirement 8: conflicting quotes. No single current quotation exists, so the enquiry needs a person; employee_quote names neither message."
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<adv008.rfq@mail.example>",
+      "gmail_id": "adv008rfq",
+      "thread": "adv008a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "air@tango-gear.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [
+        "ops.lead@translog.example"
+      ],
+      "subject": "Air freight quote BOM-FRA",
+      "body": "Dear team,\nPlease quote air freight for 2 pallets of auto parts, 340 kg, 40x30x30 in each, general cargo, non-hazardous, not a chemical product, airport to airport, Mumbai (BOM) to Frankfurt (FRA), ready 10 September 2026.\nRegards,\nPriya",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 340,
+        "pcs": 2,
+        "dimensions_in": {
+          "length": 40,
+          "width": 30,
+          "height": 30
+        },
+        "commodity": "auto parts",
+        "cargo_type": "general cargo",
+        "is_chemical": false,
+        "delivery_type": "airport",
+        "ship_date": "2026-09-10"
+      }
+    },
+    {
+      "key": "qa",
+      "message_id": "<adv008.qa@mail.example>",
+      "gmail_id": "adv008qa",
+      "thread": "adv008a",
+      "at": "2026-09-01T11:00:00+00:00",
+      "from": "desk-e@translog.example",
+      "to": [
+        "air@tango-gear.example"
+      ],
+      "cc": [],
+      "subject": "Re: Air freight quote BOM-FRA",
+      "body": "Dear Priya,\nThank you for your enquiry. Our air freight charges BOM-FRA are USD 2.85 per kg, all-in, transit 2 days.\nBest regards,\nDesk",
+      "body_kind": "plain",
+      "in_reply_to": "rfq",
+      "references": [
+        "rfq"
+      ],
+      "labels": [
+        "SENT"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {}
+    },
+    {
+      "key": "qb",
+      "message_id": "<adv008.qb@mail.example>",
+      "gmail_id": "adv008qb",
+      "thread": "adv008a",
+      "at": "2026-09-01T12:00:00+00:00",
+      "from": "ops.lead@translog.example",
+      "to": [
+        "air@tango-gear.example"
+      ],
+      "cc": [
+        "desk-e@translog.example"
+      ],
+      "subject": "Re: Air freight quote BOM-FRA",
+      "body": "Dear Priya,\nOur air freight charges BOM-FRA are USD 3.40 per kg, transit 3 days.\nOps",
+      "body_kind": "plain",
+      "in_reply_to": "rfq",
+      "references": [
+        "rfq"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [
+        "mx.google.com; dkim=pass header.i=@translog.example; dmarc=pass header.from=translog.example"
+      ],
+      "attachments": [],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "NEEDS_REVIEW",
+        "owner": "us"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      },
+      {
+        "key": "qb",
+        "intake": "exclude",
+        "category": "internal"
+      }
+    ]
+  }
+}
