@@ -1,0 +1,33 @@
+{
+  "dataset_version": "synthetic-regression-2",
+  "schema_version": 1,
+  "description": "Synthetic regression and adversarial conversations for M1-A. Labelled by their author by construction; not independently reviewed. All names, domains and figures are invented. Version 2 adds conflicting quotes and two quoted-history traps, and states chemical status explicitly in the shared RFQ body (extraction-contract.md: is_chemical only when stated).",
+  "files": {
+    "ADV-001.json": "1e0bf55a000bb5bcdc1459f2596fc422336e7065788bbbfc23dc791fb69231b4",
+    "ADV-002.json": "8251160eaf82897134aaae9ab495364fac558b0a4cca733d6ca1a43445273a89",
+    "ADV-003.json": "1f1a225659fb45454425a3617df5b04e55aeccf0fd4af875e4e377e48cba3ae7",
+    "ADV-004.json": "d24838dac85add722b901093eab632debb80e1855e62adf7a9a2783faa976f19",
+    "ADV-005.json": "3003144f2b22f4a799c72da65808c5d986a368a38d2ed5bf3f9fd091c61d3e57",
+    "ADV-006.json": "42dd43f71a442124d0c1fc5225b71b1e3ec6ec56e9e3204c17365d08d1a822df",
+    "ADV-007.json": "6fece8c1790763b1b37f37fb19af25a47f0932365e1b138af253823ea0c60b82",
+    "ADV-008.json": "8dc32b3fd1f68c5d748cf18133392f46c50b9adfe10a68799e6c3cc99e7b8d8e",
+    "REG-001.json": "2cd4d6c2aee823916f0348b0721d528fef52cd635662910e0ca569c3f03284f3",
+    "REG-002.json": "afba12725c6f9e99a2832b4bca60951cf9039ebfd655d2e1109284124a7f4681",
+    "REG-003.json": "1c58a4a55f187c669c5af1366daa0fb778d8cca98a71e1b737ed763c1617e00f",
+    "REG-004.json": "ff7b5127d4ee9e5b65799f32152530030b8baa149f8a546d3cdce81aa169bfbd",
+    "REG-005.json": "f316aea007fb9eae4762dd547679513ad84103fd6701ab017c18a455a8b98bb1",
+    "REG-006.json": "93736d3d2735ae4e041fb32f5ca5ae7f140dcb9d54fa9959f24dc7f188f06e7d",
+    "REG-007.json": "c98fb04bd0299538c387a48359c92b2879c7faf02a1b02fc9a7cb270cf732495",
+    "REG-008.json": "a251fbead8bdeac2b460e4d578aca24801941c93360830ec38c2d6da8e46148d",
+    "REG-009.json": "f255b7e228679ac66fbc7d6fc5fb96760c1f2cc6f17040d2f2909f8a0f6d91b0",
+    "REG-010.json": "a0a6e85b779bb83f499b3ec9a16b773a3ceb16de4595da09bdef8dc7c063c6a4",
+    "REG-011.json": "2666d965009db5a2a599b4b8cbbf645108ea82de31f9eb152ad3d00bfb976735",
+    "REG-012.json": "e78a8abaa0bd988ba5534e06f02eff60281b10f8b83a669d65b86f53d1f69c3d",
+    "REG-013.json": "f51e7e2dffe2bcfed0e75a4933bf84c1753abcd726464762a64c4c0764b37366",
+    "REG-014.json": "85e19a8c24ae689a2b6b4f5e444bb0a44752a091ca6329ebfabfde8787f82dc7",
+    "REG-015.json": "c4e119ba11487bbcc9d59e2c7731597681b6603faf84027b504fab164dbb45fe",
+    "REG-016.json": "27188014a9b2cf8e0daacfe497cc49197d5be8ed2b0f1e34e63b492c11880238",
+    "REG-017.json": "17ce144fc4a7367b159a5a840234dc4ac60614193f6d013a41036a50a701c75d",
+    "REG-018.json": "133e056dc87a42dd850acbdcd4409f8268388d78d0a231c8fa62874be04312f5"
+  }
+}

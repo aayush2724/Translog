@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-008",
+  "title": "Booking instruction is not an RFQ",
+  "split": "regression",
+  "counterparty_group": "falcon",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "book",
+      "message_id": "<reg008.book@mail.example>",
+      "gmail_id": "reg008book",
+      "thread": "reg008a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "ops@falcon-motors.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Booking BOM-DXB",
+      "body": "Please book 3 pallets on the next flight to DXB as per agreed contract.",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [],
+    "inbound": [
+      {
+        "key": "book",
+        "intake": "exclude",
+        "category": "operational"
+      }
+    ]
+  }
+}

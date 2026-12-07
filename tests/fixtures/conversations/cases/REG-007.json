@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-007",
+  "title": "Domestic air RFQ counts as received",
+  "split": "regression",
+  "counterparty_group": "eagle",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<reg007.rfq@mail.example>",
+      "gmail_id": "reg007rfq",
+      "thread": "reg007a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "dispatch@eagle-foods.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Rate request DEL-BOM",
+      "body": "Please quote air freight Delhi (DEL) to Mumbai (BOM), 200 kg, 4 cartons.",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "DEL",
+        "destination": "BOM",
+        "weight_kg": 200,
+        "pcs": 4
+      }
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us",
+        "freight": "domestic"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      }
+    ]
+  }
+}

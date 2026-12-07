@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-015",
+  "title": "RFQ with no readable body must reach a person",
+  "split": "regression",
+  "counterparty_group": "kappa",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [
+      "G7"
+    ],
+    "notes": "Production quarantines the message for the session."
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<reg015.rfq@mail.example>",
+      "gmail_id": "reg015rfq",
+      "thread": "reg015a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "ops@kappa-chem.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Freight enquiry",
+      "body": "",
+      "body_kind": "none",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [
+        {
+          "name": "enquiry.xlsx",
+          "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "size": 9120
+        }
+      ],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "review"
+      }
+    ]
+  }
+}
