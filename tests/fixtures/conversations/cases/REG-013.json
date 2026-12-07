@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-013",
+  "title": "Verified colleague quote is recognised",
+  "split": "regression",
+  "counterparty_group": "iris",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<reg013.rfq@mail.example>",
+      "gmail_id": "reg013rfq",
+      "thread": "reg013a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "air@iris-optics.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [
+        "ops.lead@translog.example"
+      ],
+      "subject": "Air freight quote BOM-FRA",
+      "body": "Dear team,\nPlease quote air freight for 2 pallets of auto parts, 340 kg, 40x30x30 in each, general cargo, non-hazardous, not a chemical product, airport to airport, Mumbai (BOM) to Frankfurt (FRA), ready 10 September 2026.\nRegards,\nPriya",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 340,
+        "pcs": 2,
+        "dimensions_in": {
+          "length": 40,
+          "width": 30,
+          "height": 30
+        },
+        "commodity": "auto parts",
+        "cargo_type": "general cargo",
+        "is_chemical": false,
+        "delivery_type": "airport",
+        "ship_date": "2026-09-10"
+      }
+    },
+    {
+      "key": "quote",
+      "message_id": "<reg013.quote@mail.example>",
+      "gmail_id": "reg013quote",
+      "thread": "reg013a",
+      "at": "2026-09-01T11:00:00+00:00",
+      "from": "ops.lead@translog.example",
+      "to": [
+        "air@iris-optics.example"
+      ],
+      "cc": [
+        "desk-e@translog.example"
+      ],
+      "subject": "Re: Air freight quote BOM-FRA",
+      "body": "Dear Priya,\nThank you for your enquiry. Our air freight charges BOM-FRA are USD 2.85 per kg, all-in, transit 2 days.\nBest regards,\nDesk",
+      "body_kind": "plain",
+      "in_reply_to": "rfq",
+      "references": [
+        "rfq"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [
+        "mx.google.com; dkim=pass header.i=@translog.example; dmarc=pass header.from=translog.example"
+      ],
+      "attachments": [],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "QUOTED",
+        "owner": "customer",
+        "employee_quote": "quote"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      },
+      {
+        "key": "quote",
+        "intake": "exclude",
+        "category": "internal"
+      }
+    ]
+  }
+}

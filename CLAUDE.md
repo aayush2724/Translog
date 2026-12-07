@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 An air-freight quotation desk that runs in production. A client emails a monitored Gmail mailbox. The desk extracts the shipment with an LLM, validates it deterministically, drafts clarifications, searches real WebCargo rates through a browser worker, and recommends one rate. A named person must approve every outbound mail.
 
-The LLM's only job is to turn email into structured fields. Validation, goods type, filtering, ranking, approval and sending are all deterministic code or explicit human action. Never move one of those decisions into a model call.
+The LLM's only job is to turn email into structured fields. Those fields may include typed, evidence-cited observations about what a message says: a claim plus the cited message id and a verbatim span, which deterministic code validates independently (`docs/conversation-intelligence-plan.md` §6). Validation, goods type, filtering, ranking, approval and sending are all deterministic code or explicit human action. So are admitting, excluding, linking or merging, completing and reopening a conversation. Never move one of those decisions into a model call. The model never has the authority to admit, exclude, merge, complete, reopen or send.
 
 ## Commands
 

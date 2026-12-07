@@ -21,7 +21,7 @@ from translog_quote.config import Settings, load_settings
 from translog_quote.config.settings import is_valid_account_id
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from datetime import datetime
 
     from translog_quote.config import GmailAccount
@@ -291,6 +291,33 @@ def build_inbound_router(
         ),
         store=shared,
         new_request_id=new_request_id,
+    )
+
+
+def build_offline_gmail_reader(
+    transport: Any,
+    *,
+    mailbox_address: str,
+    employee_review_addresses: Mapping[str, str] | None = None,
+    is_internal: Callable[[RawEmail], bool] | None = None,
+    seen: Callable[[str], bool] | None = None,
+) -> Any:
+    """The real Gmail source over a caller-supplied, already-offline transport.
+
+    For the conversation evaluation replay (``translog_quote.evaluation``) only.
+    It never builds a network transport and never reads a token. The caller
+    passes an in-memory transport that serves synthetic Gmail API payloads, so
+    the replay exercises the production parser, intake filters and employee
+    verification without contacting Google.
+    """
+    from translog_quote.adapters.email import GmailEmailSource
+
+    return GmailEmailSource(
+        transport,
+        mailbox_address=mailbox_address,
+        employee_review_addresses=employee_review_addresses,
+        is_internal=is_internal,
+        seen=seen,
     )
 
 

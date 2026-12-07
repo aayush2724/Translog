@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "case_id": "ADV-006",
+  "title": "Two independently priced shipments are two enquiries",
+  "split": "adversarial",
+  "counterparty_group": "sigma",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": "Q3. Split is by a person; the second enquiry shares the anchor."
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<adv006.rfq@mail.example>",
+      "gmail_id": "adv006rfq",
+      "thread": "adv006a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "air@sigma-exports.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Air freight quote - two shipments",
+      "body": "Please quote both:\n1) BOM-FRA 300 kg, 2 pallets\n2) DEL-JFK 150 kg, 6 cartons",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 300
+      }
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us"
+      },
+      {
+        "key": "e2",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      }
+    ]
+  }
+}
