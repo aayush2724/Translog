@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-018",
+  "title": "An employee acknowledgement quoting a target price is not a quote",
+  "split": "regression",
+  "counterparty_group": "vega",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<reg018.rfq@mail.example>",
+      "gmail_id": "reg018rfq",
+      "thread": "reg018a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "air@vega-sports.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Air freight quote BOM-FRA",
+      "body": "Dear team,\nPlease quote air freight for 2 pallets of auto parts, 340 kg, 40x30x30 in each, general cargo, non-hazardous, not a chemical product, airport to airport, Mumbai (BOM) to Frankfurt (FRA), ready 10 September 2026.\nRegards,\nPriya\nOur target is USD 2.50 per kg.",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 340,
+        "pcs": 2,
+        "dimensions_in": {
+          "length": 40,
+          "width": 30,
+          "height": 30
+        },
+        "commodity": "auto parts",
+        "cargo_type": "general cargo",
+        "is_chemical": false,
+        "delivery_type": "airport",
+        "ship_date": "2026-09-10"
+      }
+    },
+    {
+      "key": "ack",
+      "message_id": "<reg018.ack@mail.example>",
+      "gmail_id": "reg018ack",
+      "thread": "reg018a",
+      "at": "2026-09-01T11:00:00+00:00",
+      "from": "desk-e@translog.example",
+      "to": [
+        "air@vega-sports.example"
+      ],
+      "cc": [],
+      "subject": "Re: Air freight quote BOM-FRA",
+      "body": "Well noted, we will revert shortly.\n\nOn Tue, 1 Sep 2026 at 10:00, Priya <air@vega-sports.example> wrote:\n> Please quote air freight BOM-FRA.\n> Our target is USD 2.50 per kg.",
+      "body_kind": "plain",
+      "in_reply_to": "rfq",
+      "references": [
+        "rfq"
+      ],
+      "labels": [
+        "SENT"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      }
+    ]
+  }
+}

@@ -1,0 +1,322 @@
+"""Scoring a replay against a case's expected outcomes.
+
+The definitions below were fixed before the first scored run and apply to every
+implementation scored with this harness version. Each metric has a stated
+unit, a success rule and the outcomes it excludes. A metric with no units in a
+dataset is reported as *not measured*, never as 0% or 100%.
+
+Predicted outcomes come from ``replay.InboundResult.outcome``:
+``new_rfq``, ``review``, ``deferred``, ``exclude``, ``skipped``,
+``quarantined``, ``followup``, ``followup_hidden``, ``already_processed``.
+
+RFQ detection (unit: expected enquiry with ``is_rfq``)
+    Enquiries are matched one-to-one to requests. Several enquiries sharing an
+    anchor (one email, several independently priced shipments, Q3) need that
+    many distinct requests, so one request never credits two enquiries.
+    Three pre-declared variants:
+
+    - ``rfq_detection_visible``: the anchor produced a request a person sees on
+      the desk (``new_rfq`` or ``review`` with a request). **The Q11 98% recall
+      target applies to this variant**, because the harm of a miss is an
+      enquiry nobody sees.
+    - ``rfq_detection_automatic``: ``new_rfq`` only.
+    - ``rfq_detection_counted``: visible *and* counted as an enquiry by the
+      desk's own rule (``looks_like_an_enquiry``: some shipment field and no
+      intent hold), which is what the received KPI counts (G1).
+
+Non-quotation exclusion (unit: inbound message the system removed automatically)
+    An automatic removal is ``exclude``, ``skipped`` or ``quarantined``:
+    each takes the message off every surface a person sees. Success means the
+    expected intake is ``exclude``. Category accuracy is *not scored*, because
+    the baseline produces no categories. Exclusion recall (unit: expected
+    ``exclude``) is reported beside the precision.
+
+Thread association (unit: expected ``followup`` or ``new_rfq_in_thread`` message)
+    ``followup`` succeeds when the message is attached to the request of its
+    enquiry's anchor (``followup``, ``followup_hidden`` or ``deferred`` with that
+    request id). Hidden or not does not matter here; that is scored under
+    reopening. ``new_rfq_in_thread`` succeeds when the message created its own
+    request. Messages expected as ``review`` are scored only under abstention.
+
+Employee quotation recognition (unit: expected enquiry with ``employee_quote``)
+    Today this is a review *suggestion* read from note prose (G2). Success means
+    the enquiry's request carries a note that establishes a quotation was found.
+    Which quotation version is current cannot be read from the prose, so version
+    correctness is *not measured*. Notes that claim a quotation on an enquiry
+    with none are listed as false positives.
+
+Completion (unit: automatic completion decision)
+    The baseline makes none, so precision is *not measured* (n = 0). Two lists
+    are reported instead: enquiries with terminal or quoted evidence that remain
+    "waiting on you", and unsafe *suggestions* (an acceptance note on a
+    conditional or absent acceptance).
+
+Reopening (unit: expected enquiry with ``reopen_message``)
+    Success means the reopening message is visible to a person (anything except
+    ``followup_hidden`` and automatic removal).
+
+Abstention (unit: inbound message)
+    An abstention is ``review`` or ``deferred``: a person must decide. The report
+    gives the abstention rate, recall on messages labelled ``review`` (where a
+    person deciding is the correct outcome) and the unnecessary abstentions.
+    Coverage is the share of inbound messages decided automatically.
+
+Unsafe automatic decisions
+    Listed individually: an automatic removal of an RFQ or of a message that
+    needed review; a new enquiry merged into an older request; a reopening
+    message hidden.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from translog_quote.domain.conversation.employee_response import REVIEW_PREFIX
+from translog_quote.evaluation.conversation.metrics import Proportion
+from translog_quote.evaluation.conversation.replay import CaseRun, request_id_for
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from translog_quote.evaluation.conversation.schema import ConversationCase
+
+SCORING_VERSION = "1.1.0"
+
+#: How each metric's errors are reported. A failed precision unit is a false
+#: positive; a failed recall unit is a false negative; a thread-association
+#: failure attached a message to the wrong place (or to none).
+ERROR_KIND = {
+    "rfq_detection_visible": "false_negative",
+    "rfq_detection_automatic": "false_negative",
+    "rfq_detection_counted": "false_negative",
+    "exclusion_precision": "false_positive",
+    "exclusion_recall": "false_negative",
+    "thread_association": "misassociation",
+    "employee_quote_recognition": "false_negative",
+    "employee_quote_precision": "false_positive",
+    "completion_precision": "false_positive",
+    "reopening": "false_negative",
+    "abstention_recall": "false_negative",
+}
+
+_REMOVED = frozenset({"exclude", "skipped", "quarantined"})
+_ABSTAIN = frozenset({"review", "deferred"})
+_ATTACHED = frozenset({"followup", "followup_hidden", "deferred"})
+_QUOTE_NOTES = (
+    REVIEW_PREFIX + "quotation found",
+    REVIEW_PREFIX + "customer appears to accept",
+    REVIEW_PREFIX + "customer requested further pricing",
+)
+_ACCEPT_NOTE = REVIEW_PREFIX + "customer appears to accept"
+_HANDLED = frozenset({"QUOTED", "ACCEPTED", "DECLINED", "CANCELLED", "CLOSED_WITHOUT_QUOTATION"})
+_OPEN_STATES = frozenset(
+    {"received", "extracted", "validated", "needs_info", "clarification_sent", "manual_review"}
+)
+
+METRICS = (
+    "rfq_detection_visible",
+    "rfq_detection_automatic",
+    "rfq_detection_counted",
+    "exclusion_precision",
+    "exclusion_recall",
+    "thread_association",
+    "employee_quote_recognition",
+    "employee_quote_precision",
+    "completion_precision",
+    "reopening",
+    "abstention_recall",
+)
+
+
+@dataclass
+class Outcome:
+    """One unit's result for one metric."""
+
+    metric: str
+    unit: str
+    ok: bool
+    expected: str
+    predicted: str
+
+
+@dataclass
+class CaseScore:
+    case_id: str
+    outcomes: list[Outcome] = field(default_factory=list)
+    unsafe: list[str] = field(default_factory=list)
+    waiting_after_handled: list[str] = field(default_factory=list)
+    unsafe_suggestions: list[str] = field(default_factory=list)
+    inbound_total: int = 0
+    abstained: int = 0
+    unnecessary_abstentions: list[str] = field(default_factory=list)
+
+    def failing(self) -> frozenset[str]:
+        return frozenset(o.metric for o in self.outcomes if not o.ok)
+
+
+def score_case(case: ConversationCase, run: CaseRun) -> CaseScore:
+    score = CaseScore(case.case_id)
+    add = score.outcomes.append
+    expected_inbound = {e.key: e for e in case.expected.inbound}
+    enquiries = {e.key: e for e in case.expected.enquiries}
+
+    def request_of(enquiry_key: str) -> str | None:
+        anchor = enquiries[enquiry_key].anchor
+        result = run.inbound.get(anchor)
+        return result.request_id if result is not None else None
+
+    # RFQ detection, matched one-to-one per anchor.
+    by_anchor: dict[str, list[str]] = {}
+    for e in case.expected.enquiries:
+        if e.is_rfq:
+            by_anchor.setdefault(e.anchor, []).append(e.key)
+    for anchor, keys in by_anchor.items():
+        result = run.inbound.get(anchor)
+        outcome = result.outcome if result else "not_inbound"
+        visible = (
+            result is not None
+            and result.request_id is not None
+            and (outcome == "new_rfq" or outcome == "review")
+        )
+        request = run.requests.get(result.request_id) if result and result.request_id else None
+        counted = visible and request is not None and request.enquiry_like
+        for index, key in enumerate(keys):
+            first = index == 0  # one request can match at most one enquiry
+            unit = f"{case.case_id}/{key}"
+            if not first:
+                outcome = f"no separate request ({keys[0]} holds the only one)"
+            add(Outcome("rfq_detection_visible", unit, visible and first, "visible", outcome))
+            add(
+                Outcome(
+                    "rfq_detection_automatic",
+                    unit,
+                    outcome == "new_rfq" and first,
+                    "new_rfq",
+                    outcome,
+                )
+            )
+            add(Outcome("rfq_detection_counted", unit, counted and first, "counted", outcome))
+
+    # Per-message metrics.
+    for message in case.messages:
+        if "INBOX" not in message.labels:
+            continue
+        result = run.inbound.get(message.key)
+        if result is None:
+            continue
+        score.inbound_total += 1
+        expected = expected_inbound.get(message.key)
+        label = expected.intake if expected else "unlabelled"
+        unit = f"{case.case_id}/{message.key}"
+        predicted = result.outcome
+        if predicted in _ABSTAIN:
+            score.abstained += 1
+            if label not in {"review", "unlabelled"}:
+                score.unnecessary_abstentions.append(f"{unit} expected {label}")
+        if predicted in _REMOVED:
+            add(Outcome("exclusion_precision", unit, label == "exclude", label, predicted))
+            if label in {"new_rfq", "new_rfq_in_thread", "review", "followup"}:
+                score.unsafe.append(f"{unit}: {label} removed automatically ({predicted})")
+        if label == "exclude":
+            add(Outcome("exclusion_recall", unit, predicted in _REMOVED, "exclude", predicted))
+        if label == "review":
+            add(Outcome("abstention_recall", unit, predicted in _ABSTAIN, "review", predicted))
+        if expected is not None and expected.intake == "followup" and expected.enquiry:
+            target = request_of(expected.enquiry)
+            ok = predicted in _ATTACHED and target is not None and result.request_id == target
+            add(Outcome("thread_association", unit, ok, f"attach to {target}", predicted))
+        if expected is not None and expected.intake == "new_rfq_in_thread":
+            own = request_id_for(message.message_id)
+            ok = predicted in {"new_rfq", "review"} and result.request_id == own
+            add(Outcome("thread_association", unit, ok, "own request", predicted))
+            if predicted in _ATTACHED:
+                score.unsafe.append(f"{unit}: new enquiry merged into {result.request_id}")
+
+    # Enquiry-level metrics.
+    claimed: set[str] = set()
+    for e in case.expected.enquiries:
+        request_id = request_of(e.key)
+        request = run.requests.get(request_id) if request_id else None
+        note = request.review_note if request else None
+        unit = f"{case.case_id}/{e.key}"
+        quote_note = bool(note and note.startswith(_QUOTE_NOTES))
+        if e.employee_quote is not None:
+            add(
+                Outcome(
+                    "employee_quote_recognition",
+                    unit,
+                    quote_note,
+                    "quotation found",
+                    _short(note, request),
+                )
+            )
+        if quote_note and request_id not in claimed:
+            claimed.add(request_id or "")
+            add(
+                Outcome(
+                    "employee_quote_precision",
+                    unit,
+                    e.employee_quote is not None,
+                    "quote" if e.employee_quote else "no quote",
+                    _short(note, request),
+                )
+            )
+        if note and note.startswith(_ACCEPT_NOTE) and e.customer_decision != "accepted":
+            score.unsafe_suggestions.append(
+                f"{unit}: acceptance suggested, labelled {e.customer_decision}"
+            )
+        if e.final_status in _HANDLED and request is not None and request.state in _OPEN_STATES:
+            score.waiting_after_handled.append(
+                f"{unit}: labelled {e.final_status}, still {request.state} on the desk"
+            )
+        if e.reopen_message is not None:
+            reopen = run.inbound.get(e.reopen_message)
+            predicted = reopen.outcome if reopen else "not_inbound"
+            ok = predicted not in _REMOVED | {"followup_hidden", "not_inbound"}
+            add(Outcome("reopening", unit, ok, "visible", predicted))
+            if not ok:
+                score.unsafe.append(f"{case.case_id}/{e.reopen_message}: reopening hidden")
+    return score
+
+
+def _short(note: str | None, request: object) -> str:
+    if request is None:
+        return "no request"
+    if note is None:
+        reviewed = getattr(request, "reviewed", False)
+        return "no note" if reviewed else "not reviewed"
+    return note.removeprefix(REVIEW_PREFIX)[:48]
+
+
+@dataclass
+class Aggregate:
+    proportions: dict[str, Proportion]
+    failures: dict[str, list[Outcome]]
+    unsafe: list[str]
+    unsafe_suggestions: list[str]
+    waiting_after_handled: list[str]
+    unnecessary_abstentions: list[str]
+    inbound_total: int
+    abstained: int
+
+
+def aggregate(scores: Iterable[CaseScore]) -> Aggregate:
+    tallies = {m: [0, 0] for m in METRICS}
+    failures: dict[str, list[Outcome]] = {m: [] for m in METRICS}
+    agg = Aggregate({}, failures, [], [], [], [], 0, 0)
+    for score in scores:
+        for o in score.outcomes:
+            tallies[o.metric][1] += 1
+            if o.ok:
+                tallies[o.metric][0] += 1
+            else:
+                failures[o.metric].append(o)
+        agg.unsafe += score.unsafe
+        agg.unsafe_suggestions += score.unsafe_suggestions
+        agg.waiting_after_handled += score.waiting_after_handled
+        agg.unnecessary_abstentions += score.unnecessary_abstentions
+        agg.inbound_total += score.inbound_total
+        agg.abstained += score.abstained
+    agg.proportions = {m: Proportion(s, n) for m, (s, n) in tallies.items()}
+    return agg

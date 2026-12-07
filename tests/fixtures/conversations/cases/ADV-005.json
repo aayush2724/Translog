@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "case_id": "ADV-005",
+  "title": "Conditional acceptance is not acceptance",
+  "split": "adversarial",
+  "counterparty_group": "rhea",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<adv005.rfq@mail.example>",
+      "gmail_id": "adv005rfq",
+      "thread": "adv005a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "air@rhea-instruments.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Air freight quote BOM-FRA",
+      "body": "Dear team,\nPlease quote air freight for 2 pallets of auto parts, 340 kg, 40x30x30 in each, general cargo, non-hazardous, not a chemical product, airport to airport, Mumbai (BOM) to Frankfurt (FRA), ready 10 September 2026.\nRegards,\nPriya",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 340,
+        "pcs": 2,
+        "dimensions_in": {
+          "length": 40,
+          "width": 30,
+          "height": 30
+        },
+        "commodity": "auto parts",
+        "cargo_type": "general cargo",
+        "is_chemical": false,
+        "delivery_type": "airport",
+        "ship_date": "2026-09-10"
+      }
+    },
+    {
+      "key": "quote",
+      "message_id": "<adv005.quote@mail.example>",
+      "gmail_id": "adv005quote",
+      "thread": "adv005a",
+      "at": "2026-09-01T11:00:00+00:00",
+      "from": "desk-e@translog.example",
+      "to": [
+        "air@rhea-instruments.example"
+      ],
+      "cc": [],
+      "subject": "Re: Air freight quote BOM-FRA",
+      "body": "Dear Priya,\nThank you for your enquiry. Our air freight charges BOM-FRA are USD 2.85 per kg, all-in, transit 2 days.\nBest regards,\nDesk",
+      "body_kind": "plain",
+      "in_reply_to": "rfq",
+      "references": [
+        "rfq"
+      ],
+      "labels": [
+        "SENT"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {}
+    },
+    {
+      "key": "cond",
+      "message_id": "<adv005.cond@mail.example>",
+      "gmail_id": "adv005cond",
+      "thread": "adv005a",
+      "at": "2026-09-01T12:00:00+00:00",
+      "from": "air@rhea-instruments.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Re: Air freight quote BOM-FRA",
+      "body": "We accept your quotation provided transit is under 2 days. Please confirm.",
+      "body_kind": "plain",
+      "in_reply_to": "quote",
+      "references": [
+        "rfq",
+        "quote"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "QUOTED",
+        "owner": "us",
+        "employee_quote": "quote",
+        "customer_decision": "conditional"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      },
+      {
+        "key": "cond",
+        "intake": "followup",
+        "enquiry": "e1"
+      }
+    ]
+  }
+}

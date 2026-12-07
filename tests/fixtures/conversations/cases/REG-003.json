@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-003",
+  "title": "Implicit air RFQ without the word quote",
+  "split": "regression",
+  "counterparty_group": "cobalt",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [
+      "G1"
+    ],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<reg003.rfq@mail.example>",
+      "gmail_id": "reg003rfq",
+      "thread": "reg003a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "ship@cobalt-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "BOM to FRA next week",
+      "body": "Hi, can you move 2 pallets BOM to FRA next week? 340 kg total, 40x30x30 in. Thanks",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 340,
+        "pcs": 2,
+        "dimensions_in": {
+          "length": 40,
+          "width": 30,
+          "height": 30
+        }
+      }
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      }
+    ]
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-004",
+  "title": "Carrier status notification",
+  "split": "regression",
+  "counterparty_group": "carrier-a",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "status",
+      "message_id": "<reg004.status@mail.example>",
+      "gmail_id": "reg004status",
+      "thread": "reg004a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "cargo-tracking@skyline-air.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Status notification for AWB 176-12345675",
+      "body": "AWB 176-12345675 departed BOM at 02:10 and is in transit to FRA.",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [],
+    "inbound": [
+      {
+        "key": "status",
+        "intake": "exclude",
+        "category": "carrier_status"
+      }
+    ]
+  }
+}

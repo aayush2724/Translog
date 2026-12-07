@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-006",
+  "title": "Sea FCL RFQ counts as received, manual",
+  "split": "regression",
+  "counterparty_group": "delta",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<reg006.rfq@mail.example>",
+      "gmail_id": "reg006rfq",
+      "thread": "reg006a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "imports@delta-textiles.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Quote request FCL Nhava Sheva - Hamburg",
+      "body": "Please quote 1x40HC FCL Nhava Sheva to Hamburg, cargo ready 15 September.",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "Nhava Sheva",
+        "destination": "Hamburg",
+        "cargo_type": "FCL"
+      }
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us",
+        "freight": "sea"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      }
+    ]
+  }
+}

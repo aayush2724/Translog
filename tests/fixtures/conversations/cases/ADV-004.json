@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "case_id": "ADV-004",
+  "title": "References naming two enquiries go to a person",
+  "split": "adversarial",
+  "counterparty_group": "quartz",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": "Revised before scoring: the first draft replied to message a, and In-Reply-To settles ownership by design (correlation.py:76-84), so it tested the wrong rule. That shape is kept as ADV-007."
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "a",
+      "message_id": "<adv004.a@mail.example>",
+      "gmail_id": "adv004a",
+      "thread": "adv004a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "air@quartz-labs.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Air freight quote BOM-FRA",
+      "body": "Dear team,\nPlease quote air freight for 2 pallets of auto parts, 340 kg, 40x30x30 in each, general cargo, non-hazardous, not a chemical product, airport to airport, Mumbai (BOM) to Frankfurt (FRA), ready 10 September 2026.\nRegards,\nPriya",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 340,
+        "pcs": 2,
+        "dimensions_in": {
+          "length": 40,
+          "width": 30,
+          "height": 30
+        },
+        "commodity": "auto parts",
+        "cargo_type": "general cargo",
+        "is_chemical": false,
+        "delivery_type": "airport",
+        "ship_date": "2026-09-10"
+      }
+    },
+    {
+      "key": "b",
+      "message_id": "<adv004.b@mail.example>",
+      "gmail_id": "adv004b",
+      "thread": "adv004b",
+      "at": "2026-09-01T11:00:00+00:00",
+      "from": "air@quartz-labs.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Air freight quote DEL-LHR",
+      "body": "Please quote air freight DEL to LHR, 90 kg.",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {
+        "origin": "DEL",
+        "destination": "LHR",
+        "weight_kg": 90
+      }
+    },
+    {
+      "key": "both",
+      "message_id": "<adv004.both@mail.example>",
+      "gmail_id": "adv004both",
+      "thread": "adv004a",
+      "at": "2026-09-01T12:00:00+00:00",
+      "from": "air@quartz-labs.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Re: our two shipments",
+      "body": "Any news on both?",
+      "body_kind": "plain",
+      "in_reply_to": "<internal-fwd.77@quartz-labs.example>",
+      "references": [
+        "a",
+        "b",
+        "<internal-fwd.77@quartz-labs.example>"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "a",
+        "final_status": "OPEN",
+        "owner": "us"
+      },
+      {
+        "key": "e2",
+        "anchor": "b",
+        "final_status": "OPEN",
+        "owner": "us"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "a",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      },
+      {
+        "key": "b",
+        "intake": "new_rfq",
+        "enquiry": "e2"
+      },
+      {
+        "key": "both",
+        "intake": "review"
+      }
+    ]
+  }
+}

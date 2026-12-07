@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "case_id": "REG-016",
+  "title": "Follow-up whose original is not in the mailbox",
+  "split": "regression",
+  "counterparty_group": "lumen",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m1",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [],
+    "notes": ""
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "chase",
+      "message_id": "<reg016.chase@mail.example>",
+      "gmail_id": "reg016chase",
+      "thread": "reg016a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "air@lumen-labs.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Re: Air freight BOM-AMS",
+      "body": "Following up on our request from last week - any update?",
+      "body_kind": "plain",
+      "in_reply_to": "<lost-original.42@lumen-labs.example>",
+      "references": [
+        "<lost-original.42@lumen-labs.example>"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [],
+    "inbound": [
+      {
+        "key": "chase",
+        "intake": "review"
+      }
+    ]
+  }
+}
