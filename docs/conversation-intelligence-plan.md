@@ -2191,6 +2191,67 @@ received count unchanged and resolved the successor without sending (§13.7).
 | Regression tests | Existing: `test_quotation_intent.py`, `test_booking_scope.py`, `test_correlation.py`, `test_edge_case_sweep.py`, `test_extraction_examples.py`, `test_gmail_email_source.py`, `test_clarification_loop.py`, `test_web_live.py`, the architecture tests (layering, imports, ports). New: `test_intent_rules.py` (a table test for each of I1–I13); `test_evidence_validator.py` (V1–V9, including homoglyphs and quoted-history traps); a property test that no exclusion occurs while an affirmed customer RFQ observation exists; a property test that model unavailability leads to today's behaviour; `test_roles.py` (SENT, DMARC/DKIM, duplicated Authentication-Results header, `unverified_internal`); a test that legacy-mode decisions equal c10d3b2 decisions on the full fixture corpus |
 | Acceptance | With mode `off`: zero behaviour difference versus c10d3b2 on the whole suite and on the replay (A8). With the candidate on the test set at the M2 gate: A1 lower bound ≥ 98%, and A2 met for each category proposed for M6 (others stay at `suggest`), A9 and A10. Cost (A11) within budget. The live OpenRouter test (`pytest -m live`) runs only with the owner's approval. |
 
+
+#### M2-B as implemented (2026-12-08, local commit, not pushed or deployed)
+
+**Scope shipped:** the engine and its seam, with mode `off` only. Routing is
+unchanged. No model is called for conversations, and nothing is persisted:
+no new audit event, no `ci:*` key, no new stored field. Rollback is therefore
+trivially safe.
+
+**What was built:**
+- **Domain** (`domain/conversation/`):
+  - `observation.py`: §6.1 and §6.2 schemas, frozen with `extra="forbid"`, prompt version `m2b-observe-1`.
+  - `text.py`: `current_text` (§8.2).
+  - `evidence.py`: V1–V9.
+  - `roles.py`: §7.1 and §7.4.
+  - `rules.py`: I1–I13, `INTENT_RULES_VERSION = m2b-intent-1`.
+  - `policy.py`: automation ceilings.
+  - `observe_prompt.py`: nonce delimiters, 12-message and 12,000-character bounds, and the cache key.
+- **Port:** `ConversationObserver`.
+- **Adapters** (`adapters/extraction/observer.py`): OpenRouter over the existing `ChatTransport`, a scripted test fake, and a replay cache.
+- **Seam:** `pipeline/intent_decider.py`. `InboundRouter` reads intent through an `IntentDecider`. `LegacyIntentDecider`, the default and the meaning of mode `off`, returns exactly `quotation_intent` and `requests_new_quotation`. `CandidateIntentDecider` is built only in tests.
+- **Facts:** `InboundFacts` gains `labels`, `authentication_results` (the first header) and `desk_header`, read from headers already fetched. They are never stored.
+- **Settings:** `ConversationSettings`.
+  - `mode: Literal["off"]`.
+  - `max_model_calls_per_account_per_day = 100`. This is a placeholder that has not been measured, because M1-B has not run.
+
+**Deviations from the table above, and why:**
+- **The observer is its own port**, not `ExtractionPort.observe_conversation`. Existing extractors and fakes stay untouched, and "no observer" means today's behaviour.
+- **The legacy splitters stay.** `current_text` is standalone and only the candidate uses it, so mode `off` is unchanged.
+- **The A8 baseline is the M2-A head (`54280bc`), not c10d3b2.** M2-A changed routing on purpose, so equality with c10d3b2 cannot hold.
+- **Rule-order guards:**
+  - I7 and I8 do not admit when the regex reads OPERATIONAL; that conflict goes to I11.
+  - I10 does not exclude when the regex reads QUOTATION.
+  - I12 admits on the regex whenever I7 and I11 did not fire.
+- **Stricter exclusion block.** Any RFQ-kind observation, of any author, polarity or validity, blocks exclusion.
+- **No `supplier` role yet.** It needs a correlated employee rate request (M3). Until then a supplier offer cannot support an exclusion.
+- **The candidate sees the inbound message alone.** Reconstruction is M3; this is the §7.3 missing-anchor case.
+  - I8's "RFQ_DETAILS with 2 extracted fields" branch never fires there, because extraction runs after routing. Those messages fall to I13 review.
+  - A model-only I8 admission is E1, so `suggest`, so held for a person.
+- **Candidate mapping onto the router.**
+  - An exclusion below `auto` is held for a person, never dropped.
+  - I2 keeps the router's own deterministic handling.
+  - DEFER raises `TransientFailure`, so the message is not committed.
+
+**Tests:**
+- `test_evidence_validator.py`: splitter cases, V1–V9, homoglyph and zero-width text, quoted acceptance, injection.
+- `test_roles.py`: role order, plus parity with the adapter's `_verified_employee_inbox` on 11 header sets, including the §7.4 spoofing cases.
+- `test_intent_rules.py`: the rule table, policy, and seeded property tests. `hypothesis` is not a dependency. The tests cover no exclusion while an RFQ observation exists, and model unavailability never leading to exclusion.
+- `test_intent_decider.py`:
+  - the legacy reading equals the regex on all 70 corpus messages;
+  - candidate mapping, DEFER at the router, injection and quoted acceptance;
+  - the OpenRouter observer against a fake transport, and the cache.
+
+**Acceptance status:**
+- **A8, met for mode `off`.**
+  - The full suite passes.
+  - The frozen replay is identical to the baseline: digest `0bf4c14e…`, the same failing cases ADV-006, REG-002, REG-003 and REG-012, and no unsafe decisions.
+  - The strict xfails are unchanged. G1, G19 and the G7 automatic reading are not fixed by mode `off`, so their markers stay.
+- **The deterministic part of A10 is demonstrated** with synthetic cases: V2, V9, homoglyphs, the role spoofing cases, and both invariants.
+- **Not measured: A1, A2, A9 and A11.** They need M1-B (real-data authorisation D1, labellers D2) and an authorised model run. The scripted observer is never scored, because its observations are hand-written.
+- **Corpus coverage for the splitter is thin.** Only 2 of 70 fixture messages carry quoted history. Both splitters agree on them.
+
 ### M3: Conversation outcome engine and safe reconciliation
 
 | Item | Content |

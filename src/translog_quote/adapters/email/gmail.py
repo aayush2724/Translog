@@ -1673,7 +1673,14 @@ class GmailEmailSource:
                         read += 1
                         info = replace(info, status="read", text=text)
             infos.append(info)
-        return InboundFacts(attachments=tuple(infos), auto_submitted=_is_auto_submitted(headers))
+        labels = full.get("labelIds")
+        return InboundFacts(
+            attachments=tuple(infos),
+            auto_submitted=_is_auto_submitted(headers),
+            labels=tuple(str(label) for label in labels) if isinstance(labels, list) else (),
+            authentication_results=headers.get("authentication-results", ""),
+            desk_header="x-translog-request-id" in headers,
+        )
 
     def _budget_spent(self) -> bool:
         return self._get_budget is not None and self.last_gets + 1 >= self._get_budget
