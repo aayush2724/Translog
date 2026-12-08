@@ -352,6 +352,24 @@ checkAsync("unavailable history does not look like an empty desk", async () => {
   eq(empty.textContent, "Historical request data is unavailable or incomplete.", "history status");
 });
 
+checkAsync("requests nobody handled are grouped as Unassigned, and that pill filters to them", async () => {
+  const t = load(() => okReply({ requests: [
+    { request_id: "R-1", handled_by: "Asha", status: "Quoted" },
+    { request_id: "R-2", handled_by: null, status: "Pending" },
+    { request_id: "R-3", status: "Pending" },
+  ], history_availability: { complete: true } }));
+  await t.loadHandlers();
+  const pills = t.holderFor("handler-pills").children;
+  const labels = pills.map((p) => p.textContent);
+  eq(labels.some((l) => /null/.test(l)), false, "no pill reads null");
+  const unassigned = pills.find((p) => /^Unassigned/.test(p.textContent));
+  eq(Boolean(unassigned) && /2/.test(unassigned.textContent), true, "two unassigned");
+  unassigned.listeners.click.forEach((fn) => fn());
+  const rows = t.holderFor("handlers-body").children;
+  eq(rows.length, 2, "the pill shows the two unassigned requests");
+  eq(rows[0].children[0].attrs["data-label"], "Request", "cells carry their column name");
+});
+
 (async () => {
   for (const [name, fn] of asyncChecks) {
     try { await fn(); console.log(`  ok   ${name}`); }

@@ -82,3 +82,19 @@ def is_acknowledgement_only(current_text: str) -> bool:
     """A message that only says thanks or noted. It is shown on the original,
     and it does not reopen anything (R-VIS-1)."""
     return bool(_ACKNOWLEDGEMENT_ONLY.fullmatch(current_text))
+
+
+#: The start of the note on a successor that a person opened from the desk
+#: ("Mark as unresolved"), as opposed to one the customer's reply opened. It
+#: begins with the intent-review phrase, so a rollback desk (which reads only
+#: that phrase) lists it as held and uncounted, never twice. Detected by
+#: prefix only: every note on a request is written by the desk, and the prefix
+#: never begins with message text, so mail cannot forge it.
+MARKED_UNRESOLVED_PREFIX = (
+    "Quotation intent or original conversation requires review: marked unresolved by "
+)
+
+
+def is_marked_unresolved(notes: tuple[str, ...] | list[str]) -> bool:
+    """Whether a person, not a customer reply, reopened this successor."""
+    return any(n.startswith(MARKED_UNRESOLVED_PREFIX) for n in notes)
