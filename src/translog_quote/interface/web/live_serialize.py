@@ -868,6 +868,52 @@ def counts_as_enquiry(request: LiveRequest) -> bool:
     return request.looks_like_an_enquiry or request.state is RequestState.RESOLVED
 
 
+_INTENT_REVIEW = "Quotation intent or original conversation requires review"
+
+
+def uncertain_correspondence(request: LiveRequest) -> bool:
+    """Listed for a person but not counted.
+
+    Exactly the rows the Pending list showed that the totals do not count:
+    correspondence whose quotation intent or original conversation a person
+    must confirm (an attachment-only message, a reply whose original is
+    missing, a reopened conversation), and anything that reads as an enquiry
+    but was reviewed as not one while still open. Shown in its own group, so
+    nothing that used to be listed is hidden and none of it inflates the
+    totals. Defined as the complement so the two groups can never overlap or
+    leave a gap."""
+    return not counts_as_enquiry(request) and (
+        request.looks_like_an_enquiry
+        or any(_INTENT_REVIEW in n for n in request.manual_review_notes)
+    )
+
+
+def counted_representatives(
+    owners: Iterable[tuple[str | None, LiveSession | HistoricalMailbox]],
+) -> dict[str, tuple[str | None, str]]:
+    """The one request each counted enquiry is counted as, by base id.
+
+    The same client email delivered to several mailboxes is one enquiry. Its
+    representative is the first *counted* copy in owner order, so a copy that is
+    not itself an enquiry (an intent hold, an unrelated message) can never take
+    the place of a genuine one. The desk totals and the Pending list count use
+    this one map, so the Pending tile and the Pending list cannot disagree. The
+    archive and the per-mailbox totals keep every mailbox's copy, by design."""
+    chosen: dict[str, tuple[str | None, str]] = {}
+    for account, sess in owners:
+        for request in sess.requests.values():
+            if not _on_desk(sess, request) or not counts_as_enquiry(request):
+                continue
+            chosen.setdefault(base_request_id(request.request_id), (account, request.request_id))
+    return chosen
+
+
+def _on_desk(sess: LiveSession | HistoricalMailbox, request: LiveRequest) -> bool:
+    if is_shipment_status(request.subject):
+        return False
+    return sess.operations_mode or sess.in_demonstration(request.request_id)
+
+
 def add_to_desk_counts(
     counts: Json,
     request: LiveRequest,
@@ -1488,6 +1534,11 @@ def request_summary(
             "Quotation intent or original conversation requires review" in n
             for n in request.manual_review_notes
         ),
+        # The desk's two eligibility predicates, so the page never re-derives
+        # them: `counted` rows are what the totals count (per mailbox), and
+        # `uncertain` rows are listed in their own group, never counted.
+        "counted": counts_as_enquiry(request),
+        "uncertain": uncertain_correspondence(request),
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )
@@ -1599,6 +1650,11 @@ def request_detail(session: LiveSession | HistoricalMailbox, request: LiveReques
             "Quotation intent or original conversation requires review" in n
             for n in request.manual_review_notes
         ),
+        # The desk's two eligibility predicates, so the page never re-derives
+        # them: `counted` rows are what the totals count (per mailbox), and
+        # `uncertain` rows are listed in their own group, never counted.
+        "counted": counts_as_enquiry(request),
+        "uncertain": uncertain_correspondence(request),
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )
@@ -1993,10 +2049,13 @@ def _multi_snapshot(
     # keeps ``received = pending + quoted + closed`` (one representative, one
     # bucket). On a single-account (slot-filtered) view base ids are already
     # unique, so this never changes that view's totals.
-    counted_base_ids: set[str] = set()
-    for account_id, sess in session.sessions.items():
-        if account_filter is not None and account_id != account_filter:
-            continue
+    in_scope = [
+        (account_id, sess)
+        for account_id, sess in session.sessions.items()
+        if account_filter is None or account_id == account_filter
+    ]
+    representatives = counted_representatives(in_scope)
+    for account_id, sess in in_scope:
         at = now or sess.now()
         sea_markers = sea_markers_by_request(sess.audit.events)
         first_seen = first_seen_by_request(sess.audit.events)
@@ -2008,11 +2067,13 @@ def _multi_snapshot(
         for request in followed:
             if is_shipment_status(request.subject):
                 continue
-            base = base_request_id(request.request_id)
-            if base not in counted_base_ids:
-                if request.looks_like_an_enquiry or request.reconciliation is None:
-                    counted_base_ids.add(base)
+            representative = representatives.get(base_request_id(request.request_id))
+            duplicate_of = None
+            if representative == (account_id, request.request_id):
                 add_to_desk_counts(counts, request, sea_markers, handled)
+            elif representative is not None and counts_as_enquiry(request):
+                # Another mailbox's copy of an enquiry counted once, there.
+                duplicate_of = representative[1]
             # Two groups only: History is terminal/completed (settled, or restored
             # already terminal) and only while inside its HISTORY_RETENTION
             # window; Active is everything else, any age. A live-settled request
@@ -2025,12 +2086,14 @@ def _multi_snapshot(
                     sess, request, sea_markers, first_seen, handled, show_handler=show_handler
                 )
                 row["account"] = account_id
+                row["duplicate_of"] = duplicate_of
                 history_rows.append(row)
             else:
                 row = request_summary(
                     sess, request, sea_markers, first_seen, handled, show_handler=show_handler
                 )
                 row["account"] = account_id
+                row["duplicate_of"] = duplicate_of
                 active_pairs.append((_activity_at(request), row))
     # Newest activity first, across all accounts.
     active_rows = [row for _, row in sorted(active_pairs, key=lambda pair: pair[0], reverse=True)]

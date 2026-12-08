@@ -609,34 +609,82 @@ function renderDashboard() {
      so there is no "Other messages" group to render. The `is_enquiry` filter is
      kept as a defensive belt: should anything non-enquiry ever slip through, it
      is dropped from the view rather than exposed as a raw Gmail message. */
-  const enquiries = snap.requests.filter((r) => r.is_enquiry || r.intent_review_required);
+  const enquiries = snap.requests.filter((r) => isCounted(r) || isUncertain(r));
   const shown = enquiries.filter(matchesFilter);
   const filtering = isFiltering();
+  /* The Pending number counts what the Pending tile counts (the server's
+     counts_as_enquiry, one copy per enquiry across mailboxes). Correspondence a
+     person must confirm first is listed in its own group below and is not
+     counted, so it can neither hide a possible enquiry nor inflate the tile. */
+  const pendingRows = enquiries.filter(isCounted);
+  const pendingShown = shown.filter(isCounted);
+  const uncertainShown = shown.filter((r) => !isCounted(r));
+  const pendingTotal = tallyPending(pendingRows, false);
+  const oneMailbox = Boolean(ui.filter.account
+    || (ui.mailboxPending && ui.mailboxPending.account !== ALL_MAILBOXES));
+  const pendingCount = tallyPending(pendingShown, oneMailbox);
+  const copies = pendingShown.length - pendingCount;
 
   /* Pending is the panel the page is for: boxed and headed as such, always
      there, its requests segregated by whose move it is. The backend sorts,
      newest activity first, within each group. An empty desk shows the empty
      state inside the band, so the skeleton of the page never changes. */
-  const attention = shown.filter((r) => pendingGroup(r) === "you").length;
+  const attention = pendingShown.filter((r) => pendingGroup(r) === "you").length;
   let body;
-  if (!enquiries.length) body = [emptyState()];
-  else if (!shown.length) {
+  if (!pendingRows.length) body = [emptyState()];
+  else if (!pendingShown.length) {
     body = [el("p", { class: "muted small" },
       "No pending request matches the filters. Completed ones that do are listed below.")];
-  } else body = pendingGroups(shown);
+  } else body = pendingGroups(pendingShown);
   const pendingSection = el("section", { class: "active-band", "aria-label": "Pending requests" },
     el("div", { class: "active-head" },
       el("h2", { class: "group-head" }, "Pending"),
       el("span", { class: "active-count" },
-        filtering && enquiries.length ? `${shown.length} of ${enquiries.length}` : String(enquiries.length)),
+        filtering && pendingRows.length ? `${pendingCount} of ${pendingTotal}` : String(pendingTotal)),
       attention
         ? el("span", { class: "active-attention" }, `${attention} waiting on you`)
         : null),
+    copies
+      ? el("p", { class: "muted small pending-copies" },
+        `${copies} more ${copies === 1 ? "card is a copy" : "cards are copies"} of an enquiry `
+        + "received by several mailboxes, counted once.")
+      : null,
     ...body);
+  const uncertainSection = uncertainShown.length
+    ? el("section", { class: "active-band uncertain-band", "aria-label": "Needs confirmation" },
+      el("div", { class: "active-head" },
+        el("h2", { class: "group-head" }, "Needs confirmation"),
+        el("span", { class: "active-count" }, String(uncertainShown.length))),
+      el("p", { class: "muted small" },
+        "Correspondence a person must confirm before it counts as an enquiry, such as "
+        + "an attachment-only message, a reply whose original is missing, or a reopened "
+        + "conversation. Not included in the totals above."),
+      el("div", { class: "request-list" }, ...uncertainShown.map((r) => requestCard(r))))
+    : null;
 
   holder.replaceChildren(...[
-    historyNotice, automation, mailboxDown, requestSearch(), totals, bar, adminPendingNotice(snap), pendingSection, archive,
+    historyNotice, automation, mailboxDown, requestSearch(), totals, bar, adminPendingNotice(snap), pendingSection,
+    uncertainSection, archive,
   ].filter(Boolean));
+}
+
+/* The server's two eligibility predicates, read from the row. Older payloads
+   without them fall back to the same rule from the flags they do carry. */
+function isCounted(row) {
+  return row.counted ?? (row.is_enquiry && !row.intent_review_required);
+}
+
+function isUncertain(row) {
+  return !isCounted(row) && (row.uncertain ?? (row.is_enquiry || row.intent_review_required));
+}
+
+/* One per enquiry, as the Pending tile counts: on the all-mailbox desk a copy
+   of an enquiry counted in another mailbox is listed but not counted again.
+   Within one mailbox every copy of that mailbox counts, as its own total does;
+   the "of" total stays the tile's own (all mailboxes). A mailbox holds one copy of an
+   email at most, so its count never exceeds that total. */
+function tallyPending(rows, oneMailbox) {
+  return rows.filter((r) => oneMailbox || !r.duplicate_of).length;
 }
 
 /* ------------------------------------------------------------- filter bar */
@@ -684,6 +732,10 @@ function matchesFilter(row) {
   if (f.outcome && ((row.outcome && row.outcome.key) || "in_progress") !== f.outcome) return false;
   if (f.handler && (row.handled_by || "").toLowerCase() !== f.handler.toLowerCase()) return false;
   if (f.account && row.account !== f.account) return false;
+  /* A mailbox's pending number narrows the Pending list to that mailbox, so
+     the number and the list beside it agree. */
+  if (ui.mailboxPending && ui.mailboxPending.account !== ALL_MAILBOXES
+    && row.account !== ui.mailboxPending.account) return false;
   const q = ui.archive.query.trim().toLowerCase();
   return !q || haystack(row).includes(q);
 }
