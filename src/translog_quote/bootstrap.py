@@ -35,6 +35,7 @@ if TYPE_CHECKING:
         QuotationStage,
     )
     from translog_quote.pipeline.audit import AuditSink
+    from translog_quote.pipeline.intent_decider import IntentDecider
     from translog_quote.ports import (
         ApprovalPort,
         ClockPort,
@@ -261,8 +262,13 @@ def build_inbound_router(
     sink: EmailSink | None = None,
     clock: ClockPort | None = None,
     place_check: Callable[[ShipmentRecord], Sequence[UnresolvedPlace]] | None = None,
+    intent_decider: IntentDecider | None = None,
 ) -> InboundRouter:
     """Correlation plus the clarification loop, over **one shared store**.
+
+    ``intent_decider`` is for tests of the M2-B candidate engine. Production
+    passes nothing: ``settings.conversation.mode`` is ``off``, which means the
+    legacy regex reading, and no conversation model is built.
 
     Sharing matters: the router reads threads from the same store the workflow
     writes requests to, so a reply correlated to R-123 merges into the record
@@ -291,6 +297,7 @@ def build_inbound_router(
         ),
         store=shared,
         new_request_id=new_request_id,
+        intent_decider=intent_decider,
     )
 
 

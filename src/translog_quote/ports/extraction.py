@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from translog_quote.domain.conversation.observation import ConversationView, ObservationSet
 from translog_quote.domain.decision import ClientIntent
 from translog_quote.domain.extraction import ExtractionResult
 
@@ -45,3 +46,20 @@ class ExtractionPort(Protocol):
         ...
 
     def read_client_intent(self, text: str) -> ClientIntent: ...
+
+
+class ConversationObserver(Protocol):
+    """Typed, evidence-cited observations about a conversation (plan §6.1).
+
+    Kept apart from ``ExtractionPort`` so that every existing extractor, real
+    or fake, is unaffected: an observer is optional, and without one the
+    router behaves exactly as before. An implementation reports what messages
+    *say*, each claim with a verbatim span. It never returns a decision, and
+    everything it returns is checked again by ``domain.conversation.evidence``.
+
+    Must raise ``ContractViolation`` for unparseable output and
+    ``TransientFailure`` when the model cannot be reached; neither ever becomes
+    an exclusion.
+    """
+
+    def observe_conversation(self, view: ConversationView) -> ObservationSet: ...
