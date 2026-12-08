@@ -615,6 +615,8 @@ def test_the_live_surfaces_are_closed_whitelists() -> None:
         "goods-type/decline",
         "manual-review/resolve",
         "request/reconcile",
+        # A named, confirmed person reopens a completed enquiry; prices and sends nothing.
+        "request/mark-unresolved",
         "manual-review/send-email",
         # The desk-wide override, two actions: both named-operator, both audited.
         "automation/pause",

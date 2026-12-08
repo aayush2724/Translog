@@ -261,3 +261,45 @@ def test_admin_mailbox_summary_reconciles_with_the_archive(
     assert status == 200
     assert archive["total"] == 1
     assert [row["request_id"] for row in archive["items"]] == ["account-b:R-SETTLED"]
+
+
+def test_marking_another_mailboxs_request_unresolved_is_refused(
+    server: DemoServer,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(USERS_VAR, ROSTER)
+    server.invalidate_roster_cache()
+    _seed_two_accounts_with_a_handler(server)
+    other = "account-b:R-GMAIL-b"
+    server.live.sessions["account-b"].requests[other].state = RequestState.QUOTATION_SENT
+    cookie = _signup_cookie(server, "opa@example.com")  # account-a only
+
+    status, payload, _ = call(
+        server,
+        "POST",
+        "/api/live/request/mark-unresolved",
+        {"request_id": other, "by": "Op A", "reason": "not mine", "confirm": True},
+        cookie=cookie,
+    )
+    assert status == 403
+    assert not any("~r" in rid for rid in server.live.sessions["account-b"].requests)
+
+
+def test_the_admin_archive_offers_mark_unresolved_only_on_their_own_mailbox(
+    server: DemoServer,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The admin archive spans every mailbox, but actions are authorized against
+    the admin's own slot: a button that can only answer 403 is not offered."""
+    monkeypatch.setenv(USERS_VAR, ROSTER)
+    server.invalidate_roster_cache()
+    _seed_two_accounts_with_a_handler(server)
+    for account in ("account-a", "account-b"):
+        request = server.live.sessions[account].requests[f"{account}:R-GMAIL-{account[-1]}"]
+        request.state = RequestState.QUOTATION_SENT
+    cookie = _signup_cookie(server, "boss@example.com")  # admin, slot account-b
+
+    status, archive, _ = call(server, "GET", "/api/live/archive?stage=completed", cookie=cookie)
+    assert status == 200
+    offered = {row["request_id"]: row["can_mark_unresolved"] for row in archive["items"]}
+    assert offered == {"account-a:R-GMAIL-a": False, "account-b:R-GMAIL-b": True}

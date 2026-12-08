@@ -40,6 +40,14 @@ const ui = {
      request: { subject, body }. Kept on `ui` so the auto-refresh and a failed
      send both rebuild the card without discarding the draft. */
   manualEmail: {},
+  /* "Mark as unresolved": the completed card whose confirmation is open, and
+     the reason being typed, kept here because every refresh rebuilds cards. */
+  unresolving: null,
+  unresolveReason: "",
+  /* Below the two-column width the desk shows one list at a time, chosen by
+     tabs; and on a phone the filter panel folds behind a Filters button. */
+  deskTab: "pending",
+  filtersOpen: false,
   expandedFamilies: {},
   busy: false,
   busyLabel: null,
@@ -662,10 +670,78 @@ function renderDashboard() {
       el("div", { class: "request-list" }, ...uncertainShown.map((r) => requestCard(r))))
     : null;
 
+  const tabs = [
+    { key: "pending", label: "Pending", count: pendingTotal, panel: pendingSection },
+    uncertainSection
+      ? { key: "uncertain", label: "Needs confirmation", count: uncertainShown.length, panel: uncertainSection }
+      : null,
+    { key: "completed", label: "Completed", count: archiveCount(), panel: archive },
+  ].filter(Boolean);
+  if (!tabs.some((tab) => tab.key === ui.deskTab)) ui.deskTab = "pending";
+  for (const tab of tabs) {
+    tab.panel.setAttribute("id", `list-panel-${tab.key}`);
+    tab.panel.setAttribute("role", "tabpanel");
+    tab.panel.setAttribute("aria-labelledby", `list-tab-${tab.key}`);
+    if (tab.key !== ui.deskTab) tab.panel.setAttribute("data-tab-hidden", "true");
+  }
+
   holder.replaceChildren(...[
-    historyNotice, automation, mailboxDown, requestSearch(), totals, bar, adminPendingNotice(snap), pendingSection,
-    uncertainSection, archive,
+    historyNotice, automation, mailboxDown, requestSearch(), totals, filterToggle(bar), bar,
+    adminPendingNotice(snap), deskTabs(tabs),
+    el("div", { class: "work-column" }, pendingSection, uncertainSection),
+    archive,
   ].filter(Boolean));
+  if (ui.focusTab) {
+    const focused = document.getElementById(`list-tab-${ui.focusTab}`);
+    ui.focusTab = null;
+    if (focused && focused.focus) focused.focus();
+  }
+}
+
+/* The lists as tabs, for a single-column screen (the stylesheet hides the
+   tab row where Pending and Completed sit side by side, and shows every list).
+   A WAI-ARIA tab row: arrow keys, Home and End move between tabs. */
+function deskTabs(tabs) {
+  const choose = (key, focus) => {
+    ui.deskTab = key;
+    ui.focusTab = focus ? key : null;
+    render();
+  };
+  return el("div", { class: "list-tabs", role: "tablist", "aria-label": "Desk lists" },
+    ...tabs.map((tab, index) => {
+      const selected = tab.key === ui.deskTab;
+      const countNode = el("span", { class: "list-tab-count" }, String(tab.count));
+      /* Completed's total arrives with the archive search, after this row. */
+      if (tab.key === "completed") completedTabCountNode = countNode;
+      return el("button", {
+        type: "button", role: "tab", id: `list-tab-${tab.key}`,
+        class: `list-tab${selected ? " list-tab-on" : ""}`,
+        "aria-selected": String(selected), "aria-controls": `list-panel-${tab.key}`,
+        tabindex: selected ? "0" : "-1",
+        onClick: () => choose(tab.key, false),
+        onKeydown: (event) => {
+          const last = tabs.length - 1;
+          const next = { ArrowRight: index === last ? 0 : index + 1, ArrowLeft: index === 0 ? last : index - 1,
+            Home: 0, End: last }[event.key];
+          if (next === undefined) return;
+          if (event.preventDefault) event.preventDefault();
+          choose(tabs[next].key, true);
+        },
+      }, tab.label, countNode);
+    }));
+}
+
+/* On a phone the filter panel is folded behind this button (the stylesheet
+   shows it only there); anything filtered says so on the button itself. */
+function filterToggle(bar) {
+  if (!bar) return null;
+  bar.setAttribute("id", "filter-panel");
+  if (!ui.filtersOpen) bar.setAttribute("data-collapsed", "true");
+  return el("button", {
+    type: "button", class: "btn btn-secondary filter-toggle",
+    "aria-expanded": String(ui.filtersOpen), "aria-controls": "filter-panel",
+    onClick: () => { ui.filtersOpen = !ui.filtersOpen; render(); },
+  }, isFiltering() ? "Filters · on" : "Filters");
 }
 
 /* The server's two eligibility predicates, read from the row. Older payloads
@@ -1002,7 +1078,10 @@ function renderArchiveResults() {
     archiveResultsNode.className = `archive-results${ui.archive.loading ? " is-updating" : ""}`;
   }
   if (archiveCountNode) archiveCountNode.textContent = archiveCount();
+  if (completedTabCountNode) completedTabCountNode.textContent = archiveCount();
 }
+
+let completedTabCountNode = null;
 
 function archivePanel() {
   archiveResultsNode = el("div", { class: `archive-results${ui.archive.loading ? " is-updating" : ""}` }, ...archiveResults());
@@ -1274,6 +1353,13 @@ function requestCard(request, archived) {
           mailboxTag(request.account),
           pill(request.status.label, request.status.tone),
           canMarkResolved(request) ? resolveButton(request.request_id) : null,
+          canMarkUnresolved(request) && ui.unresolving !== request.request_id
+            ? button("Mark as unresolved", "secondary", () => {
+              ui.unresolving = request.request_id;
+              ui.unresolveReason = "";
+              render();
+            }, ui.busy)
+            : null,
           button("Open request", "primary", () => {
             ui.selected = request.request_id;
             ui.archived = Boolean(archived);
@@ -1281,6 +1367,9 @@ function requestCard(request, archived) {
             window.scrollTo(0, 0);
             refresh(true);
           }))),
+      ui.unresolving === request.request_id && canMarkUnresolved(request)
+        ? unresolvePanel(request)
+        : null,
       request.final_reply_text === "" ? el("p", { class: "muted small" },
         "Final reply has no readable message text.") : null,
       request.final_reply_text ? el("div", { class: "completed-reply" },
@@ -1833,6 +1922,63 @@ function resolveButton(requestId) {
       post("manual-review/resolve", { by }, "Marking as resolved…", requestId);
     }
   }, ui.busy);
+}
+
+/* Offered by the server only on a completed request that is the latest link of
+   its conversation, with nothing of it still open, on a writable mailbox. */
+function canMarkUnresolved(request) {
+  return Boolean(request.can_mark_unresolved) && !historicalReadOnly()
+    && document.body.dataset.maintenance !== "true";
+}
+
+/* The confirmation: who, why, and what will and will not happen. Nothing is
+   sent until Confirm, which needs a name and a reason. */
+function unresolvePanel(request) {
+  const id = `unresolve-${request.request_id.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+  let confirmBtn;
+  const ready = () => ui.approver.trim().length > 0 && ui.unresolveReason.trim().length > 0 && !ui.busy;
+  const sync = () => { if (confirmBtn) confirmBtn.disabled = !ready(); };
+  const name = el("input", {
+    id: `${id}-by`, class: "approver-input", type: "text", autocomplete: "name",
+    value: ui.approver,
+    onInput: (event) => { ui.approver = event.target.value; sync(); },
+    onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+  });
+  const reason = el("textarea", {
+    id: `${id}-why`, class: "resolution-input", rows: "2", required: "",
+    onInput: (event) => { ui.unresolveReason = event.target.value; sync(); },
+    onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+  });
+  reason.value = ui.unresolveReason;
+  confirmBtn = button("Confirm: mark unresolved", "approve", async () => {
+    if (!ready()) return;
+    await post("request/mark-unresolved",
+      { by: ui.approver.trim(), reason: ui.unresolveReason.trim(), confirm: true },
+      "Marking as unresolved…", request.request_id);
+    if (!ui.error) {
+      ui.unresolving = null;
+      ui.unresolveReason = "";
+      render();
+    }
+  }, !ready());
+  return el("div", {
+    class: "unresolve-panel", role: "group", "aria-labelledby": `${id}-title`,
+  },
+  el("h3", { id: `${id}-title` }, "Mark as unresolved?"),
+  el("p", { class: "muted small" },
+    `${request.request_id} reopens for a person as a new linked request on Pending. `
+    + "The original, its quotation and its history stay exactly as they are. "
+    + "Nothing is priced or emailed automatically."),
+  el("label", { class: "note-label", for: `${id}-by` }, "Your name", name),
+  el("label", { class: "note-label", for: `${id}-why` }, "Why is it unresolved?", reason),
+  el("div", { class: "decision-actions" },
+    confirmBtn,
+    button("Cancel", "secondary", () => {
+      ui.unresolving = null;
+      ui.unresolveReason = "";
+      ui.editing = false;
+      render();
+    })));
 }
 
 function canMarkResolved(request) {

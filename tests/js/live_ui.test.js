@@ -132,7 +132,7 @@ function load(fetchStub, options) {
     " renderDashboard, renderTimeline, render, post, sectionRates, refresh, document," +
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
-    " automationPanel, renderLiveIndicator, loadArchive," +
+    " automationPanel, renderLiveIndicator, loadArchive, requestCard," +
     " syncApprover: () => syncApprover && syncApprover()," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
@@ -1195,6 +1195,48 @@ check("resolve: the button waits for a name, then posts the name and the note", 
   eq(calls[0].body.by, "Aayush", "resolver name in the body");
   eq(calls[0].body.note, "Priced by phone.", "the optional note in the body");
   eq(/Nothing is sent to the client/.test(section.textContent), true, "says nothing is sent");
+});
+
+checkAsync("mark as unresolved: offered only where the server allows, confirmed with a name and a reason", async () => {
+  const calls = [];
+  const t = load((url, options) => {
+    if (options && options.method === "POST") calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshotWith([], {})) });
+  });
+  t.ui.snap = snapshotWith([], {});
+  const done = request({ request_id: "R-DONE", status: { label: "QUOTATION SENT", tone: "green", state: "quotation_sent" },
+    can_mark_unresolved: true });
+  const other = request({ request_id: "R-OLD", status: { label: "QUOTATION SENT", tone: "green", state: "quotation_sent" },
+    can_mark_unresolved: false });
+  const findMark = (card) => card.find((n) => isButton(n) && n.textContent === "Mark as unresolved");
+  eq(findMark(t.requestCard(other, true)), null, "not offered where the server says no");
+  let card = t.requestCard(done, true);
+  findMark(card).fire("click");
+  eq(t.ui.unresolving, "R-DONE", "the click opens a confirmation, it does not post");
+  eq(calls.length, 0, "nothing sent yet");
+  card = t.requestCard(done, true);
+  const confirm = card.find((n) => isButton(n) && /Confirm: mark unresolved/.test(n.textContent));
+  eq(/original, its quotation and its history stay exactly as they are/.test(card.textContent), true,
+    "the confirmation says what is kept");
+  eq(/Nothing is priced or emailed automatically/.test(card.textContent), true, "and what will not happen");
+  eq(confirm.disabled, true, "disabled without a name and a reason");
+  card.find(isInput).fire("input", { target: { value: "Aayush" } });
+  eq(confirm.disabled, true, "a name alone is not enough");
+  card.find(isTextarea).fire("input", { target: { value: "Client disputes the rate" } });
+  eq(confirm.disabled, false, "name and reason enable it");
+  confirm.fire("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  eq(calls.length, 1, "one request");
+  eq(calls[0].url, "/api/live/request/mark-unresolved", "endpoint");
+  eq(calls[0].body.request_id, "R-DONE", "the card's request");
+  eq(calls[0].body.confirm, true, "explicitly confirmed");
+  eq(calls[0].body.by, "Aayush", "who");
+  eq(calls[0].body.reason, "Client disputes the rate", "why");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  eq(t.ui.unresolving, null, "the confirmation closes after success");
+
+  t.ui.snap.history_availability = { read_only: true, complete: true, mailboxes: [] };
+  eq(findMark(t.requestCard(done, true)), null, "never on a read-only history view");
 });
 
 check("resolve: a resolved request shows who, when and why, with nothing left to do", () => {
@@ -2304,7 +2346,9 @@ check("the Pending band is the boxed panel, with its count and the decisions it 
   eq(activeCount(holder), "2", "the count is a pill on the heading");
   eq(/1 waiting on you/.test(band.textContent), true, "the decisions owed are counted");
   const searchBar = holder.find((n) => n.attrs.role === "search");
-  eq(holder.children.indexOf(searchBar) >= 0 && holder.children.indexOf(searchBar) < holder.children.indexOf(band),
+  /* Pending sits in the work column (beside Completed on a wide screen). */
+  const bandAt = holder.children.findIndex((c) => c === band || (c.find && c.find((n) => n === band)));
+  eq(holder.children.indexOf(searchBar) >= 0 && holder.children.indexOf(searchBar) < bandAt,
     true, "request search appears above the list even without counts");
   const archive = holder.find((n) => n.className === "archive-band");
   eq(holder.children.indexOf(archive) > holder.children.indexOf(band), true, "Completed sits below Pending");
@@ -2490,6 +2534,58 @@ check("the Pending count is the Pending tile's count; uncertain correspondence i
   all.fire("click");
   holder = t.holderFor("dashboard-list");
   eq(activeCount(holder), "2 of 2", "all mailboxes: the copy is not counted again");
+});
+
+check("one column: the lists are accessible tabs, and arrow keys move between them", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([
+    request({ request_id: "R-1", counted: true, uncertain: false }),
+    request({ request_id: "R-H", is_enquiry: false, counted: false, uncertain: true }),
+  ], { active: true, following: 2 });
+  t.ui.snap.counts = totals({ received: 1, pending: 1, quoted: 0, closed: 0 });
+  t.renderDashboard();
+  let holder = t.holderFor("dashboard-list");
+  const tablist = holder.find((n) => n.attrs && n.attrs.role === "tablist");
+  const tabs = tablist.findAll((n) => n.attrs && n.attrs.role === "tab");
+  eq(tabs.map((n) => n.attrs.id).join(","), "list-tab-pending,list-tab-uncertain,list-tab-completed", "three tabs");
+  eq(tabs[0].attrs["aria-selected"], "true", "Pending is chosen first");
+  eq(tabs[1].attrs.tabindex, "-1", "only the chosen tab is in the tab order");
+  const panel = (key) => holder.find((n) => n.attrs && n.attrs.id === `list-panel-${key}`);
+  eq(panel("pending").attrs.role, "tabpanel", "each list is a tab panel");
+  eq(panel("pending").attrs["aria-labelledby"], "list-tab-pending", "named by its tab");
+  eq(panel("pending").attrs["data-tab-hidden"], undefined, "the chosen list shows");
+  eq(panel("completed").attrs["data-tab-hidden"], "true", "the others are hidden on one column");
+
+  tabs[0].fire("keydown", { key: "ArrowRight" });
+  holder = t.holderFor("dashboard-list");
+  eq(t.ui.deskTab, "uncertain", "ArrowRight moves to the next tab");
+  eq(panel("uncertain").attrs["data-tab-hidden"], undefined, "and shows its list");
+  holder.find((n) => n.attrs && n.attrs.id === "list-tab-uncertain").fire("keydown", { key: "End" });
+  eq(t.ui.deskTab, "completed", "End goes to the last tab");
+  t.holderFor("dashboard-list").find((n) => n.attrs && n.attrs.id === "list-tab-completed")
+    .fire("keydown", { key: "ArrowRight" });
+  eq(t.ui.deskTab, "pending", "and wraps around");
+});
+
+check("phones: the filter panel folds behind a Filters button that says when a filter is on", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request({ request_id: "R-1", counted: true })], { active: true, following: 1 });
+  t.ui.snap.counts = totals();
+  t.renderDashboard();
+  let holder = t.holderFor("dashboard-list");
+  const toggle = () => holder.find((n) => /filter-toggle/.test(n.className || ""));
+  const bar = () => holder.find((n) => n.attrs && n.attrs.id === "filter-panel");
+  eq(toggle().attrs["aria-expanded"], "false", "folded by default");
+  eq(toggle().attrs["aria-controls"], "filter-panel", "controls the filter panel");
+  eq(bar().attrs["data-collapsed"], "true", "the panel is marked folded");
+  toggle().fire("click");
+  holder = t.holderFor("dashboard-list");
+  eq(toggle().attrs["aria-expanded"], "true", "open after a click");
+  eq(bar().attrs["data-collapsed"], undefined, "and the panel shows");
+  t.ui.filter.direction = "export";
+  t.renderDashboard();
+  holder = t.holderFor("dashboard-list");
+  eq(toggle().textContent, "Filters · on", "an active filter is visible while folded");
 });
 
 checkAsync("opening a past request carries archived=1 on every read and action while it is open", async () => {

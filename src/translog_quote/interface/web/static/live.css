@@ -1271,3 +1271,113 @@ body[data-maintenance="true"] .container { padding-top: 1.25rem; }
   .topbar { flex-wrap: wrap; row-gap: 0.65rem; }
   .live { flex-wrap: wrap; }
 }
+
+/* --- Mark as unresolved: the inline confirmation --------------------------- */
+
+.unresolve-panel {
+  margin-top: 0.9rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--wc-line);
+  border-left: 3px solid var(--wc-accent);
+  border-radius: 0.5rem;
+  background: var(--wc-accent-soft);
+}
+.unresolve-panel h3 { margin: 0 0 0.35rem; font-size: 1rem; }
+.unresolve-panel .note-label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin: 0.6rem 0 0;
+  font-weight: 600;
+}
+.unresolve-panel .approver-input,
+.unresolve-panel .resolution-input {
+  flex: none;
+  width: 100%;
+  max-width: 32rem;
+  box-sizing: border-box;
+}
+.unresolve-panel .decision-actions { margin-top: 0.8rem; }
+
+/* --- the work column, and the lists as tabs on one column ------------------- */
+
+/* Pending and Needs confirmation stack in one column; on a wide screen the
+   column sits beside Completed (replacing the band-by-band placement, which
+   let Completed drop below a second band and left a blank half-page). */
+.work-column { min-width: 0; }
+.work-column > .active-band + .active-band { margin-top: 1.75rem; }
+@media (min-width: 1180px) {
+  #dashboard-list > .work-column { grid-column: 1; }
+  #dashboard-list > .archive-band { grid-column: 2; }
+}
+
+.list-tabs {
+  display: flex;
+  gap: 0.35rem;
+  margin: 1.25rem 0 0.75rem;
+  padding: 0.25rem;
+  border: 1px solid var(--wc-line);
+  border-radius: 0.65rem;
+  background: var(--wc-card);
+  box-shadow: var(--wc-shadow);
+}
+/* Every list is on screen side by side here, so the tab row is not needed. */
+@media (min-width: 1180px) {
+  .list-tabs { display: none; }
+}
+.list-tab {
+  display: inline-flex;
+  flex: 1 1 0;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.2rem 0.45rem;
+  min-height: 2.75rem;
+  padding: 0.4rem 0.5rem;
+  line-height: 1.2;
+  text-align: center;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: #4b5563;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.list-tab:hover { background: #f3f4f8; }
+.list-tab:focus-visible { outline: 2px solid var(--wc-accent); outline-offset: 1px; }
+.list-tab-on, .list-tab-on:hover { background: var(--wc-accent-soft); color: var(--wc-accent-deep); }
+.list-tab-count {
+  min-width: 1.5rem;
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  background: #eef0f4;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+.list-tab-on .list-tab-count { background: var(--wc-accent); color: #fff; }
+@media (max-width: 1179px) {
+  [data-tab-hidden] { display: none !important; }
+  .work-column > .active-band + .active-band { margin-top: 0; }
+  #dashboard-list > .archive-band { margin-top: 0; }
+}
+
+/* --- phones: filters folded, larger targets, stacked card actions ---------- */
+
+.filter-toggle { display: none; }
+@media (max-width: 720px) {
+  .filter-toggle { display: inline-flex; margin-top: 1rem; min-height: 2.75rem; }
+  .filter-bar[data-collapsed] { display: none; }
+  .request-side { align-items: stretch; }
+  .request-side .btn { flex: 1 1 100%; }
+  .unresolve-panel .decision-actions .btn { flex: 1 1 100%; }
+}
+
+/* Touch-sized controls (44px) wherever fingers are likely: tablets and phones,
+   and any coarse pointer whatever the width. */
+@media (max-width: 1024px), (pointer: coarse) {
+  .btn, .facet, .facet-more, .list-tab, .facet-hb-num, .outcome-link { min-height: 2.75rem; }
+  .facet-more, .outcome-link, #btn-back { display: inline-flex; align-items: center; }
+  #btn-back { min-height: 2.75rem; }
+}
