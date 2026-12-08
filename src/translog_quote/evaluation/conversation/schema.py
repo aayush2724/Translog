@@ -84,6 +84,9 @@ class Attachment(_Frozen):
     mime: str
     size: int = 0
     readable: bool = True
+    content: str | None = None
+    """Additive (M2-A, development fixtures): text the offline transport serves
+    for this attachment. ``None`` serves nothing, as for every locked case."""
 
 
 class Mailbox(_Frozen):
@@ -113,6 +116,9 @@ class FixtureMessage(_Frozen):
     authentication_results: tuple[str, ...] = ()
     """In header order: the first entry is the topmost header."""
     attachments: tuple[Attachment, ...] = ()
+    extra_headers: dict[str, str] = {}
+    """Additive (M2-A, development fixtures): further headers, for example
+    ``Auto-Submitted``. Empty in every locked case."""
     extraction: dict[str, Any] = {}
     """What the extraction model is scripted to return for this message."""
 

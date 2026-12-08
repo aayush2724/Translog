@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from translog_quote import bootstrap
 from translog_quote.config import WebCargoMode
+from translog_quote.domain.conversation.successor import is_reopen_successor, parse_successor
 from translog_quote.domain.goods_type import dangerous_goods_declared
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
@@ -852,6 +853,10 @@ def empty_desk_counts() -> Json:
 
 
 def counts_as_enquiry(request: LiveRequest) -> bool:
+    if is_reopen_successor(request.request_id):
+        # A reopened conversation is the same business as its original, which
+        # already counts (M2-A, G5). Listed for a person, never counted twice.
+        return False
     review = request.reconciliation
     if review is not None and review.kind in {"non_quotation", "followup"}:
         return False
@@ -1098,6 +1103,7 @@ def archive(
                 continue
             if (
                 not counts_as_enquiry(request)
+                and not is_reopen_successor(request.request_id)
                 and query.outcome not in {"non_quotation", "followup"}
                 and text != request.request_id.casefold()
             ):
@@ -1477,6 +1483,7 @@ def request_summary(
         # the grouping. Nothing is hidden — an unrecognised message is still
         # listed, still openable, and still explains itself.
         "is_enquiry": request.looks_like_an_enquiry,
+        "reopened_from": (parse_successor(request.request_id) or (None,))[0],
         "intent_review_required": any(
             "Quotation intent or original conversation requires review" in n
             for n in request.manual_review_notes
@@ -1587,6 +1594,7 @@ def request_detail(session: LiveSession | HistoricalMailbox, request: LiveReques
         "headline": _headline(request),
         "subject": request.subject or None,
         "is_enquiry": request.looks_like_an_enquiry,
+        "reopened_from": (parse_successor(request.request_id) or (None,))[0],
         "intent_review_required": any(
             "Quotation intent or original conversation requires review" in n
             for n in request.manual_review_notes
