@@ -763,6 +763,25 @@ class QuotationBrandingSettings(BaseModel):
     origin_charges: tuple[OriginChargeSettings, ...] = ()
 
 
+class ConversationSettings(BaseModel):
+    """The conversation-intelligence engine (plan §13.5). No credentials.
+
+    ``mode`` is ``off`` and can be nothing else in M2-B: routing uses the
+    legacy intent reading and no model is called for conversations. Shadow
+    (M5) and per-category activation (M6) widen this only with owner approval
+    and the §18 evidence.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["off"] = "off"
+    max_model_calls_per_account_per_day: int = Field(default=100, ge=0)
+    """Deliberately low. Not measured: M1-B (real-data replay) has not run, so
+    there is no baseline yet to set it from (plan §14.4). Unused while off."""
+    max_messages: int = Field(default=12, ge=1)
+    max_chars: int = Field(default=12_000, ge=1_000)
+
+
 class Settings(BaseSettings):
     """Root settings. Nested sections use a double-underscore delimiter:
 
@@ -788,6 +807,7 @@ class Settings(BaseSettings):
     onboarding: OnboardingSettings = OnboardingSettings()
     demo: DemoSettings = DemoSettings()
     goods_type: GoodsTypeSettings = GoodsTypeSettings()
+    conversation: ConversationSettings = ConversationSettings()
     quotation_branding: QuotationBrandingSettings = QuotationBrandingSettings()
     """How a client quotation is presented and what standing terms it carries.
     Set `TRANSLOG_QUOTATION_BRANDING__ENABLED=false` to revert to the plain-text
