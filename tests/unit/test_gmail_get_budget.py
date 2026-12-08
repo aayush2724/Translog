@@ -563,14 +563,16 @@ def test_parse_failure_records_internal_ts_in_unparseable_timestamps() -> None:
             "internalDate": str(internal_ms),
             "labelIds": ["INBOX"],
             "threadId": gmail_id,
+            # No text and no attachment: still unparseable after M2-A, which
+            # keeps an attachment-only message instead of quarantining it.
             "payload": {
-                "mimeType": "application/pdf",
+                "mimeType": "text/plain",
                 "headers": [
                     {"name": "From", "value": "client@example.com"},
                     {"name": "Date", "value": "Fri, 21 Nov 2026 10:00:00 +0000"},
                     {"name": "Message-ID", "value": mid},
                 ],
-                "body": {"attachmentId": "att-1"},
+                "body": {"size": 0},
             },
         }
 

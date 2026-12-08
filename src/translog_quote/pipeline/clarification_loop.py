@@ -300,6 +300,152 @@ class ClarificationWorkflow:
             escalation_notes=(note,),
         )
 
+    def hold_visible(
+        self,
+        request_id: str,
+        email: RawEmail,
+        *,
+        note: str,
+        reason: str,
+        emit_received: bool = True,
+    ) -> TurnOutcome:
+        """Keep a message a person must read, without reading it with the model.
+
+        For first contacts that may be genuine but cannot be processed
+        automatically: an attachment that was not read, or a reply whose
+        original is not in this mailbox. The request is created in
+        ``MANUAL_REVIEW`` with no shipment facts, so nothing is priced, asked
+        or sent from it. ``note`` must carry the intent-review phrase, so the
+        desk lists it for review without counting it as a received enquiry
+        until a person confirms it.
+        """
+        if emit_received:
+            self._emit(request_id, AuditEventType.EMAIL_RECEIVED, {"message_id": email.message_id})
+        record = self._blank(request_id)
+        state = self._advance(request_id, RequestState.RECEIVED, RequestState.MANUAL_REVIEW)
+        self._store.save_request(
+            QuotationRequest(
+                request_id=request_id,
+                state=state,
+                record=record,
+                client_address=email.from_address,
+                manual_review_notes=(note,),
+            )
+        )
+        self._emit(
+            request_id,
+            AuditEventType.MANUAL_REVIEW_ESCALATED,
+            {"notes": [note], "reason": reason},
+        )
+        return self._held_outcome(request_id, state, record, (note,))
+
+    def open_successor(
+        self, successor: str, original: QuotationRequest, email: RawEmail, *, note: str
+    ) -> TurnOutcome:
+        """Open a linked successor of a settled request for a person (G5).
+
+        The original is not touched: its record, state and audit stay as they
+        were. The successor copies the original's record (under its own id) and
+        client, and starts in ``MANUAL_REVIEW``, which neither the poll nor the
+        rate pass ever advances, so nothing is priced or sent from it.
+        """
+        self._emit(successor, AuditEventType.EMAIL_RECEIVED, {"message_id": email.message_id})
+        record = original.record.model_copy(update={"request_id": successor})
+        state = self._advance(successor, RequestState.RECEIVED, RequestState.MANUAL_REVIEW)
+        self._store.save_request(
+            QuotationRequest(
+                request_id=successor,
+                state=state,
+                record=record,
+                client_address=original.client_address,
+                manual_review_notes=(note,),
+            )
+        )
+        self._emit(
+            successor,
+            AuditEventType.MANUAL_REVIEW_ESCALATED,
+            {
+                "notes": [note],
+                "reason": "customer_after_close",
+                "reopened_from": original.request_id,
+                "message_id": email.message_id,
+            },
+        )
+        return self._held_outcome(successor, state, record, (note,))
+
+    def note_after_close(self, request_id: str, email: RawEmail) -> TurnOutcome:
+        """Record on a request that a message arrived which is shown, not read:
+        a customer writing after closure, or an operational follow-up.
+
+        Exactly what a reply to a settled request has always produced (no
+        extraction, no transition, ``REPLY_NOT_ACCEPTED`` in its audit). The
+        caller decides whether the message also opens a successor.
+        """
+        existing = self._store.get_request(request_id)
+        if existing is None:
+            raise IllegalTransition(f"There is no request {request_id}")
+        self._emit(request_id, AuditEventType.EMAIL_RECEIVED, {"message_id": email.message_id})
+        return self._reply_not_accepted(request_id, existing.record, existing.state)
+
+    def unread_reply(self, request_id: str, email: RawEmail, *, note: str) -> TurnOutcome:
+        """A reply on an open request that cannot be read automatically (for
+        example an attachment with no message text).
+
+        The model is not called and no clarification round is spent. Where the
+        state machine allows it, the request is handed to a person
+        (``MANUAL_REVIEW``). Otherwise, during approval for example, the request
+        keeps its state and the note is saved on it, so the reply stays visible
+        after a restart. Only a request that is waiting for the client's answer
+        is handed over; a validated or quoted one keeps its state, as a text
+        reply would. Either way, nothing is priced or sent because of it.
+        """
+        existing = self._store.get_request(request_id)
+        if existing is None:
+            raise IllegalTransition(f"There is no request {request_id}")
+        self._emit(request_id, AuditEventType.EMAIL_RECEIVED, {"message_id": email.message_id})
+        notes = existing.manual_review_notes
+        notes = notes if note in notes else (*notes, note)
+        if _accepts_client_reply(existing.state) and (
+            RequestState.MANUAL_REVIEW in TRANSITIONS[existing.state]
+        ):
+            state = self._advance(request_id, existing.state, RequestState.MANUAL_REVIEW)
+            self._store.save_request(
+                existing.model_copy(update={"state": state, "manual_review_notes": notes})
+            )
+            self._emit(
+                request_id,
+                AuditEventType.MANUAL_REVIEW_ESCALATED,
+                {"notes": [note], "reason": "unread_reply"},
+            )
+            return self._held_outcome(request_id, state, existing.record, notes)
+        self._store.save_request(existing.model_copy(update={"manual_review_notes": notes}))
+        return self._reply_not_accepted(
+            request_id, existing.record, existing.state, reason="unread_reply"
+        )
+
+    def _held_outcome(
+        self,
+        request_id: str,
+        state: RequestState,
+        record: ShipmentRecord,
+        notes: tuple[str, ...],
+    ) -> TurnOutcome:
+        empty = ExtractionResult()
+        merge = merge_shipment(record, to_extracted_fields(empty))
+        validation = self._validate(record)
+        return TurnOutcome(
+            request_id=request_id,
+            state=state,
+            record=record,
+            extraction=empty,
+            merge=merge,
+            validation=validation,
+            analysis=identify_unresolved(validation, empty, merge.conflicts),
+            clarification=None,
+            round_number=self._rounds.get(request_id, 0),
+            escalation_notes=notes,
+        )
+
     def handle(
         self, request_id: str, email: RawEmail, *, unsent_reply: bool = False
     ) -> TurnOutcome:

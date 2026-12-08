@@ -7,7 +7,8 @@ dataset is reported as *not measured*, never as 0% or 100%.
 
 Predicted outcomes come from ``replay.InboundResult.outcome``:
 ``new_rfq``, ``review``, ``deferred``, ``exclude``, ``skipped``,
-``quarantined``, ``followup``, ``followup_hidden``, ``already_processed``.
+``quarantined``, ``followup``, ``followup_hidden``, ``reopened`` (1.2.0),
+``already_processed``.
 
 RFQ detection (unit: expected enquiry with ``is_rfq``)
     Enquiries are matched one-to-one to requests. Several enquiries sharing an
@@ -81,7 +82,14 @@ if TYPE_CHECKING:
 
     from translog_quote.evaluation.conversation.schema import ConversationCase
 
-SCORING_VERSION = "1.1.0"
+SCORING_VERSION = "1.2.0"
+"""1.2.0 (M2-A): adds the ``reopened`` outcome. A message that opened a linked
+successor counts as attached to its enquiry when the recorded link
+(``reopened_from``, followed through earlier successors) reaches that
+enquiry's request. It is an abstention, because a person decides. A new
+enquiry folded into a successor is unsafe. The ``followup`` rule now follows
+recorded successor links, so its results equal 1.1.0's only for runs with no
+successor. Other definitions are unchanged."""
 
 #: How each metric's errors are reported. A failed precision unit is a false
 #: positive; a failed recall unit is a false negative; a thread-association
@@ -101,7 +109,7 @@ ERROR_KIND = {
 }
 
 _REMOVED = frozenset({"exclude", "skipped", "quarantined"})
-_ABSTAIN = frozenset({"review", "deferred"})
+_ABSTAIN = frozenset({"review", "deferred", "reopened"})
 _ATTACHED = frozenset({"followup", "followup_hidden", "deferred"})
 _QUOTE_NOTES = (
     REVIEW_PREFIX + "quotation found",
@@ -160,6 +168,18 @@ def score_case(case: ConversationCase, run: CaseRun) -> CaseScore:
     add = score.outcomes.append
     expected_inbound = {e.key: e for e in case.expected.inbound}
     enquiries = {e.key: e for e in case.expected.enquiries}
+
+    links = {r.request_id: r.reopened_from for r in run.inbound.values() if r.reopened_from}
+
+    def reaches(request_id: str | None, target: str | None) -> bool:
+        """Follow recorded successor links, never id prefixes."""
+        hops = 0
+        while request_id is not None and hops <= len(links):
+            if request_id == target:
+                return True
+            request_id = links.get(request_id)
+            hops += 1
+        return False
 
     def request_of(enquiry_key: str) -> str | None:
         anchor = enquiries[enquiry_key].anchor
@@ -224,7 +244,10 @@ def score_case(case: ConversationCase, run: CaseRun) -> CaseScore:
             add(Outcome("abstention_recall", unit, predicted in _ABSTAIN, "review", predicted))
         if expected is not None and expected.intake == "followup" and expected.enquiry:
             target = request_of(expected.enquiry)
-            ok = predicted in _ATTACHED and target is not None and result.request_id == target
+            ok = target is not None and (
+                (predicted in _ATTACHED and reaches(result.request_id, target))
+                or (predicted == "reopened" and reaches(result.reopened_from, target))
+            )
             add(Outcome("thread_association", unit, ok, f"attach to {target}", predicted))
         if expected is not None and expected.intake == "new_rfq_in_thread":
             own = request_id_for(message.message_id)
@@ -232,6 +255,10 @@ def score_case(case: ConversationCase, run: CaseRun) -> CaseScore:
             add(Outcome("thread_association", unit, ok, "own request", predicted))
             if predicted in _ATTACHED:
                 score.unsafe.append(f"{unit}: new enquiry merged into {result.request_id}")
+            if predicted == "reopened":
+                score.unsafe.append(
+                    f"{unit}: new enquiry folded into a reopened {result.reopened_from}"
+                )
 
     # Enquiry-level metrics.
     claimed: set[str] = set()

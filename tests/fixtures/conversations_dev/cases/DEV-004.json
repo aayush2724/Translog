@@ -1,0 +1,188 @@
+{
+  "schema_version": 1,
+  "case_id": "DEV-004",
+  "title": "Two replies after closure open one successor; an auto-reply opens none",
+  "split": "dev",
+  "counterparty_group": "dev",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m2a",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [
+      "G5"
+    ],
+    "notes": "M2-A development fixture; not part of the locked evaluation set."
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<dev004.rfq@mail.example>",
+      "gmail_id": "dev004rfq",
+      "thread": "dev004a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "buyer@orion-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Air freight quote BOM-FRA",
+      "body": "Dear team,\nPlease quote air freight for 2 pallets of machine parts, 320 kg, 40x30x30 in each, general cargo, non-hazardous, not a chemical product, airport to airport, Mumbai (BOM) to Frankfurt (FRA), ready 10 September 2026.\nRegards,\nAnil",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extra_headers": {},
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 320,
+        "pcs": 2,
+        "dimensions_in": {
+          "length": 40,
+          "width": 30,
+          "height": 30
+        },
+        "commodity": "machine parts",
+        "cargo_type": "general cargo",
+        "is_chemical": false,
+        "delivery_type": "airport",
+        "ship_date": "2026-09-10"
+      }
+    },
+    {
+      "key": "ooo",
+      "message_id": "<dev004.ooo@mail.example>",
+      "gmail_id": "dev004ooo",
+      "thread": "dev004a",
+      "at": "2026-09-01T11:00:00+00:00",
+      "from": "buyer@orion-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Automatic reply: Air freight quote BOM-FRA",
+      "body": "I am travelling until Friday.",
+      "body_kind": "plain",
+      "in_reply_to": "rfq",
+      "references": [
+        "rfq"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extra_headers": {
+        "Auto-Submitted": "auto-replied"
+      },
+      "extraction": {}
+    },
+    {
+      "key": "again",
+      "message_id": "<dev004.again@mail.example>",
+      "gmail_id": "dev004again",
+      "thread": "dev004a",
+      "at": "2026-09-01T12:00:00+00:00",
+      "from": "buyer@orion-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Re: Air freight quote BOM-FRA",
+      "body": "We still need this. Can you send the rate again with insurance?",
+      "body_kind": "plain",
+      "in_reply_to": "rfq",
+      "references": [
+        "rfq"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extra_headers": {},
+      "extraction": {}
+    },
+    {
+      "key": "more",
+      "message_id": "<dev004.more@mail.example>",
+      "gmail_id": "dev004more",
+      "thread": "dev004a",
+      "at": "2026-09-01T13:00:00+00:00",
+      "from": "buyer@orion-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Re: Air freight quote BOM-FRA",
+      "body": "Also, the pallets can be stacked.",
+      "body_kind": "plain",
+      "in_reply_to": "again",
+      "references": [
+        "rfq",
+        "again"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extra_headers": {},
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [
+    {
+      "after": "rfq",
+      "action": "resolve",
+      "enquiry": "e1"
+    }
+  ],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us",
+        "reopen_message": "again"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      },
+      {
+        "key": "ooo",
+        "intake": "followup",
+        "enquiry": "e1"
+      },
+      {
+        "key": "again",
+        "intake": "followup",
+        "enquiry": "e1"
+      },
+      {
+        "key": "more",
+        "intake": "followup",
+        "enquiry": "e1"
+      }
+    ]
+  }
+}
