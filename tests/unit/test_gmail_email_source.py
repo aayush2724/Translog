@@ -283,17 +283,26 @@ def test_a_payload_without_headers_is_a_contract_violation() -> None:
         parse_gmail_message({"id": "x", "payload": {"body": {"data": b64("hi")}}})
 
 
-def test_a_message_with_no_readable_text_part_is_a_contract_violation() -> None:
+def test_a_message_with_neither_text_nor_attachment_is_a_contract_violation() -> None:
     with pytest.raises(ContractViolation, match="no readable text"):
         parse_gmail_message(
-            message(
-                payload={
-                    "mimeType": "application/pdf",
-                    "headers": headers(),
-                    "body": {"attachmentId": "att-1"},
-                }
-            )
+            message(payload={"mimeType": "text/plain", "headers": headers(), "body": {"size": 0}})
         )
+
+
+def test_an_attachment_only_message_parses_with_empty_text_instead_of_failing() -> None:
+    """M2-A, G7. Until M2-A this production shape (a single-part PDF with no
+    text) raised and was quarantined unseen. It may be a genuine RFQ."""
+    raw = parse_gmail_message(
+        message(
+            payload={
+                "mimeType": "application/pdf",
+                "headers": headers(),
+                "body": {"attachmentId": "att-1", "size": 52000},
+            }
+        )
+    )
+    assert raw.body_text == ""
 
 
 def test_body_data_that_is_not_base64url_is_a_contract_violation() -> None:
@@ -481,16 +490,32 @@ def dated(gmail_id: str, date_str: str, mid: str, *, subject: str | None = None)
 
 
 def malformed(gmail_id: str, date_str: str, mid: str) -> dict[str, Any]:
-    """A well-formed envelope with **no readable text part** — the exact
-    production failure. From/Date/Message-ID headers are valid, so it fails at
-    the body stage inside ``parse_gmail_message`` (ContractViolation, "no
-    readable text part") rather than earlier, mirroring the Account A message."""
+    """A well-formed envelope with **no readable text part and no attachment**.
+    From/Date/Message-ID headers are valid, so it fails at the body stage
+    inside ``parse_gmail_message`` (ContractViolation, "no readable text part").
+
+    Until M2-A this helper was the production Account A shape, a single-part
+    PDF. That shape is now kept as an attachment-only message (see
+    ``attachment_only``), so the quarantine tests use a message with nothing in
+    it at all, which is still unparseable."""
+    return message(
+        gmail_id=gmail_id,
+        payload={
+            "mimeType": "text/plain",
+            "headers": headers(**{"Date": date_str, "Message-ID": mid}),
+            "body": {"size": 0},
+        },
+    )
+
+
+def attachment_only(gmail_id: str, date_str: str, mid: str, **extra: Any) -> dict[str, Any]:
+    """The production Account A message: a single-part PDF, no text at all."""
     return message(
         gmail_id=gmail_id,
         payload={
             "mimeType": "application/pdf",
-            "headers": headers(**{"Date": date_str, "Message-ID": mid}),
-            "body": {"attachmentId": "att-1"},
+            "headers": headers(**{"Date": date_str, "Message-ID": mid}, **extra),
+            "body": {"attachmentId": "att-1", "size": 52000},
         },
     )
 
@@ -927,6 +952,7 @@ def test_full_conversation_reviews_only_linked_employee_quotes(
     labels: list[str], sender: str, authentication: str, expected: bool
 ) -> None:
     from translog_quote.domain.conversation import Thread
+    from translog_quote.domain.conversation.employee_response import blocks_automatic_delivery
 
     parent = "<enquiry-1@mail.example.com>"
     quote = message(
@@ -979,6 +1005,12 @@ def test_full_conversation_reviews_only_linked_employee_quotes(
     )
     if expected:
         assert note is not None and "accept pricing" in note
+    elif sender == "desk@example.com" and "INBOX" in labels:
+        # M2-A: a registered colleague address that fails authentication is
+        # not evidence of a quotation, but it is not silence either. Its price
+        # is shown and holds automatic delivery until a person checks.
+        assert note is not None and "failed or lacked authentication" in note
+        assert blocks_automatic_delivery((note,))
     else:
         assert note is None
     assert transport.calls == [("threads/t", {"format": "full"})]

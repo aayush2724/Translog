@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "case_id": "DEV-008",
+  "title": "A known customer's booking reply to a missing original is kept",
+  "split": "dev",
+  "counterparty_group": "dev",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m2a",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [
+      "G16"
+    ],
+    "notes": "M2-A development fixture; not part of the locked evaluation set."
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<dev008.rfq@mail.example>",
+      "gmail_id": "dev008rfq",
+      "thread": "dev008a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "buyer@orion-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Air freight quote BOM-FRA",
+      "body": "Dear team,\nPlease quote air freight for 2 pallets of machine parts, 320 kg, 40x30x30 in each, general cargo, non-hazardous, not a chemical product, airport to airport, Mumbai (BOM) to Frankfurt (FRA), ready 10 September 2026.\nRegards,\nAnil",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extra_headers": {},
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 320,
+        "pcs": 2,
+        "dimensions_in": {
+          "length": 40,
+          "width": 30,
+          "height": 30
+        },
+        "commodity": "machine parts",
+        "cargo_type": "general cargo",
+        "is_chemical": false,
+        "delivery_type": "airport",
+        "ship_date": "2026-09-10"
+      }
+    },
+    {
+      "key": "book",
+      "message_id": "<dev008.book@mail.example>",
+      "gmail_id": "dev008book",
+      "thread": "dev008b",
+      "at": "2026-09-01T11:00:00+00:00",
+      "from": "buyer@orion-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Re: Shipment 4471",
+      "body": "Please book the shipment for Thursday.",
+      "body_kind": "plain",
+      "in_reply_to": "<sent-elsewhere-4471@translog.example>",
+      "references": [
+        "<sent-elsewhere-4471@translog.example>"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extra_headers": {},
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      },
+      {
+        "key": "book",
+        "intake": "review"
+      }
+    ]
+  }
+}

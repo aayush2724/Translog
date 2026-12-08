@@ -45,9 +45,12 @@ from translog_quote.domain.clarification import UnresolvedPlace
 from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.conversation.employee_response import (
     REVIEW_PREFIX,
+    REVIEW_STATES,
+    blocks_automatic_delivery,
     prior_quotation_needs_review,
 )
 from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
+from translog_quote.domain.email.facts import NO_FACTS
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
     INTERNAL_SUBJECT_PREFIX,
@@ -538,6 +541,10 @@ class LiveSession:
         else:
             self._sink = bootstrap.build_gmail_email_sink(settings, account=account)
         self._reply_checks: dict[str, str] = {}
+        # Requests eligible for the employee-response review that were not read
+        # in the latest poll (over the lookup cap, or the lookup failed). Not
+        # priced until read (G17).
+        self._review_pending: set[str] = set()
         self._source = source
         self._terminal_skips_restored = False
         # Built here rather than left to the router so shutdown can reach it.
@@ -1161,6 +1168,7 @@ class LiveSession:
             raise LiveSequenceError("A clarification can only be approved by a named person.")
 
         request = self._awaiting_clarification(request_id)
+        self._recheck_conversation(request)
         if prior_quotation_needs_review(request.manual_review_notes):
             raise LiveSequenceError(
                 "Review the existing employee quotation before approving this draft."
@@ -1274,6 +1282,15 @@ class LiveSession:
         decision = decision_from_choice(choice, by=by, at=self._clock.now(), reason=reason)
         packet = request.packet
         if isinstance(decision, Approved):
+            # G17: an employee may have answered the customer while the rates
+            # were searched or the packet waited. Read the conversation again
+            # now, whatever the poll cache or the automation pause says.
+            self._recheck_conversation(request)
+            if blocks_automatic_delivery(request.manual_review_notes):
+                raise LiveSequenceError(
+                    "An employee may already have quoted this enquiry, or the customer has "
+                    "answered a price. Review the conversation before approving."
+                )
             packet, chosen = self._packet_for_option(request, chosen, rate_ref)
             packet = packet.model_copy(
                 update={"client_note": to_client, "internal_note": internal, "edited_body": edited}
@@ -1534,14 +1551,11 @@ class LiveSession:
                 seen_origin.add(event.request_id)
         review_conversation = getattr(source, "review_conversation", None)
         checked = 0
-        eligible = {
-            RequestState.RECEIVED,
-            RequestState.EXTRACTED,
-            RequestState.VALIDATED,
-            RequestState.MANUAL_REVIEW,
-            RequestState.NEEDS_INFO,
-            RequestState.CLARIFICATION_SENT,
-        }
+        # G17 (M2-A): one predicate shared with the evaluation replay. It no
+        # longer waits for the rate search or the quotation decision, so an
+        # employee's reply is seen while a request is being priced or approved.
+        eligible = REVIEW_STATES
+        self._review_pending = set()
         for rid, request in self.requests.items():
             if not request.looks_like_an_enquiry:
                 continue
@@ -1554,8 +1568,6 @@ class LiveSession:
             )
             if (
                 (not historical and request.state not in eligible)
-                or request.awaiting_quotation_decision
-                or request.rate_job_id is not None
                 or request.reconciliation is not None
                 or (not historical and callable(review_conversation) and not revision)
                 or (not historical and rid not in seen_origin)
@@ -1569,7 +1581,10 @@ class LiveSession:
             ):
                 continue
             if revision and callable(review_conversation) and checked >= 4:
-                break  # At most four conversation lookups per mailbox poll.
+                # At most four conversation lookups per mailbox poll. The rest
+                # wait for a later poll, and are not priced until they are read.
+                self._review_pending.add(rid)
+                continue
             checked += 1
             try:
                 thread_id = detected[rid] if historical else source.enquiry_thread(originals[rid])
@@ -1601,6 +1616,10 @@ class LiveSession:
                 )
             except TranslogError as exc:
                 self.last_poll_error = type(exc).__name__
+                # Fail closed: an unread conversation is not priced this poll.
+                self._review_pending.update(
+                    r for r, q in self.requests.items() if q.state in eligible
+                )
                 return
             if historical and matched is not None and thread_id:
                 updated = stored.model_copy(update={"final_reply_text": matched})
@@ -1618,6 +1637,50 @@ class LiveSession:
                     self._reply_checks[rid] = revision
             elif revision:
                 self._reply_checks[rid] = revision
+
+    def _recheck_conversation(self, request: LiveRequest) -> None:
+        """Read the request's conversation once more, just before a person's
+        approval sends mail (G17).
+
+        Review notes live in memory, so after a restart, or while automation is
+        paused and the poll does not run, the desk may not have read the latest
+        employee replies. Fails closed: if the conversation cannot be read, the
+        approval is refused and nothing is sent. A mailbox that offers no
+        conversation review (demonstration sources) is not rechecked.
+        """
+        source = self._source
+        review_conversation = getattr(source, "review_conversation", None)
+        enquiry_thread = getattr(source, "enquiry_thread", None)
+        if not callable(review_conversation) or not callable(enquiry_thread):
+            return
+        threads = self._working.all_threads()
+        thread = next((t for t in threads if t.request_id == request.request_id), None)
+        if thread is None or not thread.message_ids:
+            return
+        original = thread.message_ids[0]
+        try:
+            thread_id = enquiry_thread(original)
+            note = (
+                review_conversation(
+                    thread_id,
+                    original=original,
+                    client=request.client_address,
+                    request_id=request.request_id,
+                    threads=threads,
+                )
+                if thread_id
+                else None
+            )
+        except TranslogError as exc:
+            raise LiveSequenceError(
+                "The conversation could not be checked for an employee reply just now, so "
+                "nothing was sent. Try again shortly."
+            ) from exc
+        kept = tuple(n for n in request.manual_review_notes if not n.startswith(REVIEW_PREFIX))
+        request.manual_review_notes = (*kept, note) if isinstance(note, str) and note else kept
+        revision = getattr(source, "mailbox_revision", None)
+        if isinstance(revision, str) and revision:
+            self._reply_checks[request.request_id] = revision
 
     def _restore_reconciliations(self) -> None:
         load = getattr(self._durable, "all_reconciliations", None)
@@ -2353,11 +2416,7 @@ class LiveSession:
         request = self.requests[request_id]
         return (
             request_id in self._draft_snapshots
-            and not any(
-                n.startswith(REVIEW_PREFIX + "quotation")
-                or n.startswith(REVIEW_PREFIX + "customer")
-                for n in request.manual_review_notes
-            )
+            and not blocks_automatic_delivery(request.manual_review_notes)
             and not request.clarification_delivery_uncertain
             and email.from_address.strip().casefold() == request.client_address.strip().casefold()
             and callable(getattr(self._durable, "apply_unsent_reply", None))
@@ -2365,8 +2424,16 @@ class LiveSession:
         )
 
     def _route(self, email: RawEmail, *, unsent_reply_to: str | None = None) -> None:
-        routed = self._router.route(email, unsent_reply_to=unsent_reply_to)
+        facts_for = getattr(self._source, "facts_for", None)
+        facts = facts_for(email.message_id) if callable(facts_for) else NO_FACTS
+        routed = self._router.route(email, unsent_reply_to=unsent_reply_to, facts=facts)
         preference_changed = False
+        if routed.reopened_from is not None and routed.reopened_from in self.requests:
+            # The settled original shows that its customer wrote again; the
+            # successor beside it is where a person handles the reply (G5).
+            original = self.requests[routed.reopened_from]
+            if email.message_id not in {m.message_id for m in original.late_messages}:
+                original.late_messages.append(email)
         if (
             routed.outcome is not None
             and routed.outcome.reply_not_accepted
@@ -2375,7 +2442,12 @@ class LiveSession:
             # The client wrote again after the request stopped taking answers —
             # often a correction. Not extracted, but shown to the desk.
             late = self.requests[routed.request_id]
-            late.late_messages.append(email)
+            if email.message_id not in {m.message_id for m in late.late_messages}:
+                late.late_messages.append(email)
+            if routed.updates_request:
+                stored = self._working.get_request(routed.request_id)
+                if stored is not None:
+                    late.manual_review_notes = stored.manual_review_notes
             # Only the client's own words may set their speed-or-price
             # preference; a message from another address is shown, not obeyed.
             if email.from_address.strip().casefold() == late.client_address.strip().casefold():
@@ -2389,7 +2461,9 @@ class LiveSession:
             self._persist_ingested(
                 email,
                 partial(
-                    self._commit_ingested, routed.request_id, thread_only=not preference_changed
+                    self._commit_ingested,
+                    routed.request_id,
+                    thread_only=not (preference_changed or routed.updates_request),
                 ),
             )
             return
@@ -2548,11 +2622,12 @@ class LiveSession:
         for request in self.requests.values():
             if request.rates is not None or request.state is not RequestState.VALIDATED:
                 continue
-            if request.rate_job_id is None and any(
-                n.startswith(REVIEW_PREFIX + "quotation")
-                or n.startswith(REVIEW_PREFIX + "customer")
-                for n in request.manual_review_notes
+            if request.rate_job_id is None and (
+                blocks_automatic_delivery(request.manual_review_notes)
+                or request.request_id in self._review_pending
             ):
+                # An employee may already have priced it, or its conversation
+                # has not been read yet this poll (G17): no new search.
                 continue
             stored = self._working.get_request(request.request_id)
             if stored is not None and stored.unresolved_conflicts:

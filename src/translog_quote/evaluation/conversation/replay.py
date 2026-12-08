@@ -28,6 +28,10 @@ from typing import TYPE_CHECKING, Any
 
 from translog_quote import bootstrap
 from translog_quote.config import Settings
+from translog_quote.domain.conversation.employee_response import (
+    blocks_automatic_delivery,
+    review_eligible,
+)
 from translog_quote.domain.extraction import ExtractedValue, ExtractionResult
 from translog_quote.domain.goods_type import decide_goods_type
 from translog_quote.domain.quotation.compose import INTERNAL_SUBJECT_PREFIX
@@ -38,24 +42,15 @@ from translog_quote.evaluation.conversation.gmail_payload import OfflineGmailTra
 
 if TYPE_CHECKING:
     from translog_quote.domain.decision import ClientIntent
-    from translog_quote.domain.email import RawEmail
+    from translog_quote.domain.email import InboundFacts, RawEmail
     from translog_quote.evaluation.conversation.schema import ConversationCase
 
 #: Bump when what the replay drives, or how it reads the result, changes.
-HARNESS_VERSION = "1.1.0"
-
-#: The states in which production's manual-reply scan reviews a conversation
-#: (``interface/web/live_session.py`` ``_detect_manual_replies``).
-_REVIEW_ELIGIBLE = frozenset(
-    {
-        RequestState.RECEIVED,
-        RequestState.EXTRACTED,
-        RequestState.VALIDATED,
-        RequestState.MANUAL_REVIEW,
-        RequestState.NEEDS_INFO,
-        RequestState.CLARIFICATION_SENT,
-    }
-)
+HARNESS_VERSION = "1.2.0"
+"""1.2.0 (M2-A): the Gmail facts side channel (attachments, auto-submitted) is
+passed to the router; the employee-response review uses the shared domain
+predicate ``review_eligible``, which no longer skips a request with a rate job;
+a linked successor is reported as ``reopened`` with its original."""
 _SHIPMENT_FIELDS = (
     "origin",
     "destination",
@@ -76,12 +71,14 @@ NOT_MODELLED = (
     "Gmail list paging and watermark",
     "per-poll GET budget",
     "four-reviews-per-poll cap and the per-revision review cache (every eligible "
-    "request is reviewed once, after all mail: an upper bound on today's coverage)",
+    "request is reviewed once, after all mail; the live session holds rate search "
+    "for a request not yet reviewed, so the cap delays rather than skips)",
     "Gmail thread lookup by original (the anchor's fixture thread is used)",
     "rate search, approval and outbound delivery",
-    "live-session draft persistence and restart",
+    "live-session draft persistence and restart (covered by live-session tests)",
     "uncertain clarification or quotation delivery (live-session request state; "
-    "requirement 8 cases of this kind cannot be exercised by this harness)",
+    "covered by live-session tests, not by this harness)",
+    "the approval-time conversation recheck (covered by live-session tests)",
 )
 
 
@@ -134,9 +131,11 @@ class InboundResult:
     key: str
     outcome: str
     """quarantined | skipped | review | exclude | followup | followup_hidden | new_rfq
-    | already_processed"""
+    | reopened | already_processed"""
     request_id: str | None = None
     reason: str = ""
+    reopened_from: str | None = None
+    """For ``reopened``: the settled request the linked successor was opened from."""
 
 
 @dataclass
@@ -176,10 +175,9 @@ def replay_case(case: ConversationCase, *, rate_search_active: bool = True) -> C
 
     ``rate_search_active`` models the live session's rate-search gate. With it
     on (automation running), a VALIDATED request whose goods type the
-    General Cargo rule decides is enqueued for a rate search, and a request with
-    a rate job is skipped by the employee-response review
-    (``live_session.py`` ``_detect_manual_replies``). With it off (automation
-    paused), every eligible request is reviewed.
+    General Cargo rule decides is enqueued for a rate search. Since M2-A the
+    employee-response review does not depend on it (G17): both variants review
+    every request the shared predicate admits.
     """
     run = CaseRun(case_id=case.case_id, rate_search_active=rate_search_active)
     transport = OfflineGmailTransport(case)
@@ -227,7 +225,13 @@ def replay_case(case: ConversationCase, *, rate_search_active: bool = True) -> C
             else:
                 email = emails[0]
                 run.inbound[message.key] = _route(
-                    router, store, extractor, stubs, email, message.key
+                    router,
+                    store,
+                    extractor,
+                    stubs,
+                    email,
+                    message.key,
+                    source.facts_for(email.message_id),
                 )
         for action in case.desk_actions:
             if action.after == message.key:
@@ -248,6 +252,21 @@ def replay_case(case: ConversationCase, *, rate_search_active: bool = True) -> C
             and not any(_INTENT_HOLD_NOTE in n for n in stored.manual_review_notes)
             and not (anchor_result is not None and anchor_result.reason == "intent hold")
         )
+        reviewed = anchor is not None and review_eligible(
+            stored.state,
+            looks_like_an_enquiry=enquiry_like,
+            reconciled=False,
+            failure_notice_sent=stored.failure_notice_sent_at is not None,
+        )
+        note = None
+        if reviewed and anchor is not None:
+            note = source.review_conversation(
+                anchor.thread,
+                original=anchor_id,
+                client=stored.client_address,
+                request_id=thread.request_id,
+                threads=threads,
+            )
         job = (
             rate_search_active
             and stored.state is RequestState.VALIDATED
@@ -261,19 +280,10 @@ def replay_case(case: ConversationCase, *, rate_search_active: bool = True) -> C
                 ).goods_type
                 is not None
             )
+            # The live poll reviews before the rate pass, and a blocking review
+            # note (or a review still pending) holds the search (G17).
+            and not blocks_automatic_delivery((note,) if note else ())
         )
-        reviewed = (
-            anchor is not None and stored.state in _REVIEW_ELIGIBLE and enquiry_like and not job
-        )
-        note = None
-        if reviewed and anchor is not None:
-            note = source.review_conversation(
-                anchor.thread,
-                original=anchor_id,
-                client=stored.client_address,
-                request_id=thread.request_id,
-                threads=threads,
-            )
         run.requests[thread.request_id] = RequestResult(
             request_id=thread.request_id,
             state=stored.state.value,
@@ -295,12 +305,13 @@ def _route(
     stubs: dict[str, ExtractionResult],
     email: RawEmail,
     key: str,
+    facts: InboundFacts,
 ) -> InboundResult:
     if router.already_processed(email.message_id):
         return InboundResult(key, "already_processed")
     extractor.current = stubs.get(email.message_id, ExtractionResult())
     try:
-        routed = router.route(email)
+        routed = router.route(email, facts=facts)
     except IllegalTransition:
         # Production defers this message on the request holding an unsent
         # clarification draft and lists it in that request's waiting replies
@@ -311,6 +322,10 @@ def _route(
         )
         return InboundResult(
             key, "deferred", held if isinstance(held, str) else None, "held by unsent draft"
+        )
+    if routed.reopened_from is not None:
+        return InboundResult(
+            key, "reopened", routed.request_id, routed.reason, reopened_from=routed.reopened_from
         )
     if routed.was_refused and routed.needs_manual_review:
         return InboundResult(key, "review", None, routed.reason)

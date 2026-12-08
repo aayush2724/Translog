@@ -55,6 +55,7 @@ from translog_quote.domain.extraction import ExtractedValue, ExtractionResult
 from translog_quote.domain.workflow import QuotationRequest, RequestState
 from translog_quote.errors import IllegalTransition, PermanentFailure, TransientFailure
 from translog_quote.interface.jobs import JobState, JobStatus
+from translog_quote.interface.web import live_serialize
 from translog_quote.interface.web.live_session import EXTRACTION_RETRY_AFTER, LiveSession
 from translog_quote.pipeline.audit import AuditEventType
 
@@ -240,11 +241,23 @@ def test_b_a_reply_to_a_closed_or_quoted_request_is_consumed_without_a_model_cal
 
     assert extractor.calls == []
     assert _committed(durable, reply.message_id)
-    assert set(session.requests) == {"R-B"}, "no new request was created"
     stored = durable.get_request("R-B")
     assert stored is not None
     assert stored.state is state, "request state untouched"
     assert _events_for(session, "R-B").count(AuditEventType.REPLY_NOT_ACCEPTED) == 1
+    if state is RequestState.MANUAL_REVIEW:
+        # A person already owns it: the reply is shown there, nothing new opens.
+        assert set(session.requests) == {"R-B"}, "no new request was created"
+    else:
+        # M2-A, G5: a customer writing after closure is no longer absorbed. One
+        # linked successor opens for a person across both polls; it is not
+        # extracted, priced or sent, and it is not a new received enquiry.
+        assert set(session.requests) == {"R-B", "R-B~r1"}
+        successor = durable.get_request("R-B~r1")
+        assert successor is not None
+        assert successor.state is RequestState.MANUAL_REVIEW
+        assert live_serialize.counts_as_enquiry(session.requests["R-B~r1"]) is False
+        assert live_serialize.counts_as_enquiry(session.requests["R-B"]) is True
 
 
 # --- C. a genuine clarification reply still goes to the model ------------------------------
@@ -587,5 +600,9 @@ def test_g_the_two_reply_loop_no_longer_calls_the_model_on_every_poll(spy: Queue
     for request_id, reply in (("R-V", reply_v), ("R-Q", reply_q)):
         assert _committed(durable, reply.message_id)
         assert _events_for(session, request_id).count(AuditEventType.REPLY_NOT_ACCEPTED) == 1
-    assert len(session.requests) == 3
+    # The reply to the quoted request reopens it as one linked successor
+    # (M2-A, G5), held for a person and never extracted.
+    assert len(session.requests) == 4, "R-V, R-Q, the new enquiry and one successor"
+    assert session.requests["R-Q~r1"].state is RequestState.MANUAL_REVIEW
+    assert not any(r.endswith("~r2") for r in session.requests), "30 polls, one successor"
     assert session.last_poll_error is None
