@@ -394,14 +394,16 @@ const handlers = { all: [], activeFilter: null };
 
 function renderHandlerPills() {
   const container = document.getElementById("handler-pills");
+  /* "" is the unassigned group. Object keys are strings, so a null key would
+     come back as the text "null": shown as a name, and matching no row. */
   const counts = {};
   for (const r of handlers.all) {
-    const key = r.handled_by || null;
+    const key = r.handled_by || "";
     counts[key] = (counts[key] || 0) + 1;
   }
   const keys = Object.keys(counts).sort((a, b) => {
-    if (a === null) return 1;
-    if (b === null) return -1;
+    if (a === "") return 1;
+    if (b === "") return -1;
     return a.localeCompare(b);
   });
 
@@ -416,7 +418,7 @@ function renderHandlerPills() {
   pills.push(allPill);
 
   for (const key of keys) {
-    const label = key === null ? "Unassigned" : key;
+    const label = key === "" ? "Unassigned" : key;
     const active = handlers.activeFilter === key;
     const pill = el("button", {
       class: `handler-pill${active ? " handler-pill-active" : ""}`,
@@ -434,7 +436,7 @@ function renderHandlerRows() {
   const empty = document.getElementById("handlers-empty");
   const visible = handlers.activeFilter === null
     ? handlers.all
-    : handlers.all.filter((r) => (r.handled_by || null) === handlers.activeFilter);
+    : handlers.all.filter((r) => (r.handled_by || "") === handlers.activeFilter);
   if (visible.length === 0) {
     tbody.replaceChildren();
     empty.hidden = false;
@@ -443,11 +445,11 @@ function renderHandlerRows() {
   empty.hidden = true;
   tbody.replaceChildren(...visible.map((r) =>
     el("tr", null,
-      el("td", { class: "handlers-id" }, r.request_id || "—"),
-      el("td", null, r.account || "—"),
-      el("td", { class: "handlers-subject" }, r.subject || "(no subject)"),
-      el("td", null, r.status || "—"),
-      el("td", null, r.handled_by || el("span", { class: "muted" }, "—"))
+      el("td", { class: "handlers-id", "data-label": "Request" }, r.request_id || "—"),
+      el("td", { "data-label": "Account" }, r.account || "—"),
+      el("td", { class: "handlers-subject", "data-label": "Subject" }, r.subject || "(no subject)"),
+      el("td", { "data-label": "Status" }, r.status || "—"),
+      el("td", { "data-label": "Handled by" }, r.handled_by || el("span", { class: "muted" }, "—"))
     )
   ));
 }
@@ -514,10 +516,10 @@ function rosterEntryRow(entry) {
     ? el("span", { class: "secret-pill secret-env", title: "Set in TRANSLOG_USERS on Railway" }, "static")
     : el("span", { class: "secret-pill secret-rotated" }, "added here");
   return el("tr", null,
-    el("td", null, entry.email),
-    el("td", null, entry.slot),
-    el("td", null, sourcePill),
-    el("td", null, resetButton(entry.email)));
+    el("td", { "data-label": "Email" }, entry.email),
+    el("td", { "data-label": "Mailbox slot" }, entry.slot),
+    el("td", { "data-label": "Source" }, sourcePill),
+    el("td", { "data-label": "Password" }, resetButton(entry.email)));
 }
 
 function renderRoster() {

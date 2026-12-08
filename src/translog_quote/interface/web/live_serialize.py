@@ -14,12 +14,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from zoneinfo import ZoneInfo
 
 from translog_quote import bootstrap
 from translog_quote.config import WebCargoMode
-from translog_quote.domain.conversation.successor import is_reopen_successor, parse_successor
+from translog_quote.domain.conversation.successor import (
+    REOPENABLE_STATES,
+    is_marked_unresolved,
+    is_reopen_successor,
+    parse_successor,
+    root_of,
+)
 from translog_quote.domain.goods_type import dangerous_goods_declared
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
@@ -869,9 +875,76 @@ def counts_as_enquiry(request: LiveRequest) -> bool:
 
 
 _INTENT_REVIEW = "Quotation intent or original conversation requires review"
+_COUNTING_EXCLUSIONS = frozenset({"non_quotation", "followup"})
 
 
-def uncertain_correspondence(request: LiveRequest) -> bool:
+class DeskChains(NamedTuple):
+    """Counting facts for one mailbox's requests, computed once per render.
+
+    ``counted``: the ids the desk totals count. ``reopened``: originals a
+    person marked unresolved (their chain is counted at its latest
+    person-reopened link instead). ``markable``: settled requests a person may
+    mark unresolved now."""
+
+    counted: frozenset[str]
+    reopened: frozenset[str]
+    markable: frozenset[str]
+
+
+def desk_chains(requests: Iterable[LiveRequest]) -> DeskChains:
+    """The one counting rule, chains included. Pure; reads no store.
+
+    A request counts by :func:`counts_as_enquiry`, except inside a chain a
+    person reopened from the desk ("Mark as unresolved"): that enquiry is
+    counted once, at its latest person-reopened successor, and its original
+    (and earlier links) are not counted again. The original is kept, unaltered,
+    and still listed in Completed. A successor the customer's reply opened stays
+    uncounted, listed under "Needs confirmation" (M2-A).
+
+    A settled request may be marked unresolved when it is the latest link of its
+    chain, in a reopenable state, and no link of its chain is still open."""
+    rows = list(requests)
+    person: dict[str, tuple[int, str]] = {}
+    latest: dict[str, tuple[int, str]] = {}
+    open_roots: set[str] = set()
+    for r in rows:
+        root = root_of(r.request_id)
+        parsed = parse_successor(r.request_id)
+        n = parsed[1] if parsed else 0
+        if root not in latest or n > latest[root][0]:
+            latest[root] = (n, r.request_id)
+        if not (r.is_settled or r.history):
+            open_roots.add(root)
+        # A reopen a review later excluded (not a quotation, a follow-up) no
+        # longer carries the chain: an earlier one, or the original, counts
+        # again, so a review can never make the enquiry vanish from Received.
+        excluded = r.reconciliation is not None and r.reconciliation.kind in _COUNTING_EXCLUSIONS
+        if (
+            parsed
+            and not excluded
+            and is_marked_unresolved(r.manual_review_notes)
+            and (root not in person or n > person[root][0])
+        ):
+            person[root] = (n, r.request_id)
+    carriers = {rid for _, rid in person.values()}
+    counted: set[str] = set()
+    markable: set[str] = set()
+    for r in rows:
+        rid = r.request_id
+        root = root_of(rid)
+        if rid in carriers or (root not in person and counts_as_enquiry(r)):
+            counted.add(rid)
+        if (
+            latest[root][1] == rid
+            and root not in open_roots
+            and r.state in REOPENABLE_STATES
+            and not is_shipment_status(r.subject)
+        ):
+            markable.add(rid)
+    return DeskChains(frozenset(counted), frozenset(person), frozenset(markable))
+
+
+def uncertain_correspondence(request: LiveRequest, counted: bool | None = None) -> bool:
     """Listed for a person but not counted.
 
     Exactly the rows the Pending list showed that the totals do not count:
@@ -882,7 +955,9 @@ def uncertain_correspondence(request: LiveRequest) -> bool:
     nothing that used to be listed is hidden and none of it inflates the
     totals. Defined as the complement so the two groups can never overlap or
     leave a gap."""
-    return not counts_as_enquiry(request) and (
+    if counted is None:
+        counted = counts_as_enquiry(request)
+    return not counted and (
         request.looks_like_an_enquiry
         or any(_INTENT_REVIEW in n for n in request.manual_review_notes)
     )
@@ -890,6 +965,7 @@ def uncertain_correspondence(request: LiveRequest) -> bool:
 
 def counted_representatives(
     owners: Iterable[tuple[str | None, LiveSession | HistoricalMailbox]],
+    chains: Mapping[str, DeskChains] | Mapping[str | None, DeskChains] | None = None,
 ) -> dict[str, tuple[str | None, str]]:
     """The one request each counted enquiry is counted as, by base id.
 
@@ -898,14 +974,30 @@ def counted_representatives(
     not itself an enquiry (an intent hold, an unrelated message) can never take
     the place of a genuine one. The desk totals and the Pending list count use
     this one map, so the Pending tile and the Pending list cannot disagree. The
-    archive and the per-mailbox totals keep every mailbox's copy, by design."""
+    archive and the per-mailbox totals keep every mailbox's copy, by design.
+
+    Keyed by the chain's root, so a reopened enquiry is still one enquiry
+    across mailboxes; a copy a person reopened wins over an untouched copy, so
+    marking it unresolved moves the desk's one count to Pending."""
     chosen: dict[str, tuple[str | None, str]] = {}
     for account, sess in owners:
+        known = chains.get(account) if chains is not None else None  # type: ignore[arg-type]
+        chain = known or desk_chains(sess.requests.values())
         for request in sess.requests.values():
-            if not _on_desk(sess, request) or not counts_as_enquiry(request):
+            rid = request.request_id
+            if not _on_desk(sess, request) or rid not in chain.counted:
                 continue
-            chosen.setdefault(base_request_id(request.request_id), (account, request.request_id))
+            key = desk_key(rid)
+            if key not in chosen or (
+                is_reopen_successor(rid) and not is_reopen_successor(chosen[key][1])
+            ):
+                chosen[key] = (account, rid)
     return chosen
+
+
+def desk_key(request_id: str) -> str:
+    """One enquiry's identity across mailboxes and reopenings."""
+    return base_request_id(root_of(request_id))
 
 
 def _on_desk(sess: LiveSession | HistoricalMailbox, request: LiveRequest) -> bool:
@@ -919,12 +1011,16 @@ def add_to_desk_counts(
     request: LiveRequest,
     sea_markers: Mapping[str, tuple[str, ...]],
     handled: Mapping[str, str] | None = None,
+    *,
+    counted: bool | None = None,
 ) -> None:
     """Count one request into the desk totals. Only enquiries count, so the three
     stages and every bifurcation add up to ``received``. Load is counted for sea
     only. Called for every request the desk holds, not just those still listed,
-    so a settled request does not drop out of "quoted" when it leaves History."""
-    if not counts_as_enquiry(request):
+    so a settled request does not drop out of "quoted" when it leaves History.
+    ``counted`` is the caller's :func:`desk_chains` answer; omitted, the
+    request's own rule applies."""
+    if not (counts_as_enquiry(request) if counted is None else counted):
         return
     profile = shipment_profile(request, sea_markers)
     counts["received"] += 1  # type: ignore[operator]
@@ -1138,18 +1234,23 @@ def archive(
         tuple[datetime | None, str | None, LiveSession | HistoricalMailbox, LiveRequest]
     ] = []
     per_outcome = dict.fromkeys(OUTCOME_LABELS, 0)
+    chains_of = {account: desk_chains(sess.requests.values()) for account, sess in owners}
     for account, sess in owners:
         if query.account and account != query.account:
             continue
         first_seen = first_seen_of[account]
+        chain = chains_of[account]
         for request in sess.requests.values():
             if is_shipment_status(request.subject):
                 continue
             if not sess.operations_mode and not sess.in_demonstration(request.request_id):
                 continue
             if (
-                not counts_as_enquiry(request)
+                request.request_id not in chain.counted
                 and not is_reopen_successor(request.request_id)
+                # An original a person reopened keeps its quotation evidence
+                # findable in Completed, though its chain counts elsewhere.
+                and root_of(request.request_id) not in chain.reopened
                 and query.outcome not in {"non_quotation", "followup"}
                 and text != request.request_id.casefold()
             ):
@@ -1182,6 +1283,7 @@ def archive(
             first_seen_of[account],
             handled_of[account],
             show_handler=show_handler,
+            chains=chains_of[account],
         )
         if account is not None:
             row["account"] = account
@@ -1268,12 +1370,13 @@ def admin_mailboxes_summary(
     for account_id, sess in owners:
         completed = 0
         pending = 0
+        chain = desk_chains(sess.requests.values())
         for request in sess.requests.values():
             if is_shipment_status(request.subject):
                 continue
             if not sess.operations_mode and not sess.in_demonstration(request.request_id):
                 continue
-            if not counts_as_enquiry(request):
+            if request.request_id not in chain.counted:
                 continue
             if stage_of(request) == "completed":
                 completed += 1
@@ -1473,7 +1576,14 @@ def _first_seen(
     """The earliest time this request is known to have been seen: the live
     enquiry's receipt time, or — for a request restored from the store, which
     carries no enquiry email — the earliest persisted audit event for it.
-    ``None`` when neither exists; a date is never guessed."""
+    ``None`` when neither exists; a date is never guessed.
+
+    A reopened successor was received when its original was: reopening (by a
+    customer reply or by a person) does not move an enquiry to a new day in
+    the received-date filters."""
+    root = root_of(request.request_id)
+    if root != request.request_id and (original := session.requests.get(root)) is not None:
+        return _first_seen(session, original, first_seen)
     if request.enquiry is not None:
         return request.enquiry.received_at
     if first_seen is None:
@@ -1492,6 +1602,24 @@ def _first_seen_at(
     return seen.isoformat() if seen is not None else None
 
 
+def _chain_flags(
+    session: LiveSession | HistoricalMailbox, request: LiveRequest, chains: DeskChains | None
+) -> Json:
+    """The row's counting flags from the one rule (:func:`desk_chains`)."""
+    chain = chains or desk_chains(session.requests.values())
+    counted = request.request_id in chain.counted
+    # A read-only historical mailbox shows the button nowhere: nothing there
+    # may be changed.
+    writable = not isinstance(session, HistoricalMailbox)
+    return {
+        "counted": counted,
+        "uncertain": uncertain_correspondence(request, counted),
+        "can_mark_unresolved": writable and request.request_id in chain.markable,
+        "reopened_by_person": is_reopen_successor(request.request_id)
+        and is_marked_unresolved(request.manual_review_notes),
+    }
+
+
 def request_summary(
     session: LiveSession | HistoricalMailbox,
     request: LiveRequest,
@@ -1500,6 +1628,7 @@ def request_summary(
     handled: Mapping[str, str] | None = None,
     *,
     show_handler: bool = True,
+    chains: DeskChains | None = None,
 ) -> Json:
     """One dashboard row.
 
@@ -1537,8 +1666,7 @@ def request_summary(
         # The desk's two eligibility predicates, so the page never re-derives
         # them: `counted` rows are what the totals count (per mailbox), and
         # `uncertain` rows are listed in their own group, never counted.
-        "counted": counts_as_enquiry(request),
-        "uncertain": uncertain_correspondence(request),
+        **_chain_flags(session, request, chains),
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )
@@ -1653,8 +1781,7 @@ def request_detail(session: LiveSession | HistoricalMailbox, request: LiveReques
         # The desk's two eligibility predicates, so the page never re-derives
         # them: `counted` rows are what the totals count (per mailbox), and
         # `uncertain` rows are listed in their own group, never counted.
-        "counted": counts_as_enquiry(request),
-        "uncertain": uncertain_correspondence(request),
+        **_chain_flags(session, request, None),
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )
@@ -1928,8 +2055,11 @@ def snapshot(
     first_seen = first_seen_by_request(session.audit.events)
     handled = handled_by_request(session.audit.events)
     counts = empty_desk_counts()
+    chains = desk_chains(session.requests.values())
     for request in followed:
-        add_to_desk_counts(counts, request, sea_markers, handled)
+        add_to_desk_counts(
+            counts, request, sea_markers, handled, counted=request.request_id in chains.counted
+        )
     if not show_handler:
         counts["handler"] = {}
     rate_banner, rate_note = _rate_mode(
@@ -1968,7 +2098,13 @@ def snapshot(
         "automation": automation_json(session.automation_status),
         "requests": [
             request_summary(
-                session, request, sea_markers, first_seen, handled, show_handler=show_handler
+                session,
+                request,
+                sea_markers,
+                first_seen,
+                handled,
+                show_handler=show_handler,
+                chains=chains,
             )
             for request in active
         ],
@@ -1977,7 +2113,13 @@ def snapshot(
         # while a settled request stays inspectable rather than gone.
         "history": [
             request_summary(
-                session, request, sea_markers, first_seen, handled, show_handler=show_handler
+                session,
+                request,
+                sea_markers,
+                first_seen,
+                handled,
+                show_handler=show_handler,
+                chains=chains,
             )
             for request in history
         ],
@@ -2054,8 +2196,10 @@ def _multi_snapshot(
         for account_id, sess in session.sessions.items()
         if account_filter is None or account_id == account_filter
     ]
-    representatives = counted_representatives(in_scope)
+    chains_of = {account_id: desk_chains(sess.requests.values()) for account_id, sess in in_scope}
+    representatives = counted_representatives(in_scope, chains_of)
     for account_id, sess in in_scope:
+        chains = chains_of[account_id]
         at = now or sess.now()
         sea_markers = sea_markers_by_request(sess.audit.events)
         first_seen = first_seen_by_request(sess.audit.events)
@@ -2067,11 +2211,11 @@ def _multi_snapshot(
         for request in followed:
             if is_shipment_status(request.subject):
                 continue
-            representative = representatives.get(base_request_id(request.request_id))
+            representative = representatives.get(desk_key(request.request_id))
             duplicate_of = None
             if representative == (account_id, request.request_id):
-                add_to_desk_counts(counts, request, sea_markers, handled)
-            elif representative is not None and counts_as_enquiry(request):
+                add_to_desk_counts(counts, request, sea_markers, handled, counted=True)
+            elif representative is not None and request.request_id in chains.counted:
                 # Another mailbox's copy of an enquiry counted once, there.
                 duplicate_of = representative[1]
             # Two groups only: History is terminal/completed (settled, or restored
@@ -2083,14 +2227,26 @@ def _multi_snapshot(
                 if not _in_history_window(request, at):
                     continue
                 row = request_summary(
-                    sess, request, sea_markers, first_seen, handled, show_handler=show_handler
+                    sess,
+                    request,
+                    sea_markers,
+                    first_seen,
+                    handled,
+                    show_handler=show_handler,
+                    chains=chains,
                 )
                 row["account"] = account_id
                 row["duplicate_of"] = duplicate_of
                 history_rows.append(row)
             else:
                 row = request_summary(
-                    sess, request, sea_markers, first_seen, handled, show_handler=show_handler
+                    sess,
+                    request,
+                    sea_markers,
+                    first_seen,
+                    handled,
+                    show_handler=show_handler,
+                    chains=chains,
                 )
                 row["account"] = account_id
                 row["duplicate_of"] = duplicate_of

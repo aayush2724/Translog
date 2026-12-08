@@ -458,6 +458,9 @@ class MultiAccountSession:
             request_id, expected_revision=expected_revision, decision=decision
         )
 
+    def mark_unresolved(self, request_id: str, *, by: str, reason: str) -> LiveRequest:
+        return self._owner(request_id).mark_unresolved(request_id, by=by, reason=reason)
+
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
         return self._owner(request_id).resolve_manual_review(request_id, by=by, note=note)
 
