@@ -50,7 +50,7 @@ from translog_quote.domain.conversation.employee_response import (
     prior_quotation_needs_review,
 )
 from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
-from translog_quote.domain.email.facts import NO_FACTS
+from translog_quote.domain.email.facts import NO_FACTS, safe_header_text
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
     INTERNAL_SUBJECT_PREFIX,
@@ -1776,6 +1776,100 @@ class LiveSession:
         self.requests[request_id].reconciliation = decision
         self.audit.events.append(event)  # already appended atomically to Redis
         self._restore_reconciliations()
+
+    def mark_unresolved(self, request_id: str, *, by: str, reason: str) -> LiveRequest:
+        """A named person reopens a completed enquiry from the desk.
+
+        The safe reopening path of M2-A, started by a person instead of a
+        customer reply: a linked successor ``<original>~rN`` opens in
+        ``MANUAL_REVIEW`` with a copy of the record, and the original (record,
+        state, drafts, quotation evidence, audit) is never written. Nothing is
+        priced or sent from the successor: no state the rate pass or the poll
+        advances, and its note blocks automatic delivery. Refused, never
+        repeated: only the latest link of a fully settled chain is eligible, so
+        a second click or a second operator finds the open successor and stops.
+        Persisted durably first, then in the working copy, then audited."""
+        from translog_quote.domain.conversation.successor import (
+            MARKED_UNRESOLVED_PREFIX,
+            parse_successor,
+            root_of,
+            successor_id,
+        )
+        from translog_quote.domain.workflow import QuotationRequest
+        from translog_quote.interface.web.live_serialize import desk_chains
+        from translog_quote.pipeline.audit import AuditEvent, AuditEventType
+        from translog_quote.pipeline.state_machine import StateMachine
+
+        who = safe_header_text(by.strip(), 200)
+        why = safe_header_text(" ".join(reason.split()), 500)
+        if not who:
+            raise LiveSequenceError("Only a named person can mark a request unresolved.")
+        if not why:
+            raise LiveSequenceError("Say why the request is unresolved.")
+        request = self.requests.get(request_id)
+        if request is None:
+            raise LiveSequenceError(f"There is no request {request_id}.")
+        root = root_of(request_id)
+        chain = sorted(
+            (parsed[1], stored.request_id, stored.state)
+            for stored in self._working.all_requests()
+            if (parsed := parse_successor(stored.request_id)) is not None and parsed[0] == root
+        )
+        still_open = [
+            rid
+            for _, rid, state in chain
+            if (live := self.requests.get(rid)) is None or not (live.is_settled or live.history)
+        ]
+        if still_open:
+            raise LiveSequenceError(
+                f"{request_id} is already reopened as {still_open[-1]}; finish that one first."
+            )
+        if request_id not in desk_chains(self.requests.values()).markable:
+            raise LiveSequenceError(f"{request_id} cannot be marked unresolved in its state.")
+        stored_original = self._working.get_request(request_id)
+        if stored_original is None:
+            raise LiveSequenceError(f"{request_id} is not in the store.")
+        successor = successor_id(root, (chain[-1][0] + 1) if chain else 1)
+        state = RequestState.MANUAL_REVIEW
+        StateMachine().assert_transition(RequestState.RECEIVED, state)
+        note = (
+            f"{MARKED_UNRESOLVED_PREFIX}{who}: {why}. Reopened from {request_id}, which is "
+            "kept unchanged with its quotation and history. Nothing is priced or sent "
+            "automatically from a reopened request."
+        )
+        record = request.record.model_copy(update={"request_id": successor})
+        saved = QuotationRequest(
+            request_id=successor,
+            state=state,
+            record=record,
+            client_address=request.client_address,
+            manual_review_notes=(note,),
+        )
+        self._durable.save_request(saved)
+        self._working.save_request(saved)
+        self.requests[successor] = LiveRequest(
+            request_id=successor,
+            client_address=request.client_address,
+            state=state,
+            record=record,
+            validation=request.validation,
+            subject=request.subject,
+            manual_review_notes=(note,),
+        )
+        self.audit.record(
+            AuditEvent(
+                request_id=successor,
+                event=AuditEventType.MANUAL_REVIEW_ESCALATED,
+                at=self._clock.now(),
+                detail={
+                    "notes": [note],
+                    "reason": "marked_unresolved",
+                    "by": who,
+                    "reopened_from": request_id,
+                },
+            )
+        )
+        return self.requests[successor]
 
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
         """An operator marked an eligible request complete."""

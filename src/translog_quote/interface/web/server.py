@@ -407,6 +407,41 @@ def _live_resolve_manual_review(
     )
 
 
+def _scope_row_actions(result: dict[str, object], slot: str | None) -> None:
+    """Offer a row's actions only where the action would be authorized.
+
+    An admin's archive spans every mailbox, while every live action is
+    authorized against the session's own slot (``_do_live_post``). A button
+    that can only answer 403 is not offered: the same rule as the POST check,
+    no slot meaning all mailboxes."""
+    if slot is None:
+        return
+    items = result.get("items")
+    if not isinstance(items, list):
+        return
+    for row in items:
+        if isinstance(row, dict) and not str(row.get("request_id", "")).startswith(slot + ":"):
+            row["can_mark_unresolved"] = False
+
+
+def _live_mark_unresolved(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """A named person reopens a completed enquiry. Confirmed explicitly: the
+    body must carry ``confirm: true``, the request, the person and a reason."""
+    request_id = _str_or_none(body.get("request_id"))
+    if request_id is None:
+        raise LiveSequenceError("Marking unresolved must name the request.")
+    if body.get("confirm") is not True:
+        raise LiveSequenceError("Confirm that the request should be marked unresolved.")
+    by, reason = body.get("by"), body.get("reason")
+    session.mark_unresolved(
+        request_id,
+        by=by if isinstance(by, str) else "",
+        reason=reason if isinstance(reason, str) else "",
+    )
+
+
 def _live_decline_goods_type(
     session: LiveSession | MultiAccountSession, body: dict[str, object]
 ) -> None:
@@ -492,6 +527,7 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
     "goods-type/decline": _live_decline_goods_type,
     "manual-review/resolve": _live_resolve_manual_review,
     "request/reconcile": _live_reconcile_request,
+    "request/mark-unresolved": _live_mark_unresolved,
     "manual-review/send-email": _live_send_manual_email,
     # The desk-wide override: stop and restart ALL automated processing.
     "automation/pause": _live_pause_automation,
@@ -1305,6 +1341,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                         live, asked, show_handler=is_admin, account_filter=account_filter
                     )
             self._annotate_history(result, live, account_filter)
+            _scope_row_actions(result, slot)
             self._send_json(result)
             return
 

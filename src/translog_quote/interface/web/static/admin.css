@@ -170,3 +170,43 @@
 
 /* The hidden attribute must always win over .banner's display, as on the desk. */
 [hidden] { display: none !important; }
+
+/* Phones: each table row becomes a stacked card, its column name beside each
+   value (from data-label), so nothing scrolls sideways or clips. */
+@media (max-width: 40rem) {
+  .handlers-table, .handlers-table tbody, .handlers-table tr, .handlers-table td {
+    display: block;
+    width: 100%;
+  }
+  .handlers-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .handlers-table tr {
+    padding: 0.55rem 0;
+    border-top: 1px solid var(--stone);
+  }
+  .handlers-table tr:first-child { border-top: 0; }
+  .handlers-table td {
+    display: grid;
+    grid-template-columns: 7.5rem minmax(0, 1fr);
+    gap: 0.6rem;
+    padding: 0.2rem 0;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+  .handlers-table td[data-label]::before {
+    content: attr(data-label);
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+  }
+  .handlers-table .btn { min-height: 2.75rem; }
+}
+@media (max-width: 1024px), (pointer: coarse) {
+  .handler-pill { min-height: 2.75rem; }
+}

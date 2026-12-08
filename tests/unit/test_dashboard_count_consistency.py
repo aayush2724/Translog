@@ -222,3 +222,39 @@ def test_an_empty_record_hold_is_still_a_hold() -> None:
     request.manual_review_notes = (HOLD,)
     assert live_serialize.uncertain_correspondence(request)
     assert not live_serialize.counts_as_enquiry(request)
+
+
+def _marked(request_id: str) -> Any:
+    from translog_quote.domain.conversation.successor import MARKED_UNRESOLVED_PREFIX
+
+    request = _enquiry(request_id, RequestState.MANUAL_REVIEW)
+    request.manual_review_notes = (MARKED_UNRESOLVED_PREFIX + "A. Operator: disputed.",)
+    return request
+
+
+@pytest.mark.parametrize("reopened_in", ["a", "b"])
+def test_a_person_reopened_copy_moves_the_one_count_to_pending(
+    tmp_path: Path, reopened_in: str
+) -> None:
+    desk = _desk(tmp_path)
+    for account in ("a", "b"):
+        quoted = _enquiry(f"{account}:R-X", RequestState.QUOTATION_SENT)
+        _put(desk, account, quoted, AUG)
+    _put(desk, reopened_in, _marked(f"{reopened_in}:R-X~r1"))
+
+    snap = live_serialize.snapshot(desk)
+    counts = snap["counts"]
+    assert (counts["received"], counts["pending"], counts["quoted"]) == (1, 1, 0)
+    assert _pending_list_count(snap["requests"], one_mailbox=False) == 1
+
+    for account in ("a", "b"):
+        own = live_serialize.snapshot(desk, account_filter=account)
+        [mailbox] = [
+            m
+            for m in live_serialize.admin_mailboxes_summary(desk)["mailboxes"]
+            if m["account"] == account
+        ]
+        expected = (1, 0) if account == reopened_in else (0, 1)
+        assert (own["counts"]["pending"], own["counts"]["quoted"]) == expected
+        assert (mailbox["pending"], mailbox["completed"]) == expected
+        assert _pending_list_count(own["requests"], one_mailbox=True) == expected[0]
