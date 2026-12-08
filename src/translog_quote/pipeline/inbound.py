@@ -26,8 +26,6 @@ from translog_quote.domain.conversation import AmbiguousCorrelation, NewRequest,
 from translog_quote.domain.conversation.intent import (
     MailIntent,
     current_message,
-    quotation_intent,
-    requests_new_quotation,
 )
 from translog_quote.domain.conversation.successor import (
     REOPENABLE_STATES,
@@ -38,6 +36,7 @@ from translog_quote.domain.conversation.successor import (
 )
 from translog_quote.domain.email.facts import NO_FACTS, InboundFacts, safe_header_text
 from translog_quote.errors import IllegalTransition
+from translog_quote.pipeline.intent_decider import IntentDecider, LegacyIntentDecider
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -112,8 +111,12 @@ class InboundRouter:
         workflow: ClarificationWorkflow,
         store: StorePort,
         new_request_id: Callable[[RawEmail], str],
+        intent_decider: IntentDecider | None = None,
     ) -> None:
         self.followup_aliases: dict[str, str] = {}
+        # M2-B, plan §8.5: the legacy decider is today's regex reading, bit for
+        # bit. Nothing constructs another one outside tests (mode ``off``).
+        self._intent: IntentDecider = intent_decider or LegacyIntentDecider()
         self.non_quotation_ids: set[str] = set()
         self._policy = policy
         self._workflow = workflow
@@ -165,14 +168,23 @@ class InboundRouter:
         subject = (
             "Re: " + email.subject if (email.in_reply_to or email.references) else email.subject
         )
-        intent = quotation_intent(subject, email.body_text)
+        linked = self._store.get_request(decision) if isinstance(decision, str) else None
+        reading = self._intent.read(
+            email,
+            subject=subject,
+            linked=linked,
+            correlated=isinstance(decision, str),
+            facts=facts,
+        )
+        intent = reading.intent
         if unsent_reply_to is not None and not email.body_text.strip():
             raise IllegalTransition("A reply without readable text cannot replace an unsent draft")
         if unsent_reply_to is not None and intent is MailIntent.OPERATIONAL:
             raise IllegalTransition("Operational correspondence cannot replace an unsent draft")
         if intent is MailIntent.QUOTATION and (
-            requests_new_quotation(email.body_text)
-            or isinstance(decision, str) and decision in self.non_quotation_ids
+            reading.new_quotation
+            or isinstance(decision, str)
+            and decision in self.non_quotation_ids
         ):
             # A new shipment explicitly requested inside an old conversation
             # retains a separate identity and cannot overwrite its predecessor.
@@ -621,10 +633,25 @@ class InboundRouter:
 #: never hides a real enquiry and the word "quotation" never conjures one.
 _AUTOMATED_LOCAL_PARTS = frozenset(
     {
-        "no-reply", "noreply", "no_reply", "donotreply", "do-not-reply", "do_not_reply",
-        "notify", "notification", "notifications", "alert", "alerts",
-        "mailer", "mailer-daemon", "postmaster", "bounce", "bounces",
-        "newsletter", "news", "updates",
+        "no-reply",
+        "noreply",
+        "no_reply",
+        "donotreply",
+        "do-not-reply",
+        "do_not_reply",
+        "notify",
+        "notification",
+        "notifications",
+        "alert",
+        "alerts",
+        "mailer",
+        "mailer-daemon",
+        "postmaster",
+        "bounce",
+        "bounces",
+        "newsletter",
+        "news",
+        "updates",
     }
 )
 

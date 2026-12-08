@@ -68,6 +68,15 @@ class InboundFacts:
     """The message says it was generated automatically (RFC 3834
     ``Auto-Submitted``, ``X-Autoreply``, ``Precedence: auto_reply``): an
     out-of-office or other robot reply, not a person writing."""
+    # Identity facts for the candidate intent engine (M2-B, plan §7.1). Read
+    # from headers the adapter already fetched; never stored, never used by
+    # the default (mode ``off``) routing.
+    labels: tuple[str, ...] = ()
+    """Gmail labels of the message in *this* mailbox's account."""
+    authentication_results: str = ""
+    """The first ``Authentication-Results`` header (Gmail's own), or ``""``."""
+    desk_header: bool = False
+    """The message carries the desk's ``x-translog-request-id`` header."""
 
     @property
     def has_attachments(self) -> bool:
