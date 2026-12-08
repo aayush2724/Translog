@@ -60,8 +60,12 @@ This requirement applies before every commit, push, or production deployment.
    content or unexpected ancestry is found.
 4. Before pushing, verify the canonical remote and destination branch ancestry.
    CI enforces items 1 and 2 on every push to `main`, the clean release branch
-   and `staging/**`, and on every pull request into `main`; a failing
-   `clean-ancestry` check blocks the change.
+   and `staging/**`. For pull requests into `main`, the required check is the
+   `trusted-ancestry-gate` commit status. It runs from `main`'s own copy of the
+   workflow and scripts (`pull_request_target`), inspects the pull request head
+   and the merge candidate as data without running any of their code, and
+   cannot be changed by the pull request it judges. Keep it required, with
+   workflow approval required for all outside contributors.
    Push only the approved clean release branch with an explicit refspec; never
    push all branches or tags, and never merge, rebase, or cherry-pick
    contaminated history without independent verification.

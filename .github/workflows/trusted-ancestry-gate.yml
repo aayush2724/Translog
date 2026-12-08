@@ -1,0 +1,73 @@
+name: Trusted ancestry gate
+
+# pull_request_target always runs this file and the scripts as they are on the
+# base branch, never the pull request's copies. The pull request's commits are
+# fetched as data and inspected; nothing from them is checked out or run.
+# The result is a commit status on the pull request head. A fork's workflows
+# get a read-only token and cannot post statuses, and a check run with the same
+# name does not replace it: GitHub requires both to pass.
+on:
+  pull_request_target:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: trusted-ancestry-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trusted-ancestry-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      BASE_SHA: ${{ github.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Mark the gate pending
+        run: >
+          gh api -X POST "repos/$REPO/statuses/$HEAD_SHA"
+          -f state=pending -f context=trusted-ancestry-gate
+          -f description="Checking clean ancestry" -f target_url="$RUN_URL"
+
+      - name: Check out the trusted base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the pull request head as data
+        run: |
+          git -c core.hooksPath=/dev/null fetch --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/gate/head"
+          fetched=$(git rev-parse refs/gate/head)
+          if [ "$fetched" != "$HEAD_SHA" ]; then
+            echo "pull request head moved ($fetched, expected $HEAD_SHA); a newer run will check it" >&2
+            exit 1
+          fi
+
+      - name: Run the trusted gate
+        id: gate
+        run: |
+          origin=external
+          if [ "$HEAD_REPO" = "$REPO" ]; then origin=internal; fi
+          bash scripts/ci/trusted_pr_gate.sh "$BASE_SHA" "$HEAD_SHA" "$origin"
+
+      - name: Report the result on the pull request head
+        if: always()
+        env:
+          OUTCOME: ${{ steps.gate.outcome }}
+        run: |
+          if [ "$OUTCOME" = success ]; then state=success; text="Clean ancestry verified"; else state=failure; text="Clean ancestry gate failed"; fi
+          gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" \
+            -f state="$state" -f context=trusted-ancestry-gate \
+            -f description="$text" -f target_url="$RUN_URL"
