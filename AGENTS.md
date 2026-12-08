@@ -30,8 +30,21 @@ when a change can affect outbound delivery or its configuration.
 This requirement applies before every commit, push, or production deployment.
 
 1. Reuse the trusted clean-history audit for release baseline
-   `1b2bfc018fb026e8c22f082a70f37ebdef74440d`. Verify that the candidate
-   descends from that clean lineage. Reuse prior findings for unchanged material
+   `4e6c0b640e935246d4c7a105a6b918f16cf55b61`. Verify that the candidate
+   descends from that clean lineage (`scripts/ci/verify_clean_ancestry.sh`
+   checks this in CI). This baseline is the author-corrected rewrite of the
+   originally audited baseline `1b2bfc018fb026e8c22f082a70f37ebdef74440d`. Only
+   author, committer and AI co-author trailer metadata changed: both commits
+   have tree `bdaa04340cf6a664d3d8fd9a105e63d659fd78c6`, and every one of the 204 rewritten commits kept its tree,
+   parents, dates and message body. The evidence is the commit map
+   `translog-authored-rewrite-2026-12-08.map.json` (SHA-256
+   `1891917fa6a4412a7b0854d9c4d02b839040329c43a2672a3755d38a45ad5b94`) and the
+   bundle `translog-authored-rewrite-2026-12-08.bundle` (SHA-256
+   `9c83a37884d3baa657aff45e34d9741851b815b257788831acb41da79a15e238`). The
+   original lineage stays on `archive/production-recovery-original` and in the
+   verified recovery bundles. Production deployment records name original SHAs
+   (for example `ea932b21cdf05f89a75402318cbad20232155c11`, rewritten as
+   `48bcf945a0df3194e571e11ed4cc2b757ccba47f`); resolve them through the map. Reuse prior findings for unchanged material
    from the same lineage. Scan unaudited changes in the working tree, index,
    candidate commit, and newly reachable Git objects since the baseline for
    malicious code, suspicious imports, obfuscated payloads, remote execution
@@ -46,6 +59,9 @@ This requirement applies before every commit, push, or production deployment.
    installation hooks, and deployment/build inputs. Stop if any suspicious
    content or unexpected ancestry is found.
 4. Before pushing, verify the canonical remote and destination branch ancestry.
+   CI enforces items 1 and 2 on every push to `main`, the clean release branch
+   and `staging/**`, and on every pull request into `main`; a failing
+   `clean-ancestry` check blocks the change.
    Push only the approved clean release branch with an explicit refspec; never
    push all branches or tags, and never merge, rebase, or cherry-pick
    contaminated history without independent verification.

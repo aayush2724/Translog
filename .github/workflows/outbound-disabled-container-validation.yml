@@ -3,9 +3,22 @@ name: Outbound-disabled Railway container validation
 on:
   push:
     branches:
-      - release/outbound-disabled
+      - main
       - release/production-recovery
-      - fix/maintenance-dashboard-access
+      - 'staging/**'
+    paths:
+      - .github/workflows/outbound-disabled-container-validation.yml
+      - .github/workflows/outbound-disabled-regression.yml
+      - deploy/railway/**
+      - pyproject.toml
+      - uv.lock
+      - README.md
+      - src/**
+      - scripts/ci/**
+      - tests/**
+  pull_request:
+    branches:
+      - main
     paths:
       - .github/workflows/outbound-disabled-container-validation.yml
       - .github/workflows/outbound-disabled-regression.yml
@@ -24,8 +37,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  clean-ancestry:
+    # AGENTS.md gate items 1 and 2, before any project code runs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Fetch the complete history of the commit under test only
+        run: git fetch --no-tags --unshallow origin "$GITHUB_SHA"
+      - name: Verify clean baseline ancestry and forbidden objects
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci/verify_clean_ancestry.sh "$GITHUB_SHA" ${PR_HEAD:+"$PR_HEAD"}
+
   validate-containers:
-    if: github.ref == 'refs/heads/release/outbound-disabled' || github.ref == 'refs/heads/release/production-recovery' || github.ref == 'refs/heads/fix/maintenance-dashboard-access'
+    needs: clean-ancestry
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

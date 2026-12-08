@@ -3,15 +3,35 @@ name: Outbound-disabled regression
 on:
   push:
     branches:
-      - release/outbound-disabled
+      - main
       - release/production-recovery
-      - fix/maintenance-dashboard-access
+      - 'staging/**'
+  pull_request:
+    branches:
+      - main
 
 permissions:
   contents: read
 
 jobs:
+  clean-ancestry:
+    # AGENTS.md gate items 1 and 2, before any project code runs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Fetch the complete history of the commit under test only
+        run: git fetch --no-tags --unshallow origin "$GITHUB_SHA"
+      - name: Verify clean baseline ancestry and forbidden objects
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/ci/verify_clean_ancestry.sh "$GITHUB_SHA" ${PR_HEAD:+"$PR_HEAD"}
+
   regression:
+    needs: clean-ancestry
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
