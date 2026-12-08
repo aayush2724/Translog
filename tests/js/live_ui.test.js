@@ -2447,6 +2447,51 @@ checkAsync("clicking Import shows the import requests only, pending and complete
   eq(/R-EXP/.test(holder.find((n) => n.className === "active-band").textContent), false, "an air request matches no load");
 });
 
+check("the Pending count is the Pending tile's count; uncertain correspondence is listed apart", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([
+    request({ request_id: "a:R-1", account: "a", counted: true, uncertain: false, duplicate_of: null }),
+    request({ request_id: "a:R-2", account: "a", counted: true, uncertain: false, duplicate_of: null }),
+    request({ request_id: "b:R-1", account: "b", counted: true, uncertain: false, duplicate_of: "a:R-1" }),
+    request({ request_id: "a:R-H", account: "a", is_enquiry: false, intent_review_required: true,
+      counted: false, uncertain: true, duplicate_of: null }),
+  ], { active: true, following: 4 });
+  t.ui.snap.counts = totals({ received: 2, pending: 2, quoted: 0, closed: 0 });
+  t.renderDashboard();
+  let holder = t.holderFor("dashboard-list");
+  eq(activeCount(holder), "2", "Pending says what the tile says, not the 4 rows listed");
+  const pending = holder.find((n) => n.className === "active-band");
+  eq(/a:R-H/.test(pending.textContent), false, "the held message is not on Pending");
+  eq(/cards are copies|card is a copy/.test(pending.textContent), true, "the copy is explained");
+  const apart = holder.find((n) => n.className === "active-band uncertain-band");
+  eq(Boolean(apart) && /a:R-H/.test(apart.textContent), true, "it is listed under Needs confirmation");
+  eq(apart.find((n) => n.className === "active-count").textContent, "1", "with its own count");
+
+  t.ui.mailboxPending = { account: "b" };
+  t.renderDashboard();
+  holder = t.holderFor("dashboard-list");
+  eq(activeCount(holder), "1 of 2", "one mailbox: its own copy counts, the list narrows to it");
+  eq(holder.find((n) => n.className === "active-band uncertain-band") || null, null,
+    "mailbox b has no held correspondence");
+
+  /* The admin's "All" pending button is every mailbox at once: copies are
+     counted once, so the count can never exceed its total. */
+  t.ui.mailboxPending = null;
+  t.ui.snap.is_admin = true;
+  t.ui.snap.admin_summary = {
+    mailboxes: [{ account: "a", mailbox: "a@example.com", completed: 0, pending: 3 },
+      { account: "b", mailbox: "b@example.com", completed: 0, pending: 1 }],
+    totals: { completed: 0, pending: 4 },
+  };
+  t.renderDashboard();
+  holder = t.holderFor("dashboard-list");
+  const all = holder.findAll((n) => /facet-hb-pend/.test(n.className || "") && isButton(n))
+    .find((n) => /^All:/.test(n.attrs["aria-label"] || ""));
+  all.fire("click");
+  holder = t.holderFor("dashboard-list");
+  eq(activeCount(holder), "2 of 2", "all mailboxes: the copy is not counted again");
+});
+
 checkAsync("opening a past request carries archived=1 on every read and action while it is open", async () => {
   const calls = [];
   const empty = snapshotWith([], { active: true, following: 0 });
