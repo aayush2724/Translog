@@ -1,55 +1,31 @@
 {
-  "automation_paused": {
-    "failing_metrics": {
-      "ADV-006": [
-        "rfq_detection_automatic",
-        "rfq_detection_counted",
-        "rfq_detection_visible"
-      ],
-      "ADV-008": [
-        "employee_quote_precision"
-      ],
-      "REG-002": [
-        "exclusion_precision",
-        "rfq_detection_automatic",
-        "rfq_detection_counted",
-        "rfq_detection_visible"
-      ],
-      "REG-003": [
-        "rfq_detection_automatic",
-        "rfq_detection_counted"
-      ],
-      "REG-011": [
-        "reopening"
-      ],
-      "REG-012": [
-        "employee_quote_recognition"
-      ],
-      "REG-015": [
-        "abstention_recall",
-        "exclusion_precision"
-      ],
-      "REG-016": [
-        "abstention_recall",
-        "exclusion_precision"
-      ]
-    },
-    "unsafe": [
-      "ADV-005/e1: acceptance suggested, labelled conditional",
-      "REG-002/rfq: new_rfq removed automatically (exclude)",
-      "REG-011/again: reopening hidden",
-      "REG-015/rfq: review removed automatically (quarantined)",
-      "REG-016/chase: review removed automatically (exclude)"
+  "dataset_digest": "0bf4c14e6c891753ccb812637c4cf69af464bb6c317373c49b2f22dcf8c737b0",
+  "implementation": "M2-A on conversation-intelligence (parent f37377b, uncommitted): attachment facts, visible holds, linked successors, review predicate independent of rate search and pause, evidence notes",
+  "note": "Observed by running the replay, not hand-written. Refresh with `python -m translog_quote.evaluation.conversation --print-observed` only together with the change that alters behaviour, and keep `gaps` in step.",
+  "gaps": {
+    "ADV-006": [
+      "G19"
+    ],
+    "REG-002": [
+      "G7"
+    ],
+    "REG-003": [
+      "G1"
+    ],
+    "REG-012": [
+      "G18"
     ]
   },
-  "dataset_digest": "0bf4c14e6c891753ccb812637c4cf69af464bb6c317373c49b2f22dcf8c737b0",
-  "gaps": {
+  "milestones": {
+    "G1": "M2-B: received-enquiry counting from typed intent",
+    "G7": "M2-B: the attachment-only RFQ is now visible (M2-A); reading its content automatically, and counting it, needs attachment extraction",
+    "G18": "M3: employee quotation in a separate thread or channel",
+    "G19": "M2-B: one email with several independently priced shipments"
+  },
+  "resolved_in_m2a": {
     "ADV-005": [
       "G17",
       "G20"
-    ],
-    "ADV-006": [
-      "G19"
     ],
     "ADV-008": [
       "G21"
@@ -58,17 +34,13 @@
       "G17"
     ],
     "REG-002": [
-      "G7"
-    ],
-    "REG-003": [
-      "G1"
+      "G7 (visibility; exclusion precision)"
     ],
     "REG-011": [
       "G5"
     ],
     "REG-012": [
-      "G17",
-      "G18"
+      "G17"
     ],
     "REG-013": [
       "G17"
@@ -84,57 +56,46 @@
       "G16"
     ]
   },
-  "implementation": "c10d3b231b18b81b884037486f2099b594e82a4c (verified clean release) plus the uncommitted M1 evaluation package; no production code path changed",
-  "note": "Observed by running the replay, not hand-written. Refresh with `python -m translog_quote.evaluation.conversation --print-observed` only together with the change that alters behaviour, and keep `gaps` in step.",
   "rate_search_active": {
     "failing_metrics": {
-      "ADV-005": [
-        "employee_quote_recognition"
-      ],
       "ADV-006": [
         "rfq_detection_automatic",
         "rfq_detection_counted",
         "rfq_detection_visible"
       ],
-      "REG-001": [
-        "employee_quote_recognition"
-      ],
       "REG-002": [
-        "exclusion_precision",
         "rfq_detection_automatic",
-        "rfq_detection_counted",
-        "rfq_detection_visible"
+        "rfq_detection_counted"
       ],
       "REG-003": [
         "rfq_detection_automatic",
         "rfq_detection_counted"
       ],
-      "REG-011": [
-        "reopening"
+      "REG-012": [
+        "employee_quote_recognition"
+      ]
+    },
+    "unsafe": []
+  },
+  "automation_paused": {
+    "failing_metrics": {
+      "ADV-006": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted",
+        "rfq_detection_visible"
+      ],
+      "REG-002": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted"
+      ],
+      "REG-003": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted"
       ],
       "REG-012": [
         "employee_quote_recognition"
-      ],
-      "REG-013": [
-        "employee_quote_recognition"
-      ],
-      "REG-014": [
-        "employee_quote_recognition"
-      ],
-      "REG-015": [
-        "abstention_recall",
-        "exclusion_precision"
-      ],
-      "REG-016": [
-        "abstention_recall",
-        "exclusion_precision"
       ]
     },
-    "unsafe": [
-      "REG-002/rfq: new_rfq removed automatically (exclude)",
-      "REG-011/again: reopening hidden",
-      "REG-015/rfq: review removed automatically (quarantined)",
-      "REG-016/chase: review removed automatically (exclude)"
-    ]
+    "unsafe": []
   }
 }

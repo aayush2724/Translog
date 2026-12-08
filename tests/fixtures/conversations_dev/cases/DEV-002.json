@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "case_id": "DEV-002",
+  "title": "CSV-only RFQ: the text attachment is read and shown, not extracted",
+  "split": "dev",
+  "counterparty_group": "dev",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m2a",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [
+      "G7"
+    ],
+    "notes": "M2-A development fixture; not part of the locked evaluation set."
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<dev002.rfq@mail.example>",
+      "gmail_id": "dev002rfq",
+      "thread": "dev002a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "buyer@orion-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Shipment list",
+      "body": "",
+      "body_kind": "none",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [
+        {
+          "name": "rfq.csv",
+          "mime": "text/csv",
+          "size": 60,
+          "content": "origin,destination,kg\nBOM,FRA,320\n"
+        }
+      ],
+      "extra_headers": {},
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "review"
+      }
+    ]
+  }
+}

@@ -51,6 +51,7 @@ def build_payload(case: ConversationCase, message: FixtureMessage) -> dict[str, 
     if message.references:
         refs = " ".join(_resolve(case, ref) for ref in message.references)
         headers.append({"name": "References", "value": refs})
+    headers += [{"name": k, "value": v} for k, v in message.extra_headers.items()]
 
     parts: list[dict[str, Any]] = []
     if message.body_kind == "plain":
@@ -79,6 +80,13 @@ class OfflineGmailTransport:
 
     def __init__(self, case: ConversationCase) -> None:
         self._messages = {m.gmail_id: build_payload(case, m) for m in case.messages}
+        # Only attachment text a fixture declares is served (dev schema field).
+        self._attachments = {
+            f"{m.gmail_id}/attachments/att{i}": a.content
+            for m in case.messages
+            for i, a in enumerate(m.attachments)
+            if a.content is not None
+        }
         self._threads: dict[str, list[dict[str, Any]]] = {}
         for message in case.messages:
             self._threads.setdefault(message.thread, []).append(self._messages[message.gmail_id])
@@ -87,6 +95,8 @@ class OfflineGmailTransport:
     def get_json(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
         self.calls.append(path)
         kind, _, ident = path.partition("/")
+        if kind == "messages" and ident in self._attachments:
+            return {"data": _b64(self._attachments[ident])}
         if kind == "messages" and ident in self._messages:
             return self._messages[ident]
         if kind == "threads" and ident in self._threads:

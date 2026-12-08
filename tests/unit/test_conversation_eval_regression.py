@@ -81,6 +81,19 @@ def test_every_recorded_failure_names_its_gap() -> None:
     assert failing_cases == set(RECORD["gaps"])
 
 
+def test_every_open_gap_is_assigned_to_a_milestone() -> None:
+    """M2-A: a failure kept as an expected failure must say which milestone owns it."""
+    open_gaps = {gap for gaps in RECORD["gaps"].values() for gap in gaps}
+    assert open_gaps <= set(RECORD["milestones"])
+
+
+def test_the_locked_dataset_is_unchanged() -> None:
+    """The frozen labels are not edited to improve a score (M2-A)."""
+    assert RECORD["dataset_digest"] == (
+        "0bf4c14e6c891753ccb812637c4cf69af464bb6c317373c49b2f22dcf8c737b0"
+    )
+
+
 def test_replay_never_touches_the_network(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(*args: object, **kwargs: object) -> None:
         raise AssertionError("network access during an offline replay")

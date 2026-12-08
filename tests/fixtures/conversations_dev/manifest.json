@@ -1,0 +1,16 @@
+{
+  "dataset_version": "m2a-dev-1",
+  "schema_version": 1,
+  "description": "M2-A development fixtures: synthetic, author-labelled, not independently reviewed, never part of the locked evaluation set. DEV-001/002 fail automatic and counted detection by design (attachment content is not read automatically, G7 to M2-B); DEV-009 is a recorded precision cost of the missing-original hold.",
+  "files": {
+    "DEV-001.json": "097a5640b76c249c5069caa031e5abe0ff37369b3eea81ba0604fb3a0eb81db1",
+    "DEV-002.json": "963e9a5fda399f5149ac5af3c1ebe0f47bde0634a2717dc86d1a660679892dc8",
+    "DEV-003.json": "893378662a472b9574e2386b8a749eda8fec5f98036cc70e35b371f404a3f6b1",
+    "DEV-004.json": "22ee01cda86f106d511353b8ca5defeb1de370f9be1e660aa68b289f60e51c89",
+    "DEV-005.json": "b548bc5afb6311c9ed36b159203a429e80f44aa57ee9610f4d1ac890eaa91fb6",
+    "DEV-006.json": "c74001256d63bc1a41fcc8fc2fb981c774a246f8a542ae3c386b8b06d66b8580",
+    "DEV-007.json": "2b5668d1b8c688dc1190ad438eb992ce00897da071e78d106e2cf5b9b5c6456a",
+    "DEV-008.json": "e55b91e599066c9d16d3e8bd1fb66a23e6a0e541122a6437d087c8353ee5cb63",
+    "DEV-009.json": "fc58846cf65c7174a2cee8787f8a06b6540c853fd1ab67d945e04162b200023b"
+  }
+}

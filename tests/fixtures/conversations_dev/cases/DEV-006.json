@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "case_id": "DEV-006",
+  "title": "A new shipment in a closed thread is new business, not a reopening",
+  "split": "dev",
+  "counterparty_group": "dev",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m2a",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [
+      "G5"
+    ],
+    "notes": "M2-A development fixture; not part of the locked evaluation set."
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "rfq",
+      "message_id": "<dev006.rfq@mail.example>",
+      "gmail_id": "dev006rfq",
+      "thread": "dev006a",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "buyer@orion-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Air freight quote BOM-FRA",
+      "body": "Dear team,\nPlease quote air freight for 2 pallets of machine parts, 320 kg, 40x30x30 in each, general cargo, non-hazardous, not a chemical product, airport to airport, Mumbai (BOM) to Frankfurt (FRA), ready 10 September 2026.\nRegards,\nAnil",
+      "body_kind": "plain",
+      "in_reply_to": null,
+      "references": [],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extra_headers": {},
+      "extraction": {
+        "origin": "BOM",
+        "destination": "FRA",
+        "weight_kg": 320,
+        "pcs": 2,
+        "dimensions_in": {
+          "length": 40,
+          "width": 30,
+          "height": 30
+        },
+        "commodity": "machine parts",
+        "cargo_type": "general cargo",
+        "is_chemical": false,
+        "delivery_type": "airport",
+        "ship_date": "2026-09-10"
+      }
+    },
+    {
+      "key": "new",
+      "message_id": "<dev006.new@mail.example>",
+      "gmail_id": "dev006new",
+      "thread": "dev006a",
+      "at": "2026-09-01T11:00:00+00:00",
+      "from": "buyer@orion-tools.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Re: Air freight quote BOM-FRA",
+      "body": "Please quote a new shipment: DEL-LHR 200 kg, 3 cartons of textiles, general cargo, not a chemical product, airport to airport, ready 15 September 2026.",
+      "body_kind": "plain",
+      "in_reply_to": "rfq",
+      "references": [
+        "rfq"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extra_headers": {},
+      "extraction": {
+        "origin": "DEL",
+        "destination": "LHR",
+        "weight_kg": 200,
+        "pcs": 3,
+        "commodity": "textiles",
+        "cargo_type": "general cargo",
+        "is_chemical": false,
+        "delivery_type": "airport",
+        "ship_date": "2026-09-15"
+      }
+    }
+  ],
+  "desk_actions": [
+    {
+      "after": "rfq",
+      "action": "resolve",
+      "enquiry": "e1"
+    }
+  ],
+  "expected": {
+    "enquiries": [
+      {
+        "key": "e1",
+        "anchor": "rfq",
+        "final_status": "OPEN",
+        "owner": "us"
+      },
+      {
+        "key": "e2",
+        "anchor": "new",
+        "final_status": "OPEN",
+        "owner": "us"
+      }
+    ],
+    "inbound": [
+      {
+        "key": "rfq",
+        "intake": "new_rfq",
+        "enquiry": "e1"
+      },
+      {
+        "key": "new",
+        "intake": "new_rfq_in_thread",
+        "enquiry": "e2"
+      }
+    ]
+  }
+}

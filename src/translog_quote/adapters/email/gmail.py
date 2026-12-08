@@ -27,12 +27,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import html
 import json
 import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 from hashlib import sha256
@@ -49,6 +50,7 @@ from translog_quote.adapters.extraction.transport import (
 )
 from translog_quote.domain.conversation import HeaderChainCorrelation
 from translog_quote.domain.email import RawEmail
+from translog_quote.domain.email.facts import NO_FACTS, AttachmentInfo, InboundFacts
 from translog_quote.domain.email.model import validate_email_address
 from translog_quote.errors import (
     ContractViolation,
@@ -580,6 +582,87 @@ def strip_quoted_reply(text: str) -> str:
     return stripped or text.strip()
 
 
+#: Attachment types the poll may decode as plain text (M2-A). Anything else (PDF,
+#: Office, images, archives) is described, never opened: nothing is executed or
+#: rendered, and a person reads it in Gmail.
+_TEXT_ATTACHMENT_TYPES = frozenset({"text/plain", "text/csv"})
+ATTACHMENT_TEXT_LIMIT_BYTES = 64 * 1024
+ATTACHMENTS_READ_PER_MESSAGE = 2
+_AUTO_REPLY_PRECEDENCE = frozenset({"auto_reply"})
+#: Only replies a robot wrote *in answer to* mail. ``auto-generated`` is not
+#: here: procurement systems send genuine RFQs with it, and ``Precedence: list``
+#: or ``bulk`` is stamped on every message by mailing lists and shared inboxes.
+_AUTO_REPLY_VALUES = frozenset({"auto-replied", "auto-notified"})
+
+
+def _part_headers(part: dict[str, Any]) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for entry in part.get("headers") or ():
+        if isinstance(entry, dict):
+            name, value = entry.get("name"), entry.get("value")
+            if isinstance(name, str) and isinstance(value, str):
+                found.setdefault(name.lower(), value)
+    return found
+
+
+def _attachment_parts(part: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parts the sender attached, depth first.
+
+    A leaf part is an attachment unless it is the message's own text (a
+    ``text/plain`` or ``text/html`` part with no file name). A file sent as the
+    whole message (a single-part PDF, the production incident) counts. An
+    inline image (a ``Content-ID`` or ``inline`` disposition with no
+    ``attachment`` disposition) is part of the body, such as a signature logo,
+    and is not listed.
+    """
+    found: list[dict[str, Any]] = []
+    headers = _part_headers(part)
+    disposition = headers.get("content-disposition", "").split(";", 1)[0].strip().lower()
+    filename = part.get("filename") if isinstance(part.get("filename"), str) else ""
+    mime = str(part.get("mimeType", "")).lower()
+    inline = disposition == "inline" or ("content-id" in headers and disposition != "attachment")
+    body = part.get("body")
+    has_file = isinstance(body, dict) and bool(body.get("attachmentId"))
+    body_text_part = mime in ("text/plain", "text/html") and not filename and not has_file
+    if (
+        (mime or filename or has_file)
+        and not mime.startswith("multipart/")
+        and not body_text_part
+        and not (inline and mime.startswith("image/") and disposition != "attachment")
+    ):
+        found.append(part)
+    for child in part.get("parts") or ():
+        if isinstance(child, dict):
+            found.extend(_attachment_parts(child))
+    return found
+
+
+def _has_attachments(payload: dict[str, Any]) -> bool:
+    return bool(_attachment_parts(payload))
+
+
+def _is_auto_submitted(headers: dict[str, str]) -> bool:
+    """RFC 3834 and the common vendor markers of an automatic *reply*
+    (out-of-office, vacation, delivery notice)."""
+    auto = headers.get("auto-submitted", "").split(";", 1)[0].strip().lower()
+    return (
+        auto in _AUTO_REPLY_VALUES
+        or "x-autoreply" in headers
+        or "x-autorespond" in headers
+        or headers.get("precedence", "").strip().lower() in _AUTO_REPLY_PRECEDENCE
+    )
+
+
+def _decode_attachment_text(data: str) -> str | None:
+    try:
+        raw = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+    except (binascii.Error, ValueError):
+        return None
+    if b"\x00" in raw[:4096]:
+        return None  # binary content behind a text type: not shown
+    return raw[:ATTACHMENT_TEXT_LIMIT_BYTES].decode("utf-8", errors="replace")
+
+
 def _extract_body_text(payload: dict[str, Any]) -> str:
     """The message's readable text: ``text/plain`` preferred, stripped
     ``text/html`` as the fallback.
@@ -594,6 +677,11 @@ def _extract_body_text(payload: dict[str, Any]) -> str:
     html_parts = _collect_text_parts(payload, "text/html")
     if html_parts:
         return strip_quoted_reply(_html_to_text("\n".join(html_parts)))
+    if _has_attachments(payload):
+        # M2-A (G7): an attachment-only message may be a genuine RFQ. It is
+        # kept with no body text, and its attachments are described alongside
+        # it, rather than quarantined unseen.
+        return ""
     raise ContractViolation("Gmail message has no readable text part")
 
 
@@ -765,6 +853,9 @@ class GmailEmailSource:
         # re-quarantine), and a message that stays in the query window is only
         # re-fetched until the watermark clears it.
         self._unparseable: set[str] = set()
+        # Attachment and auto-reply facts for messages returned by the latest
+        # fetch, keyed by RFC Message-ID (M2-A). Never persisted.
+        self._facts: dict[str, InboundFacts] = {}
         # internalDate timestamp for each quarantined id, used by _fetch_since
         # to compute last_quarantine_hold so _advance_watermark can keep the
         # watermark behind a parse-failed message across service restarts.
@@ -921,7 +1012,13 @@ class GmailEmailSource:
         request_id: str,
         threads: tuple[Thread, ...],
     ) -> str | None:
-        from translog_quote.domain.conversation.employee_response import review_response
+        from translog_quote.domain.conversation.employee_response import (
+            blocks_automatic_delivery,
+            incomplete_history_note,
+            is_quote_text,
+            review_response,
+            unverified_colleague_note,
+        )
 
         if not _GMAIL_ID.fullmatch(thread_id):
             return None
@@ -942,8 +1039,11 @@ class GmailEmailSource:
             and parseaddr(headers.get("from", ""))[1].casefold() == client.casefold()
         ]
         if len(anchors) != 1:
-            return None
+            # The original is missing from, or repeated in, its conversation:
+            # earlier replies cannot be checked. Uncertainty, said out loud.
+            return incomplete_history_note() if messages else None
         conversation: list[tuple[bool, str]] = []
+        unverified_quote = False
         policy = HeaderChainCorrelation()
         scoped = threads
         for stamp, msg, headers in sorted(messages, key=lambda entry: entry[0]):
@@ -961,6 +1061,26 @@ class GmailEmailSource:
                 for _, a in getaddresses([headers.get("to", ""), headers.get("cc", "")])
             }
             employee = "SENT" in labels or self._verified_employee_inbox(sender, headers, labels)
+            colleague_claim = (
+                not employee
+                and sender in self._employee_review_addresses
+                and client.casefold() in recipients
+            )
+            if colleague_claim:
+                # A registered colleague address whose authentication is missing
+                # or failed. Not evidence of a quotation, and not ignorable
+                # either: a price from it holds automatic delivery for a person.
+                if (
+                    policy.correlate_headers(
+                        headers.get("in-reply-to"),
+                        tuple(headers.get("references", "").split()),
+                        scoped,
+                    )
+                    == request_id
+                ):
+                    with contextlib.suppress(ContractViolation):
+                        unverified_quote |= is_quote_text(_extract_body_text(msg["payload"]))
+                continue
             if (employee and client.casefold() not in recipients) or (
                 not employee and sender != client.casefold()
             ):
@@ -985,7 +1105,10 @@ class GmailEmailSource:
             except ContractViolation:
                 body = ""
             conversation.append((employee, body))
-        return review_response(conversation)
+        note = review_response(conversation)
+        if unverified_quote and not (note and blocks_automatic_delivery((note,))):
+            return unverified_colleague_note()
+        return note
 
     def _verified_employee_inbox(
         self, sender: str, headers: dict[str, str], labels: list[str]
@@ -1038,6 +1161,7 @@ class GmailEmailSource:
             self._quota_hold_until = None
         try:
             self._verify_mailbox()
+            self._facts.clear()
             if since is None:
                 return self._fetch_newest_slice()
             return self._fetch_since(since)
@@ -1500,8 +1624,79 @@ class GmailEmailSource:
                 thread_id=thread_id if isinstance(thread_id, str) else None,
                 internal_at=internal_ts,
             )
+        self._facts[raw.message_id] = self._inbound_facts(gmail_id, full)
         emails.append(raw)
         return True
+
+    def facts_for(self, message_id: str) -> InboundFacts:
+        """What the latest fetch saw about a message beyond ``RawEmail``: its
+        attachments and whether it was generated automatically (M2-A)."""
+        return self._facts.get(message_id, NO_FACTS)
+
+    def _inbound_facts(self, gmail_id: str, full: dict[str, Any]) -> InboundFacts:
+        """Describe the attachments, reading at most two small plain-text ones.
+
+        Nothing is executed or rendered. PDF, Office and every other type is
+        only described. A text attachment is fetched only within the per-poll
+        GET budget and the size limit, and decoded as text, never interpreted.
+        """
+        payload = full.get("payload")
+        if not isinstance(payload, dict):
+            return NO_FACTS
+        try:
+            headers = _header_map(payload)
+        except ContractViolation:
+            headers = {}
+        infos: list[AttachmentInfo] = []
+        read = 0
+        for part in _attachment_parts(payload):
+            mime = str(part.get("mimeType", "")).lower() or "application/octet-stream"
+            raw_name = part.get("filename")
+            name = raw_name if isinstance(raw_name, str) else ""
+            raw_body = part.get("body")
+            body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
+            raw_size = body.get("size")
+            size = raw_size if isinstance(raw_size, int) else 0
+            info = AttachmentInfo(name=name, mime=mime, size=size, status="unsupported")
+            if mime in _TEXT_ATTACHMENT_TYPES:
+                if size > ATTACHMENT_TEXT_LIMIT_BYTES:
+                    info = replace(info, status="too_large")
+                elif read >= ATTACHMENTS_READ_PER_MESSAGE or (
+                    not body.get("data") and self._budget_spent()
+                ):
+                    info = replace(info, status="not_fetched")
+                else:
+                    text = self._attachment_text(gmail_id, body)
+                    if text is None:
+                        info = replace(info, status="unreadable")
+                    else:
+                        read += 1
+                        info = replace(info, status="read", text=text)
+            infos.append(info)
+        return InboundFacts(attachments=tuple(infos), auto_submitted=_is_auto_submitted(headers))
+
+    def _budget_spent(self) -> bool:
+        return self._get_budget is not None and self.last_gets + 1 >= self._get_budget
+
+    def _attachment_text(self, gmail_id: str, body: dict[str, Any]) -> str | None:
+        data = body.get("data")
+        if isinstance(data, str) and data:
+            return _decode_attachment_text(data)
+        attachment_id = body.get("attachmentId")
+        if (
+            not isinstance(attachment_id, str)
+            or not _GMAIL_ID.fullmatch(attachment_id)
+            or not _GMAIL_ID.fullmatch(gmail_id)
+            or self._budget_spent()
+        ):
+            return None
+        self.last_gets += 1
+        try:
+            fetched = self._transport.get_json(f"messages/{gmail_id}/attachments/{attachment_id}")
+        except (_NotFound, ContractViolation, TransientFailure):
+            return None
+        raw = fetched.get("data") if isinstance(fetched, dict) else None
+        return _decode_attachment_text(raw) if isinstance(raw, str) else None
 
     def _verify_mailbox(self) -> None:
         """Refuse to read anything if the token belongs to another account.

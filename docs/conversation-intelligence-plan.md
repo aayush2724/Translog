@@ -1,6 +1,6 @@
 # Conversation Intelligence: specification and implementation plan
 
-Status: **M0 and M1-A accepted (2026-12-08). M1-B is outstanding (D1, D2) and gates production activation only (§19, readiness levels). M2-A is in progress.**
+Status: **M0 and M1-A accepted (2026-12-08). M1-B is outstanding (D1, D2) and gates production activation only (§19, readiness levels). M2-A is implemented locally (see the M2-A section).**
 Base: verified clean release `c10d3b231b18b81b884037486f2099b594e82a4c`
 (branch `release/production-recovery`, tree `45aa3b93…`). It descends from the
 audited baseline `1b2bfc0`, and none of the four known-bad objects is reachable.
@@ -1416,6 +1416,16 @@ audit entry. An M3 test covers this.
 
 ### 13.7 Semantic rollback safety and the rollback fence (requirement 1)
 
+**M2-A position (no `ci:*` yet).** M2-A writes only existing models, and only
+the states c10d3b2 already handles (`MANUAL_REVIEW`, plus notes). A successor
+and every visibility hold carry the intent-review phrase, which c10d3b2's
+`counts_as_enquiry` also reads, so a rollback to c10d3b2 lists them without
+counting them and can resolve them. After a rollback, later replies correlate
+by headers as c10d3b2 always did (to the request whose thread holds the
+parent), and a new reply to a settled original is again only recorded on it in
+History, as before M2-A. That loss of Active visibility for new mail is
+accepted for a rollback; nothing already reopened is hidden. Verified against c10d3b2 code on 2026-12-08.
+
 **Storage compatibility** (§13.1–13.3) means the older release can *load*
 everything. **Semantic rollback safety** means the older release, which ignores
 `ci:*`, must not *act* on a request in a way a newer decision forbids. Examples:
@@ -2082,6 +2092,92 @@ automatic action. It never completes, excludes or sends anything.
 | Changes | Attachment-only or unreadable first contacts go to visible review instead of quarantine or exclusion (G7, G15). Closed conversations: a customer reply after closure creates a linked successor in `MANUAL_REVIEW`, idempotent across polls, retries and restarts, never counted as new business (G5, §10.6). A follow-up whose original is missing goes to recoverable review (G16). The employee-response review no longer depends on the rate-search or pause state, and an employee response found while pricing or approval is pending blocks automatic delivery until a person decides (G17). Conditional, negated and conflicting evidence becomes explicit review notes (G20, G21). |
 | Dependencies | M1-A accepted (local implementation readiness only) |
 | Acceptance | Synthetic and mocked only. Zero silently discarded potentially actionable customer messages in the covered scenarios. Replies after closure become visible. Missing-original follow-ups are recoverable. Employee-response detection is independent of the pause state. No unauthorised sending, no false completion, no duplicate enquiry count. Existing validation and delivery safeguards are unchanged, and the full suite passes. Storage compatibility and rollback safety are verified. The frozen evaluation dataset is rerun with unchanged labels. |
+
+#### M2-A as implemented (2026-12-08, local, uncommitted at the time of writing)
+
+Decisions taken while implementing, each deterministic and each only adding
+visibility or holding an automatic action:
+
+- **Facts side channel.** `RawEmail` is unchanged (it is persisted in draft
+  snapshots that the rollback reader loads). The Gmail adapter returns
+  `InboundFacts` per message (`domain/email/facts.py`): attachments with a
+  status (`read`, `unsupported`, `too_large`, `unreadable`, `not_fetched`) and
+  an auto-reply marker. Facts are never stored.
+- **Attachments.** A message with no text but an attachment parses with empty
+  text instead of being quarantined. A leaf part is an attachment unless it is
+  the message's own text; inline images are not. Only `text/plain` and
+  `text/csv` attachments are fetched, at most two per message, at most 64 KiB,
+  inside the per-poll GET budget, decoded as text and never interpreted or sent
+  to the model. Only their read status reaches the desk note; the text itself
+  is neither shown nor used in M2-A. PDF, Office and every other type are
+  described only. Sender-controlled header text (Message-ID, In-Reply-To) is
+  stripped of control and bidi characters and bounded before it enters a note. File
+  names are stripped of control and bidi characters. Reading attachment content
+  automatically is M2-B work (G7 residual).
+- **Visible holds.** An attachment-only first contact, a non-enquiry first
+  contact that carries an attachment, and a reply whose original is not in the
+  mailbox are created in `MANUAL_REVIEW` with no shipment facts and a note
+  carrying the intent-review phrase: listed, not counted, never priced or sent.
+  Missing-original rule: any sender's *non-enquiry* reply is held; an
+  *operational* reply is held only from a sender who has enquired before (an
+  unknown sender's operational reply to an unrecorded outbound is a supplier
+  answering us, locked case REG-005). The cost is recorded as dev case DEV-009.
+  Nothing is ever matched by subject.
+- **Auto-replies.** Only `Auto-Submitted: auto-replied|auto-notified`,
+  `X-Autoreply`, `X-Autorespond` and `Precedence: auto_reply` count.
+  `auto-generated` and `Precedence: list|bulk` do not (procurement systems and
+  shared inboxes). The marker never excludes a first contact that has text.
+- **Successors (G5).** A customer reply to a settled request (QUOTATION_SENT,
+  MAKER_REJECTED, CLOSED_NO_RATES, RESOLVED, ACCEPTED, DECLINED) opens
+  `<original>~r<n>` in `MANUAL_REVIEW`, a copy of the original's record and
+  client, with the intent-review phrase in its note. The original is untouched
+  and records `REPLY_NOT_ACCEPTED` as before. Pure acknowledgements and
+  auto-replies stay on the original. A new shipment requested in the thread
+  stays new business. Later replies go to the newest successor. Numbering and
+  idempotency come from durable request state (a scan of the working store,
+  no Redis command), keyed on the triggering message, so polls, retries,
+  restarts and a crash between the request and thread writes never create a
+  second successor. Successors are excluded from received-enquiry counts by id
+  and by note. The successor is the visibility vehicle until M3's `ci:status`.
+- **Unreadable replies on open requests.** A request waiting for the client's
+  answer goes to `MANUAL_REVIEW`. Any other open request keeps its state and
+  the note is saved on it. An empty reply can never replace an unsent draft.
+  Operational replies on open requests are shown on the request and change
+  nothing.
+- **G17.** `review_eligible` and `REVIEW_STATES` (domain) are shared by the
+  live session and the replay. The review no longer skips a request with a rate
+  job or awaiting a quotation decision, and covers RATE_SELECTED,
+  PENDING_APPROVAL and NO_ELIGIBLE_RATE. Rate search waits for an eligible
+  request the per-poll review cap has not reached, and for every eligible
+  request when the review fails. Approval (clarification and quotation)
+  re-reads the conversation synchronously, whatever the cache or the pause
+  says, and fails closed if it cannot. A decline is never blocked. The global
+  pause still stops polling; it is the emergency stop, and the approval-time
+  recheck covers delivery while paused. Limitation: a request without a
+  mailbox revision or without an `EMAIL_RECEIVED` for its anchor is not
+  reviewed by the poll and is priced without it; the approval recheck still
+  holds delivery. A successor is not reviewed by the poll (its intent-review
+  phrase makes it a non-enquiry for the review); a person owns it in
+  `MANUAL_REVIEW`.
+- **Residual, assigned to M2-B.** A first-contact *operational* message with no
+  parent (for example "please arrange pickup" from a known customer) is still
+  only recorded, as in c10d3b2.
+- **Evidence (G20, G21).** Conditional acceptance, declines and negation,
+  conflicting prices and marked revisions have explicit note wording. A
+  registered colleague address whose authentication is missing or failed and
+  which sends a price produces a blocking "unverified" note. A conversation
+  whose original is missing or repeated produces a non-blocking "history
+  incomplete" note.
+
+Evaluation (frozen set unchanged, digest `0bf4c14e…`, harness 1.2.0, scoring
+1.2.0): 35 strict xfails reduced to 16. The unsafe list is empty in both
+variants and the variants now agree. Open: G1 and G19 (M2-B), G7 automatic
+reading and counting (M2-B), G18 (M3). These are synthetic, author-labelled
+results, not accuracy estimates; M1-B remains outstanding.
+
+Rollback: a store written by M2-A was loaded by c10d3b2 code in a disposable
+worktree. It loaded, listed the successor and the attachment hold, kept the
+received count unchanged and resolved the successor without sending (§13.7).
 
 
 ### M2-B: Quotation intent engine

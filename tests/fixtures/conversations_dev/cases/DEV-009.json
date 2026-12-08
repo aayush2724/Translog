@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "case_id": "DEV-009",
+  "title": "A supplier's reply to an unrecorded outbound is held (precision cost)",
+  "split": "dev",
+  "counterparty_group": "dev",
+  "provenance": {
+    "kind": "synthetic",
+    "author": "translog-eval-m2a",
+    "label_source": "author_specified_synthetic",
+    "defect_refs": [
+      "G16"
+    ],
+    "notes": "M2-A development fixture; not part of the locked evaluation set."
+  },
+  "mailbox": {
+    "account": "e",
+    "address": "desk-e@translog.example",
+    "employee_registry": {
+      "ops.lead@translog.example": "translog.example"
+    },
+    "company_domains": [
+      "translog.example"
+    ]
+  },
+  "messages": [
+    {
+      "key": "supplier",
+      "message_id": "<dev009.supplier@mail.example>",
+      "gmail_id": "dev009supplier",
+      "thread": "dev009b",
+      "at": "2026-09-01T10:00:00+00:00",
+      "from": "rates@kestrel-air.example",
+      "to": [
+        "desk-e@translog.example"
+      ],
+      "cc": [],
+      "subject": "Re: Space request BOM-FRA",
+      "body": "Dear Desk,\nWe will revert tomorrow.\nKestrel",
+      "body_kind": "plain",
+      "in_reply_to": "<desk-outbound-99@translog.example>",
+      "references": [
+        "<desk-outbound-99@translog.example>"
+      ],
+      "labels": [
+        "INBOX"
+      ],
+      "authentication_results": [],
+      "attachments": [],
+      "extra_headers": {},
+      "extraction": {}
+    }
+  ],
+  "desk_actions": [],
+  "expected": {
+    "enquiries": [],
+    "inbound": [
+      {
+        "key": "supplier",
+        "intake": "exclude",
+        "category": "supplier_response"
+      }
+    ]
+  }
+}
