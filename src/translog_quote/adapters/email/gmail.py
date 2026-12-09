@@ -61,7 +61,7 @@ from translog_quote.errors import (
 from translog_quote.observability import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
     from translog_quote.domain.conversation import Thread
@@ -399,7 +399,9 @@ class HttpxGmailTransport:
             revoked = response.status_code in (400, 401)
             raise (GmailAuthorizationRevoked if revoked else PermanentFailure)(
                 f"Gmail token refresh was rejected ({response.status_code}: "
-                f"{_oauth_error_code(response)}). Re-run the gmail-auth consent command."
+                f"{_oauth_error_code(response)}). The mailbox must be reconnected: send its "
+                "employee a reconnect link from the admin console (a mailbox set up by "
+                "file instead re-runs the gmail-auth consent command)."
             )
 
         try:
@@ -1452,6 +1454,42 @@ class GmailEmailSource:
             self._skipped_first_seen[gmail_id] = first_seen
             if internal_at is not None:
                 self._examined_at_by_gmail_id[gmail_id] = internal_at
+
+    def restore_held_replies(self, records: Mapping[str, tuple[str, datetime | None]]) -> None:
+        """Teach a fresh session which listed Gmail ids are replies already held.
+
+        ``records`` maps a Gmail id to ``(rfc_message_id, internal_at)`` from this
+        mailbox's durable ledger. With the RFC id known, the pre-get seen check
+        skips the full download, and the stored time lets the examined ceiling
+        pass the message, so a restart does not re-spend gets on mail that was
+        durably accounted for before it.
+        """
+        for gmail_id, (message_id, internal_at) in records.items():
+            self._message_id_by_gmail_id[gmail_id] = message_id
+            if internal_at is not None:
+                self._examined_at_by_gmail_id[gmail_id] = internal_at
+
+    def fetch_by_gmail_ids(
+        self, gmail_ids: Sequence[str]
+    ) -> tuple[tuple[RawEmail, ...], frozenset[str]]:
+        """Read specific messages by id, outside the dated listing.
+
+        Used to release a held reply after the checkpoint has passed it, when no
+        date query would list it again. Goes through ``_ingest`` so internal,
+        outbound and unparseable mail are filtered exactly as in a normal read.
+
+        Returns the mail and the ids Gmail answered "not found" for. The caller
+        must not treat those as accounted for: a 404 can be transient (the
+        listing path retries one too), and the reply is customer mail.
+        """
+        emails: list[RawEmail] = []
+        not_found: set[str] = set()
+        for gmail_id in gmail_ids:
+            before = self.last_skips.get("vanished", 0)
+            self._ingest(gmail_id, emails)
+            if self.last_skips.get("vanished", 0) > before:
+                not_found.add(gmail_id)
+        return tuple(emails), frozenset(not_found)
 
     def _ingest(
         self,

@@ -21,9 +21,11 @@ from typing import TYPE_CHECKING, Any
 
 from translog_quote.errors import ContractViolation
 from translog_quote.interface.web.demonstration import (
+    MAX_HELD_REPLY_RECORDS,
     MAX_TERMINAL_SKIP_RECORDS,
     TERMINAL_SKIP_TTL_SECONDS,
     Demonstration,
+    HeldReplyRecord,
     TerminalSkipRecord,
 )
 from translog_quote.observability import get_logger
@@ -64,9 +66,11 @@ class RedisDemonstrationStore:
         self._key = f"{STORE_NAMESPACE}:{account}:watermark"
         self._quarantine_key = f"{STORE_NAMESPACE}:{account}:quarantine"
         self._terminal_skips_key = f"{STORE_NAMESPACE}:{account}:terminal-skips"
+        self._held_replies_key = f"{STORE_NAMESPACE}:{account}:held-replies"
         self.current = self._load()
         self.quarantine_records = self._load_quarantine()
         self.terminal_skips = self._load_terminal_skips()
+        self.held_replies = self._load_held_replies()
 
     @property
     def path(self) -> str:
@@ -178,6 +182,37 @@ class RedisDemonstrationStore:
             ex=TERMINAL_SKIP_TTL_SECONDS,
         )
         self.terminal_skips = {record.gmail_id: record for record in typed}
+
+    def _load_held_replies(self) -> dict[str, HeldReplyRecord]:
+        import json
+
+        raw = self._client.get(self._held_replies_key)
+        if raw is None:
+            return {}
+        try:
+            data = json.loads(_text(raw))
+            if not isinstance(data, list) or len(data) > MAX_HELD_REPLY_RECORDS:
+                raise ValueError("held reply record limit exceeded")
+            records = (HeldReplyRecord.model_validate(item) for item in data)
+            return {record.gmail_id: record for record in records}
+        except (TypeError, ValueError) as exc:
+            # Unreadable is unknown, not empty: see the file store.
+            raise ContractViolation(
+                f"Could not load held reply records at {self._held_replies_key}"
+            ) from exc
+
+    def record_held_replies(self, records: tuple[HeldReplyRecord, ...]) -> None:
+        """Persist the held-reply ledger (one SET, only when it changed) before the
+        checkpoint moves. No expiry: dropping one would lose customer mail."""
+        import json
+
+        if len(records) > MAX_HELD_REPLY_RECORDS:
+            raise ContractViolation("Held reply record limit exceeded; mailbox checkpoint held")
+        self._client.set(
+            self._held_replies_key,
+            json.dumps([record.model_dump(mode="json") for record in records]),
+        )
+        self.held_replies = {record.gmail_id: record for record in records}
 
     def record_watermark(self, at: datetime) -> Demonstration:
         """Persist the mail cutoff after a successful poll, so a restart resumes

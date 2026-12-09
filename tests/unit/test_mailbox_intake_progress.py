@@ -332,7 +332,9 @@ def test_untrusted_date_header_cannot_move_gmail_checkpoint_past_unexamined_mail
     assert session.demonstration.last_poll_watermark == START
     assert inbox.gets == ["old"]
     session.poll()
-    assert session.demonstration.last_poll_watermark == START + timedelta(minutes=1)
+    # Both messages are now examined and the draft for the first is saved, so nothing
+    # unaccounted holds the checkpoint any more (it used to wait behind the draft).
+    assert session.demonstration.last_poll_watermark == START + timedelta(minutes=2)
 
 
 def test_duplicate_rfc_message_in_one_batch_creates_one_draft(redis_client, tmp_path) -> None:
@@ -347,7 +349,9 @@ def test_duplicate_rfc_message_in_one_batch_creates_one_draft(redis_client, tmp_
 
     assert len(extractor.calls) == len(session.requests) == 1
     assert next(iter(session.requests.values())).messages == ["<client@example.test>"]
-    assert session.demonstration.last_poll_watermark == START + timedelta(minutes=1)
+    # The duplicate shares the draft's RFC id, so it is already accounted for and the
+    # checkpoint moves through both rather than waiting behind the unsent draft.
+    assert session.demonstration.last_poll_watermark == START + timedelta(minutes=2)
     assert session.last_poll_new == 1
 
 

@@ -150,6 +150,23 @@ def test_a_revoked_grant_says_the_mailbox_needs_re_authorising(tmp_path: Path) -
         transport_with(tmp_path, handler).get_json("profile")
 
 
+def test_a_revoked_grant_message_names_the_admin_reconnect_not_only_a_cli(
+    tmp_path: Path,
+) -> None:
+    """Production mailboxes are hosted: their employee reconnects from a link the
+    admin console sends. Telling them to run a consent command was wrong."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "invalid_grant"})
+
+    with pytest.raises(GmailAuthorizationRevoked) as excinfo:
+        transport_with(tmp_path, handler).get_json("profile")
+
+    text = str(excinfo.value)
+    assert "reconnect link from the admin console" in text
+    assert "invalid_grant" in text
+
+
 def test_a_token_endpoint_outage_is_not_called_a_revoked_grant(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(503, json={"error": "backend_error"})
