@@ -108,4 +108,4 @@ Deeper references:
 - **Rules for new fields.**
   - Add a default to every new field on a persisted or queued model, so old payloads still load.
   - Watch the strict `extra="forbid"` models.
-- **Deploys.** `main` auto-deploys both Railway services.
+- **Deploys.** Automatic deployment is **disabled** on both Railway services (`translog-web`, `translog-worker`); the owner verified this in the Railway dashboard on 2026-12-09. A push or merge to `main` does not deploy. Each deploy is a deliberate, owner-approved action on one service. Never enable auto-deploy, redeploy or change Railway settings without the owner's explicit instruction. GitHub deployment records (`railway-app[bot]`) show what was deployed, not whether it was automatic.
