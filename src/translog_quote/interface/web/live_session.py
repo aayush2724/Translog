@@ -1011,8 +1011,28 @@ class LiveSession:
             first_seen=previous.first_seen if previous else self._clock.now(),
         )
 
-    #: A by-id read that finds nothing this many polls in a row is given up on.
+    #: A by-id read that finds nothing this many polls in a row marks the reply
+    #: *unresolved*: it stays in the ledger (never dropped), is retried slowly and
+    #: is shown on the desk, because it is customer correspondence.
     _MAX_VANISHED_MISSES = 5
+    _UNRESOLVED_RETRY = timedelta(hours=6)
+
+    def _reconcile_held_replies(self) -> None:
+        """Put back any ledger record this process dropped from memory without the
+        reply having been recorded. A poll that raised after a release (a commit
+        failure, an unexpected route error) leaves the durable ledger correct but
+        the in-memory set short; without this the reply would be skipped by every
+        later poll until a restart."""
+        for message_id, record in self._persisted_held.items():
+            if message_id in self._held:
+                continue
+            if self.message_seen(message_id) or self._extra_seen(message_id):
+                continue
+            self._held[message_id] = record
+
+    @property
+    def unresolved_held_replies(self) -> int:
+        return sum(1 for record in self._held.values() if record.unresolved)
 
     def _release_held_replies(self) -> tuple[RawEmail, ...]:
         """Fetch held replies whose request has stopped waiting, by Gmail id.
@@ -1025,6 +1045,8 @@ class LiveSession:
         poll."""
         self._released = {}
         self._released_fetched = set()
+        if self._held_ledger_available:
+            self._reconcile_held_replies()
         # The automation flag was read at the start of this poll; do not spend a
         # second Redis command on it.
         if (
@@ -1044,7 +1066,7 @@ class LiveSession:
         due = [
             record
             for record in sorted(self._held.values(), key=lambda r: (r.first_seen, r.gmail_id))
-            if (record.request_id not in awaiting if record.request_id is not None else unblocked)
+            if self._release_due(record, awaiting, unblocked)
         ]
         eligible = due[: self._MAX_RELEASES_PER_POLL]
         if not eligible:
@@ -1060,19 +1082,21 @@ class LiveSession:
             self._last_release_awaiting = awaiting
         for record in eligible:
             if record.gmail_id in not_found:
-                # Possibly transient. Keep it in the ledger and look again; only a
-                # message that stays missing is eventually given up on, loudly.
+                # Possibly transient. Keep it in the ledger and look again. After
+                # repeated misses it is marked unresolved and retried slowly, but it
+                # is never dropped: it may be the only trace of a client's message.
                 misses = record.misses + 1
+                update: dict[str, object] = {"misses": misses}
                 if misses >= self._MAX_VANISHED_MISSES:
-                    _log.warning(
-                        "Held reply %s was not found in Gmail %d times; dropping it",
-                        record.gmail_id,
-                        misses,
-                    )
-                    self._held.pop(record.message_id, None)
-                    self._deferred_replies.pop(record.message_id, None)
-                else:
-                    self._held[record.message_id] = record.model_copy(update={"misses": misses})
+                    update["unresolved"] = True
+                    update["next_attempt_at"] = self._clock.now() + self._UNRESOLVED_RETRY
+                    if not record.unresolved:
+                        _log.warning(
+                            "Held reply %s was not found in Gmail %d times; kept as unresolved",
+                            record.gmail_id,
+                            misses,
+                        )
+                self._held[record.message_id] = record.model_copy(update=update)
                 continue
             self._held.pop(record.message_id, None)
             self._deferred_replies.pop(record.message_id, None)
@@ -1084,6 +1108,17 @@ class LiveSession:
             len(not_found),
         )
         return emails
+
+    def _release_due(
+        self, record: HeldReplyRecord, awaiting: frozenset[str], unblocked: bool
+    ) -> bool:
+        if record.unresolved:
+            # Slow retry, independent of drafts: Gmail may simply be back.
+            due_at = record.next_attempt_at
+            return due_at is None or self._clock.now() >= due_at
+        if record.request_id is not None:
+            return record.request_id not in awaiting
+        return unblocked
 
     def _rehold_unapplied_releases(self) -> None:
         """A released reply that was read but not applied goes back to the ledger.
@@ -2653,6 +2688,8 @@ class LiveSession:
             return "backlog"
         pinned = self._oldest_pinned_at
         if pinned is not None and self._clock.now() - pinned > self._PIN_ALERT_AFTER:
+            return "limited_progress"
+        if self.unresolved_held_replies:
             return "limited_progress"
         return "healthy"
 

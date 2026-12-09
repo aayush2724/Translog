@@ -184,16 +184,14 @@ class RedisDemonstrationStore:
         self.terminal_skips = {record.gmail_id: record for record in typed}
 
     def _load_held_replies(self) -> dict[str, HeldReplyRecord]:
-        import json
-
-        raw = self._client.get(self._held_replies_key)
-        if raw is None:
-            return {}
+        """One HGETALL at startup. A hash, one field per Gmail id, so two writers
+        (an overlapping deploy) each change only their own records instead of one
+        replacing the other's whole list."""
+        raw = self._client.hgetall(self._held_replies_key)
+        if len(raw) > MAX_HELD_REPLY_RECORDS:
+            raise ContractViolation("Held reply record limit exceeded")
         try:
-            data = json.loads(_text(raw))
-            if not isinstance(data, list) or len(data) > MAX_HELD_REPLY_RECORDS:
-                raise ValueError("held reply record limit exceeded")
-            records = (HeldReplyRecord.model_validate(item) for item in data)
+            records = (HeldReplyRecord.model_validate_json(_text(v)) for v in raw.values())
             return {record.gmail_id: record for record in records}
         except (TypeError, ValueError) as exc:
             # Unreadable is unknown, not empty: see the file store.
@@ -202,17 +200,25 @@ class RedisDemonstrationStore:
             ) from exc
 
     def record_held_replies(self, records: tuple[HeldReplyRecord, ...]) -> None:
-        """Persist the held-reply ledger (one SET, only when it changed) before the
-        checkpoint moves. No expiry: dropping one would lose customer mail."""
-        import json
+        """Make the ledger equal ``records`` before the checkpoint moves.
 
+        Writes only the difference (``HSET`` changed fields, ``HDEL`` removed ones,
+        one non-transactional round trip), so it is idempotent, costs nothing when
+        nothing changed, and a retry after a crash repeats the same commands. No
+        expiry: dropping a record would lose customer mail."""
         if len(records) > MAX_HELD_REPLY_RECORDS:
             raise ContractViolation("Held reply record limit exceeded; mailbox checkpoint held")
-        self._client.set(
-            self._held_replies_key,
-            json.dumps([record.model_dump(mode="json") for record in records]),
-        )
-        self.held_replies = {record.gmail_id: record for record in records}
+        wanted = {record.gmail_id: record for record in records}
+        changed = {gid: r for gid, r in wanted.items() if self.held_replies.get(gid) != r}
+        removed = [gid for gid in self.held_replies if gid not in wanted]
+        if changed or removed:
+            pipe = self._client.pipeline(transaction=False)
+            for gid, record in changed.items():
+                pipe.hset(self._held_replies_key, gid, record.model_dump_json())
+            for gid in removed:
+                pipe.hdel(self._held_replies_key, gid)
+            pipe.execute()
+        self.held_replies = wanted
 
     def record_watermark(self, at: datetime) -> Demonstration:
         """Persist the mail cutoff after a successful poll, so a restart resumes

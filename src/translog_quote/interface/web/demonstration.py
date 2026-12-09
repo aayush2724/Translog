@@ -142,7 +142,11 @@ class HeldReplyRecord(BaseModel):
     first_seen: datetime
     misses: int = 0
     """Consecutive by-id reads Gmail answered with "not found". A 404 can be
-    transient, so the reply is kept and retried; only repeated misses drop it."""
+    transient, so the reply is kept and retried."""
+    unresolved: bool = False
+    """Set after repeated misses. The record is never dropped: it stays in the
+    ledger as customer correspondence a person must look at, retried slowly."""
+    next_attempt_at: datetime | None = None
 
 
 class Demonstration(BaseModel):
