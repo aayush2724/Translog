@@ -676,3 +676,33 @@ def test_a_write_refused_mid_run_degrades_instead_of_failing_every_poll(
     assert session.held_ledger_degraded
     assert session.last_poll_error is None  # converged to the legacy behaviour
     assert session.mailbox_health == "limited_progress"
+
+
+def test_after_rollback_floor_an_older_release_can_still_list_every_held_reply(
+    redis, tmp_path
+) -> None:
+    from translog_quote.ops.rollback_floor import rollback_watermark
+
+    inbox = DatedInbox([["newer", "reply2", "reply1", "enquiry"]])
+    inbox.messages["newer"] = inbox.mail("newer", 60 * 24 * 5)
+    for gid in ("reply1", "reply2"):
+        reply_to(inbox, gid, "enquiry")
+    session = make_session(inbox, tmp_path)
+    session._source._overlap_seconds = 0
+    session.poll()
+    advanced = watermark(session)
+    records = tuple(session._demonstration.held_replies.values())
+    assert len(records) == 2 and advanced > max(r.internal_ts for r in records)
+
+    floor = rollback_watermark(advanced, [r.internal_ts for r in records])
+
+    # An older release lists everything strictly after its watermark (minus its overlap,
+    # zero here), so every held reply must fall after the floor.
+    assert floor is not None and floor < min(r.internal_ts for r in records)
+    # And the older release's own listing, built from that watermark, returns them.
+    window = [
+        gid
+        for gid, m in inbox.messages.items()
+        if int(m["internalDate"]) / 1000 > floor.timestamp()
+    ]
+    assert {"reply1", "reply2"} <= set(window)
