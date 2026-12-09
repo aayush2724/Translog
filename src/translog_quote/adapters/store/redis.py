@@ -30,7 +30,7 @@ own and never reaches into ``interface``.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.conversation import Thread
@@ -38,6 +38,14 @@ from translog_quote.domain.conversation.reconciliation import Reconciliation, re
 from translog_quote.domain.workflow import QuotationRequest
 from translog_quote.errors import IllegalTransition
 from translog_quote.observability import get_logger
+
+if TYPE_CHECKING:
+    from translog_quote.domain.conversation.decision import (
+        CommitOutcome,
+        DecisionCommit,
+        DecisionRecord,
+    )
+    from translog_quote.domain.conversation.status import ConversationStatus
 
 _log = get_logger("adapters.store.redis")
 
@@ -67,6 +75,15 @@ class RedisStore:
         self._claims_key = f"{STORE_NAMESPACE}:{account}:clarification-claims"
         self._requests_key = f"{STORE_NAMESPACE}:{account}:requests"
         self._threads_key = f"{STORE_NAMESPACE}:{account}:threads"
+        # ci:* (plan §13.2). Never read at construction: with the engine's mode
+        # ``off`` nothing calls the ci methods, so there are zero ci commands.
+        self._ci_status_key = f"{STORE_NAMESPACE}:{account}:ci:status"
+        self._ci_decisions_key = f"{STORE_NAMESPACE}:{account}:ci:decisions"
+        self._ci_shadow_key = f"{STORE_NAMESPACE}:{account}:ci:shadow"
+        self._ci_archive_key = f"{STORE_NAMESPACE}:{account}:ci:archive"
+        self._ci_meta_key = f"{STORE_NAMESPACE}:{account}:ci:meta"
+        self._ci_messages_key = f"{STORE_NAMESPACE}:{account}:ci:messages"
+        self._ci_observations_key = f"{STORE_NAMESPACE}:{account}:ci:observations"
 
         self._requests: dict[str, QuotationRequest] = {
             _text(field): QuotationRequest.model_validate_json(_text(value))
@@ -354,3 +371,197 @@ class RedisStore:
 
     def finish_draft(self, request: QuotationRequest, thread: Thread | None) -> None:
         self._commit(request, thread, finish_draft=True)
+
+    # ------------------------------------------- ConversationStorePort (ci) --
+
+    def ci_status(self, request_id: str) -> ConversationStatus | None:
+        from translog_quote.domain.conversation.status import load_status
+
+        return load_status(self._client.hget(self._ci_status_key, request_id))
+
+    def ci_all_status(self) -> dict[str, ConversationStatus]:
+        from translog_quote.domain.conversation.status import load_status
+
+        rows = {
+            _text(field): load_status(value)
+            for field, value in (self._client.hgetall(self._ci_status_key) or {}).items()
+        }
+        return {rid: row for rid, row in rows.items() if row is not None}
+
+    def ci_decisions(self, request_id: str | None = None) -> tuple[DecisionRecord, ...]:
+        from translog_quote.domain.conversation.decision import DecisionRecord
+
+        records = [
+            DecisionRecord.model_validate_json(_text(value))
+            for value in (self._client.hgetall(self._ci_decisions_key) or {}).values()
+        ]
+        if request_id is not None:
+            records = [r for r in records if r.request_id == request_id]
+        return tuple(sorted(records, key=lambda r: (r.at is None, r.at, r.decision_id)))
+
+    def ci_shadow(self, request_id: str) -> DecisionRecord | None:
+        from translog_quote.domain.conversation.decision import DecisionRecord
+
+        raw = self._client.hget(self._ci_shadow_key, request_id)
+        return DecisionRecord.model_validate_json(_text(raw)) if raw else None
+
+    def ci_messages(self, message_ids: tuple[str, ...]) -> dict[str, str]:
+        """One HMGET (§14.3)."""
+        if not message_ids:
+            return {}
+        values = self._client.hmget(self._ci_messages_key, list(message_ids))
+        return {m: _text(v) for m, v in zip(message_ids, values, strict=True) if v is not None}
+
+    def set_ci_messages(self, records: dict[str, str]) -> None:
+        if records:
+            self._client.hset(self._ci_messages_key, mapping=records)
+
+    def ci_observation(self, key: str) -> str | None:
+        raw = self._client.hget(self._ci_observations_key, key)
+        return _text(raw) if raw is not None else None
+
+    def set_ci_observation(self, key: str, raw: str) -> None:
+        self._client.hset(self._ci_observations_key, key, raw)
+
+    def ci_observation_keys(self) -> dict[str, str]:
+        return {
+            _text(f): _text(v)
+            for f, v in (self._client.hgetall(self._ci_observations_key) or {}).items()
+        }
+
+    def delete_ci_observations(self, keys: tuple[str, ...]) -> int:
+        return int(self._client.hdel(self._ci_observations_key, *keys)) if keys else 0
+
+    def ci_dump(self) -> dict[str, dict[str, str]]:
+        """The raw ledger for the integrity check: one HGETALL per hash."""
+        return {
+            name: {_text(f): _text(v) for f, v in (self._client.hgetall(key) or {}).items()}
+            for name, key in (
+                ("status", self._ci_status_key),
+                ("decisions", self._ci_decisions_key),
+                ("shadow", self._ci_shadow_key),
+                ("archive", self._ci_archive_key),
+            )
+        }
+
+    def ci_all_shadow(self) -> dict[str, DecisionRecord]:
+        from translog_quote.domain.conversation.decision import DecisionRecord
+
+        return {
+            _text(field): DecisionRecord.model_validate_json(_text(value))
+            for field, value in (self._client.hgetall(self._ci_shadow_key) or {}).items()
+        }
+
+    def ci_archive(self, decision_id: str) -> dict[str, Any] | None:
+        raw = self._client.hget(self._ci_archive_key, decision_id)
+        return json.loads(_text(raw)) if raw else None
+
+    def ci_meta(self) -> dict[str, Any] | None:
+        raw = self._client.get(self._ci_meta_key)
+        return json.loads(_text(raw)) if raw else None
+
+    def set_ci_meta(self, meta: dict[str, Any]) -> None:
+        self._client.set(self._ci_meta_key, json.dumps(meta, sort_keys=True))
+
+    def request_revision(self, request_id: str) -> str:
+        return review_revision(self.reconciliation_snapshot(request_id))
+
+    def commit_decision(self, commit: DecisionCommit) -> CommitOutcome:
+        """The §11.4 commit: WATCH, type checks, re-read, revision and version
+        checks, idempotency, gates, then one MULTI/EXEC. A ``WatchError`` drops
+        the decision as stale; the conversation is analysed again next poll.
+        Mirrors are updated only after EXEC succeeds."""
+        from redis.exceptions import WatchError
+
+        from translog_quote.adapters.store.conversation_local import (
+            delivery_intents,
+            pending_intent,
+        )
+        from translog_quote.domain.conversation.decision import CommitOutcome
+        from translog_quote.domain.conversation.status import load_status
+        from translog_quote.domain.workflow import TRANSITIONS, RequestState
+
+        record, plan = commit.record, commit.plan
+        rid = record.request_id
+        reviews_key = self._requests_key + ":reviews"
+        hashes = [
+            self._requests_key,
+            self._threads_key,
+            self._drafts_key,
+            self._claims_key,
+            self._delivery_key,
+            reviews_key,
+            self._ci_status_key,
+            self._ci_decisions_key,
+            self._ci_shadow_key,
+            self._ci_archive_key,
+        ]
+        effect = plan.workflow_effect
+        pipe = self._client.pipeline()
+        try:
+            pipe.watch(*hashes, self._audit_key)
+            for key in hashes:
+                if _text(pipe.type(key)) not in {"none", "hash"}:
+                    return CommitOutcome("refused", "unexpected Redis collection type")
+            if _text(pipe.type(self._audit_key)) not in {"none", "list"}:
+                return CommitOutcome("refused", "unexpected Redis collection type")
+            current = {
+                name: json.loads(_text(value)) if value else None
+                for name, value in (
+                    ("request", pipe.hget(self._requests_key, rid)),
+                    ("thread", pipe.hget(self._threads_key, rid)),
+                    ("draft", pipe.hget(self._drafts_key, rid)),
+                )
+            }
+            if review_revision(current) != commit.expected_request_revision:
+                return CommitOutcome("stale", "request, thread or draft changed")
+            row = load_status(pipe.hget(self._ci_status_key, rid))
+            if (row.version if row else 0) != commit.expected_status_version:
+                return CommitOutcome("stale", "status changed")
+            if pipe.hexists(self._ci_decisions_key, record.decision_id):
+                return CommitOutcome("already_applied")
+            if effect is not None or commit.new_requests:
+                intents = [pipe.hget(self._delivery_key, key) for key in delivery_intents(rid)]
+                if pipe.hget(self._claims_key, rid) or any(
+                    pending_intent(_text(raw)) for raw in intents if raw
+                ):
+                    return CommitOutcome("refused", "G-DELIVERY")
+                if pipe.hget(reviews_key, rid):
+                    return CommitOutcome("refused", "legacy review decision exists")
+                for new in commit.new_requests:
+                    if pipe.hexists(self._requests_key, new.request_id):
+                        return CommitOutcome("refused", "successor already exists")
+            if effect is not None:
+                stored = current["request"]
+                if stored is None or commit.workflow_request is None:
+                    return CommitOutcome("refused", "no stored request")
+                state = RequestState(stored["state"])
+                if effect not in TRANSITIONS[state] or commit.workflow_request.state is not effect:
+                    return CommitOutcome("refused", "illegal workflow edge")
+            pipe.multi()
+            pipe.hsetnx(self._ci_decisions_key, record.decision_id, record.model_dump_json())
+            if plan.shadow_only:
+                pipe.hset(self._ci_shadow_key, rid, record.model_dump_json())
+            elif commit.status is not None:
+                pipe.hset(self._ci_status_key, rid, commit.status.model_dump_json())
+            if effect is not None:
+                pipe.hset(
+                    self._ci_archive_key, record.decision_id, json.dumps(current, sort_keys=True)
+                )
+                pipe.hset(self._requests_key, rid, commit.workflow_request.model_dump_json())
+                if current["draft"]:
+                    pipe.hdel(self._drafts_key, rid)  # exact draft retained in ci:archive
+            for new in commit.new_requests:
+                pipe.hset(self._requests_key, new.request_id, new.model_dump_json())
+            if commit.audit_event is not None:
+                pipe.rpush(self._audit_key, commit.audit_event)
+            pipe.execute()
+        except WatchError:
+            return CommitOutcome("stale", "concurrent change; analysed again next poll")
+        finally:
+            pipe.reset()
+        if effect is not None:
+            self._requests[rid] = commit.workflow_request
+        for new in commit.new_requests:
+            self._requests[new.request_id] = new
+        return CommitOutcome("shadow_recorded" if plan.shadow_only else "applied")

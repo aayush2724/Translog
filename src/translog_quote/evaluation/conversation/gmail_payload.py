@@ -9,6 +9,7 @@ so a replay can never fall through to a network call or a write.
 from __future__ import annotations
 
 import base64
+import re
 from email.utils import format_datetime
 from typing import TYPE_CHECKING, Any
 
@@ -75,8 +76,16 @@ def build_payload(case: ConversationCase, message: FixtureMessage) -> dict[str, 
     }
 
 
+_SENT_QUERY = re.compile(r"^in:sent \{to:(\S+) cc:(\S+)\} after:(\d+)$")
+
+
 class OfflineGmailTransport:
-    """Serves one case's synthetic mailbox. GET-shaped reads only."""
+    """Serves one case's synthetic mailbox. GET-shaped reads only.
+
+    Since harness 1.3.0 it also answers exactly one search shape, the outcome
+    engine's bounded Sent-side read (``in:sent {to:X cc:X} after:N``), from the
+    fixture's SENT messages. Every other ``messages`` query is refused.
+    """
 
     def __init__(self, case: ConversationCase) -> None:
         self._messages = {m.gmail_id: build_payload(case, m) for m in case.messages}
@@ -87,6 +96,11 @@ class OfflineGmailTransport:
             for i, a in enumerate(m.attachments)
             if a.content is not None
         }
+        self._sent = [
+            (m.gmail_id, m.thread, int(m.at.timestamp()), {a.casefold() for a in (*m.to, *m.cc)})
+            for m in case.messages
+            if "SENT" in m.labels
+        ]
         self._threads: dict[str, list[dict[str, Any]]] = {}
         for message in case.messages:
             self._threads.setdefault(message.thread, []).append(self._messages[message.gmail_id])
@@ -95,6 +109,21 @@ class OfflineGmailTransport:
     def get_json(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
         self.calls.append(path)
         kind, _, ident = path.partition("/")
+        if path == "messages" and params is not None and set(params) == {"q", "maxResults"}:
+            match = _SENT_QUERY.fullmatch(params["q"])
+            if match is None or match[1] != match[2]:
+                raise OfflineTransportError(f"offline replay does not serve query {params['q']!r}")
+            address, after = match[1].casefold(), int(match[3])
+            found = [
+                {"id": gmail_id, "threadId": thread}
+                for gmail_id, thread, at, recipients in self._sent
+                if at > after and address in recipients
+            ]
+            limit = int(params["maxResults"])
+            page: dict[str, Any] = {"messages": found[:limit]}
+            if len(found) > limit:
+                page["nextPageToken"] = "offline-more"
+            return page
         if kind == "messages" and ident in self._attachments:
             return {"data": _b64(self._attachments[ident])}
         if kind == "messages" and ident in self._messages:

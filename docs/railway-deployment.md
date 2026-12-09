@@ -352,3 +352,61 @@ trail before an administrator reconciles the outcome. The older release
 cannot enforce a claim. Keep the draft and claim hashes through rollback so
 the newer release can recover pending work and recognise decisions committed
 by the older release.
+
+## Conversation engine and the rollback fence
+
+The conversation outcome engine (plan M3) is **off**. `conversation.mode`
+accepts only `off`, and in that mode the web service neither reads nor writes
+any `translog:store:<state-id>:ci:*` key. Until an approved change turns the
+engine on, rolling back the web service needs no step beyond
+[Release and rollback](#release-and-rollback). Keep the `ci:*` keys in place
+during a rollback, because older releases ignore them.
+
+Once the engine has run in `shadow`, `suggest` or `auto` mode, a rollback to a
+release that does not understand `ci:*` follows the fence (plan §13.7), in this
+order:
+
+1. **Pause automation** from the desk and confirm the pause shows on the
+   maintenance dashboard. Every release checks the flag, and it fails closed.
+2. **Record the fence** while the newer release's code is still at hand, for
+   each mailbox:
+
+   ```bash
+   python -m translog_quote.interface.conversation_fence record --account <state-id> --by "<name>"          # dry run
+   python -m translog_quote.interface.conversation_fence record --account <state-id> --by "<name>" --write
+   ```
+
+   This writes `ci:meta`: the fence time, who recorded it, the audit length and
+   every request's revision. Nothing else changes.
+3. **Deploy the older SHA** with `TRANSLOG_DEMO__MAINTENANCE_READ_ONLY=true`.
+4. **Confirm sending is disabled** on both services.
+
+While the fence stands, no automatic conversation decision is applied, even if
+a newer release starts. `shadow` and `suggest` keep running.
+
+**Lifting the fence** happens only on the newer release, and only by a named
+person:
+
+```bash
+python -m translog_quote.interface.conversation_fence status --account <state-id>       # read-only report
+python -m translog_quote.interface.conversation_fence lift --account <state-id> --by "<name>" --note "<why>" --write
+```
+
+- `status` lists the requests that changed while fenced and the `ci:*`
+  integrity report.
+- `lift` re-derives each changed request's business status from its workflow
+  state. Each re-derivation is recorded as a decision by the named person.
+  Suggestions made before the fence can no longer be confirmed.
+- `lift` then writes a checkpoint. Automatic decisions stay refused until the
+  integrity report is clean.
+- Lift the automation pause only after reading that report.
+
+**Without a fence.** On start, the newer release compares the store with the
+last checkpoint. If an older release ran without a fence, the requests it
+changed are reported (`older_writer`) and automatic decisions are refused. The
+same happens when no checkpoint exists, for example after a crash. Acknowledge
+with the same `lift` command. A false alarm blocks only automatic decisions.
+
+Never run `record` or `lift` against production without the owner's approval
+for that rollback. Rehearse the procedure in staging before the engine is
+first enabled.
