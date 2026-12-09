@@ -236,3 +236,58 @@ def test_a_flooded_mailbox_cannot_starve_another_mailboxs_budget(tmp_path: Path)
     assert len(quiet.requests) == 1  # beta read its enquiry in the very first cycle
     assert drowning._source.last_gets <= 5  # alpha stayed inside its own budget
     assert quiet_inbox.gets == ["enquiry"]
+
+
+def test_a_reconnected_mailbox_is_polled_on_the_very_next_cycle_not_after_the_backoff(desk) -> None:
+    ms, clock = desk
+    ms.sessions["alpha"].poll = revoking([])  # type: ignore[method-assign]
+    ms.sessions["beta"].poll = lambda: None  # type: ignore[method-assign]
+    ms.poll()
+    clock.advance(minutes=2)  # still deep inside the 10 minute backoff
+
+    polled: list[int] = []
+    ms.sessions["alpha"].mark_reconnected()
+    ms.sessions["alpha"].poll = lambda: polled.append(1)  # type: ignore[method-assign]
+    ms.poll()
+
+    assert polled == [1]
+    assert ms.sessions["alpha"].last_poll_error is None
+    assert ms.sessions["alpha"].mailbox_health in {"healthy", "backlog", "limited_progress"}
+
+
+def test_an_unexpected_crash_in_one_mailbox_never_stops_the_others_or_their_health(desk) -> None:
+    ms, _ = desk
+    beta: list[int] = []
+
+    def crash() -> None:
+        raise RuntimeError("unexpected")
+
+    ms.sessions["alpha"].poll = crash  # type: ignore[method-assign]
+    ms.sessions["beta"].poll = lambda: beta.append(1)  # type: ignore[method-assign]
+    for _ in range(3):
+        ms.poll()
+
+    assert len(beta) == 3
+    assert ms.sessions["alpha"].mailbox_health == "polling_failed"
+    assert ms.sessions["beta"].mailbox_health == "healthy"
+    assert not ms.sessions["alpha"].authorization_backoff_active()  # not an auth problem
+
+
+def test_backoff_survives_a_failed_retry_and_still_recovers_after_reconnect(desk) -> None:
+    ms, clock = desk
+    attempts: list[int] = []
+    ms.sessions["alpha"].poll = revoking(attempts)  # type: ignore[method-assign]
+    ms.sessions["beta"].poll = lambda: None  # type: ignore[method-assign]
+    ms.poll()
+    clock.advance(minutes=11)
+    ms.poll()  # retry after the first backoff: refused again, so it doubles
+    assert len(attempts) == 2
+    clock.advance(minutes=11)
+    ms.poll()
+    assert len(attempts) == 2  # the second backoff (20 min) is still running
+
+    ms.sessions["alpha"].mark_reconnected()
+    ms.sessions["alpha"].poll = lambda: None  # type: ignore[method-assign]
+    ms.poll()
+    assert ms.sessions["alpha"].auth_failures == 0
+    assert ms.sessions["alpha"].mailbox_health == "healthy"

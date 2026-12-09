@@ -104,6 +104,8 @@ _DENSE_PAGE_CAP = _LIST_PAGE_SIZE * 100  # 10 000 ids
 #: in one poll, so an absurd window (a watermark set far in the past) cannot
 #: list the entire mailbox. The oldest are processed first, so anything beyond
 #: this is simply picked up on later polls as the watermark advances.
+_FAIRNESS_MIN_GETS = 10
+_FAIRNESS_MIN_RESULTS = 5
 _LIST_ID_CAP = 2000
 
 
@@ -1280,19 +1282,54 @@ class GmailEmailSource:
                     trial_id = selected
                     # Reading out of order proves nothing about the unread prefix.
                     self.last_checkpoint_unsafe = True
-        for gmail_id in ids:
+        # Catching up is oldest-first, so the checkpoint can advance safely. That alone
+        # would leave the newest mail waiting behind a long replay, so a slice of each
+        # poll is reserved for the newest ids. Reading them out of order proves nothing
+        # about the unread prefix, so the checkpoint is held (never advanced) when it ran.
+        # Only a poll big enough to share (production: 50 gets, 5 emails) reserves.
+        reserve_emails = 1 if self._max_results >= _FAIRNESS_MIN_RESULTS else 0
+        reserve_gets = (
+            self._get_budget // 5
+            if self._get_budget is not None and self._get_budget >= _FAIRNESS_MIN_GETS
+            else 0
+        )
+        reached = 0
+        for position, gmail_id in enumerate(ids):
             if gmail_id == trial_id:
+                reached = position + 1
                 continue
-            if len(emails) >= self._max_results:
+            if len(emails) >= self._max_results - reserve_emails:
                 self.last_scan_incomplete = True
                 break
-            if self._get_budget is not None and self.last_gets >= self._get_budget:
+            if self._get_budget is not None and self.last_gets >= self._get_budget - reserve_gets:
                 self.last_budget_exhausted = True
                 self.last_scan_incomplete = True
                 break
+            reached = position + 1
             if self._ingest(gmail_id, emails, skip_seen=True):
                 self.last_gets += 1
+        if self.last_scan_incomplete and (reserve_emails or reserve_gets):
+            self._read_newest(ids[reached:], trial_id, emails)
         return tuple(emails)
+
+    def _read_newest(
+        self, unread: Sequence[str], trial_id: str | None, emails: list[RawEmail]
+    ) -> None:
+        """Spend the reserved slice of the poll on the newest unread ids."""
+        read_any = False
+        for gmail_id in reversed(unread):
+            if gmail_id == trial_id:
+                continue
+            if len(emails) >= self._max_results:
+                break
+            if self._get_budget is not None and self.last_gets >= self._get_budget:
+                self.last_budget_exhausted = True
+                break
+            if self._ingest(gmail_id, emails, skip_seen=True):
+                self.last_gets += 1
+                read_any = True
+        if read_any:
+            self.last_checkpoint_unsafe = True
 
     def _list_ids(self, query: str) -> tuple[list[str], bool]:
         return self._list_pages(query, _LIST_ID_CAP)
