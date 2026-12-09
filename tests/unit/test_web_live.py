@@ -2576,8 +2576,11 @@ def test_nothing_in_the_store_can_delete_a_request() -> None:
     from translog_quote.adapters.store.redis import RedisStore
     from translog_quote.ports.store import StorePort
 
+    # The one exception: §14.5 retention of the model-observation cache
+    # (``ci:observations``). It holds no request, thread, draft or decision.
+    allowed = {"delete_ci_observations"}
     for cls in (StorePort, RedisStore, JsonFileStore):
-        names = [n for n in vars(cls) if not n.startswith("_")]
+        names = [n for n in vars(cls) if not n.startswith("_") and n not in allowed]
         assert not any(("delete" in n or "remove" in n or "purge" in n) for n in names), cls
 
 

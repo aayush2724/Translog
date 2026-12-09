@@ -34,10 +34,11 @@ from __future__ import annotations
 import re
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, timedelta
+from datetime import datetime as _datetime
 from functools import partial
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from translog_quote import bootstrap
 from translog_quote.config import WebCargoMode
@@ -50,6 +51,7 @@ from translog_quote.domain.conversation.employee_response import (
     prior_quotation_needs_review,
 )
 from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
+from translog_quote.domain.conversation.status import CLOSED_STATUSES, rate_result_applies
 from translog_quote.domain.email.facts import NO_FACTS, safe_header_text
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
@@ -189,6 +191,10 @@ _EXCLUSION_WORDING: dict[ExclusionReason, str] = {
 }
 
 _log = get_logger("interface.web.live_session")
+
+
+#: Sorts before any real check time (the engine's work selection).
+_NEVER = _datetime.min.replace(tzinfo=UTC)
 
 
 def _namespaced_request_id_for(account_id: str) -> Callable[[RawEmail], str]:
@@ -642,6 +648,201 @@ class LiveSession:
         )
         self._restore()
         self._restore_reconciliations()
+        # The conversation outcome engine (plan M3). ``None`` while
+        # ``conversation.mode`` is ``off``, which is the only value production
+        # settings allow: then no ci:* key is read or written and no
+        # conversation model is called.
+        self._engine: Any = None
+        self._fence: Any = None
+        #: request -> (thread length, last checked) for this process (§14.1).
+        self._engine_seen: dict[str, tuple[int, datetime.datetime]] = {}
+        if self._conversation_mode != "off":
+            self._engine = self._build_conversation_engine()
+
+    @property
+    def _ci_store(self) -> Any:
+        """The durable store's conversation ledger (``ConversationStorePort``)."""
+        return self._durable
+
+    @property
+    def _conversation_mode(self) -> str:
+        return str(self._settings.conversation.mode)
+
+    def _build_conversation_engine(self) -> Any:
+        """The analyzer for this mailbox, or ``None`` when the mailbox or the
+        store cannot support it (a demonstration source, a store without a
+        ledger). Assesses the rollback fence once (§13.7)."""
+        from translog_quote.pipeline.conversation.fence import assess
+
+        if not callable(getattr(self._source, "conversation_messages", None)) or not callable(
+            getattr(self._durable, "commit_decision", None)
+        ):
+            _log.warning("Conversation engine unavailable for this mailbox; it stays off.")
+            return None
+        self._fence = assess(self._durable, audit_len=len(self.audit.events))
+        if self._fence.state != "clean":
+            _log.warning(
+                "Rollback fence state %s: automatic conversation decisions are refused "
+                "until a person lifts or acknowledges it.",
+                self._fence.state,
+            )
+        gmail = self._settings.gmail
+        engine = bootstrap.build_conversation_analyzer(
+            store=self._durable,
+            source=self._source,
+            clock=self._clock,
+            mode=self._conversation_mode,
+            account_id=self.account.state_id if self.account is not None else "",
+            employees=dict(gmail.employee_review_addresses),
+            company_domains=tuple(gmail.company_domains),
+            sent_budget=self._settings.conversation.sent_budget,
+            observer=bootstrap.build_conversation_observer(self._settings),
+            max_model_calls=self._settings.conversation.max_model_calls_per_account_per_day,
+            gates=self._conversation_gates,
+            desk_facts=self._conversation_desk_facts,
+            fence_closed=lambda: not self._fence.auto_allowed,
+        )
+        engine.restore()
+        self._seed_engine_seen(engine)
+        return engine
+
+    def _seed_engine_seen(self, engine: Any) -> None:
+        """G14: a conversation analysed at its current thread length is not
+        read from the mailbox again on restart. It waits for new mail or its
+        Sent-side check interval, as it would have without the restart.
+        A conversation with no status row (never decided) waits the same way;
+        one whose thread grew since its analysis is read on the first poll."""
+        now = self._clock.now()
+        for thread in self._working.all_threads():
+            count = len(thread.message_ids)
+            recorded = engine.analysed_counts.get(thread.request_id)
+            if recorded == count or (recorded is None and thread.request_id not in engine.rows):
+                self._engine_seen[thread.request_id] = (count, now)
+
+    def _conversation_gates(self, request: QuotationRequest) -> Any:
+        """§10.4 gates read from their sources of truth (the analyzer adds the
+        approval, conflict, history, mode and fence gates itself)."""
+        from translog_quote.domain.conversation.matrix import Gates
+
+        live = self.requests.get(request.request_id)
+        return Gates(
+            pause=not self.automation_status.allows_automation,
+            maintenance=bool(self._settings.demo.maintenance_read_only),
+            delivery=bool(live and live.clarification_delivery_uncertain),
+            rate_job=bool(live and live.rate_job_id is not None),
+        )
+
+    def _conversation_desk_facts(self, request: QuotationRequest) -> Any:
+        from translog_quote.domain.conversation.outcome import DeskFacts
+        from translog_quote.pipeline.audit import AuditEventType
+
+        kinds = {e.event for e in self.audit.events if e.request_id == request.request_id}
+        live = self.requests.get(request.request_id)
+        return DeskFacts(
+            state=request.state,
+            quotation_sent_audit=AuditEventType.QUOTATION_SENT in kinds,
+            no_rates_notice_audit=AuditEventType.NO_RATES_NOTICE_SENT in kinds,
+            clarification_sent_audit=AuditEventType.CLARIFICATION_SENT in kinds,
+            delivery_uncertain=bool(live and live.clarification_delivery_uncertain),
+            lane=(request.record.origin, request.record.destination),
+            settled_at=request.settled_at or request.resolved_at,
+            notes=request.manual_review_notes,
+        )
+
+    def _analyse_conversations(self) -> None:
+        """One engine pass (§14.1, §14.2).
+
+        A request is a candidate when (a) a message was committed to its thread
+        since its last analysis in this process, (b) it is open and its
+        Sent-side check is due (``sent_check_interval_minutes``), or (c) it has
+        no analysed revision yet (the backfill). Owner ``us`` first, then the
+        newest activity. Bounded by ``max_analyses_per_poll`` and by the
+        Gmail sub-budget. With no candidate the pass costs no Gmail call and
+        no Redis command: the status rows are held by the analyzer. A
+        committed workflow effect is mirrored. A mailbox error stops the pass.
+        """
+        if self._engine is None:
+            return
+        enquiry_thread = getattr(self._source, "enquiry_thread", None)
+        if not callable(enquiry_thread):
+            return
+        conversation = self._settings.conversation
+        now = self._clock.now()
+        due = timedelta(minutes=conversation.sent_check_interval_minutes)
+        threads = {t.request_id: t for t in self._working.all_threads()}
+        candidates = []
+        for rid, request in self.requests.items():
+            thread = threads.get(rid)
+            if not request.looks_like_an_enquiry or thread is None or not thread.message_ids:
+                continue
+            seen = self._engine_seen.get(rid)
+            row = self._engine.rows.get(rid)
+            closed = row is not None and row.status in CLOSED_STATUSES
+            if (
+                seen is None
+                or seen[0] != len(thread.message_ids)
+                or (not closed and now - seen[1] >= due)
+                or (row is not None and not row.analysed_revision and seen[1] < now - due)
+            ):
+                candidates.append((rid, request, thread))
+        candidates.sort(
+            key=lambda c: (
+                self._engine.owner(c[0]) != "us",
+                -len(c[2].message_ids),
+                self._engine_seen.get(c[0], (0, _NEVER))[1],
+                c[0],
+            )
+        )
+        # Worst case of one analysis: a probe (2) that finds a change, then a
+        # full read (2 + sent_budget). Spend is counted, so cheap probes let
+        # more conversations through without ever passing the sub-budget.
+        worst = 4 + conversation.sent_budget
+        spent_before = int(getattr(self._engine, "gmail_calls", 0))
+        for rid, request, thread in candidates[: conversation.max_analyses_per_poll]:
+            spent = int(getattr(self._engine, "gmail_calls", 0)) - spent_before
+            if spent + worst > conversation.analyzer_get_budget:
+                break
+            try:
+                thread_id = enquiry_thread(thread.message_ids[0])
+                if not thread_id:
+                    continue
+                analysis, outcome = self._engine.run(rid, thread_id=thread_id)
+            except TranslogError as exc:
+                self.last_poll_error = type(exc).__name__
+                return
+            if analysis is None or analysis.skipped != "deferred":
+                self._engine_seen[rid] = (len(thread.message_ids), now)
+            if (
+                outcome is not None
+                and outcome.result == "applied"
+                and analysis is not None
+                and analysis.record is not None
+                and analysis.record.workflow_effect is not None
+            ):
+                self._mirror_decision(request)
+
+    def _mirror_decision(self, request: LiveRequest) -> None:
+        stored = self._durable.get_request(request.request_id)
+        if stored is None:
+            return
+        self._working.save_request(stored)
+        request.state = stored.state
+        request.resolved_by = stored.resolved_by
+        request.resolved_at = stored.resolved_at
+        request.resolution_note = stored.resolution_note
+        request.settled_at = stored.settled_at
+        request.final_reply_text = stored.final_reply_text
+        if stored.state is RequestState.RESOLVED:
+            request.clarification = None
+            self._draft_snapshots.pop(request.request_id, None)
+            self._drafts_to_save.discard(request.request_id)
+
+    def _business_status(self, request_id: str) -> Any:
+        """The stored business status, read only while the engine is on."""
+        if self._engine is None:
+            return None
+        row = self._ci_store.ci_status(request_id)
+        return row.status if row is not None else None
 
     def coordinate_messages(
         self,
@@ -819,6 +1020,7 @@ class LiveSession:
         if self._automation_allows():
             self._detect_manual_replies()
             self._escalate_expired_followups()
+            self._analyse_conversations()
             self._search_rates_for_validated()
         self._refresh_worker_status()
         self.last_poll_at = self._clock.now()
@@ -1205,7 +1407,7 @@ class LiveSession:
         if not who:
             raise LiveSequenceError("A request can only be closed by a named person.")
         request = self._awaiting_clarification(request_id)
-        self._claim_draft(request)
+        self._claim_draft(request, sends=False)
         self._router.close_clarification(request.request_id, by=who, note=note)
 
         stored = self._working.get_request(request.request_id)
@@ -1708,6 +1910,19 @@ class LiveSession:
                 ):
                     raise LiveSequenceError("Invalid reviewed follow-up ownership")
                 aliases[rid] = target.request_id
+        if self._conversation_mode != "off":
+            # §11.7: links recorded by conversation decisions, validated; a
+            # missing, foreign or cyclic link stops the start, as above.
+            from translog_quote.domain.conversation.integrity import (
+                LinkIntegrityError,
+                rebuild_links,
+            )
+
+            stored = {r.request_id: r for r in self._durable.all_requests()}
+            try:
+                aliases.update(rebuild_links(self._ci_store.ci_all_status(), stored))
+            except LinkIntegrityError as exc:
+                raise LiveSequenceError(f"Conversation link invalid: {exc}") from exc
         self._router.followup_aliases = aliases
         self._router.non_quotation_ids = {
             rid for rid, decision in reviews.items() if decision.kind == "non_quotation"
@@ -2261,6 +2476,17 @@ class LiveSession:
         connections and no `close`, and the ports they satisfy describe the
         workflow rather than a lifecycle.
         """
+        if self._engine is not None and self._fence is not None and self._fence.state == "clean":
+            # §13.7 rule 4: what this release leaves behind. Never written over
+            # an unlifted fence or an unacknowledged older change.
+            from translog_quote.pipeline.conversation.fence import write_checkpoint
+
+            try:
+                write_checkpoint(
+                    self._durable, by="system", audit_len=len(self.audit.events), clock=self._clock
+                )
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                _log.warning("Could not record the conversation checkpoint on stop.")
         for collaborator in (self._source, self._sink, self._extractor):
             closer = getattr(collaborator, "close", None)
             if callable(closer):
@@ -2795,6 +3021,8 @@ class LiveSession:
             request.rate_failure = str(exc)
             _log.warning("Rate search failed for %s: %s", request.request_id, exc)
             return
+        if self._late_rate_result(request, None):
+            return
         self._apply_rate_outcome(request, outcome)
 
     def _advance_browser_rate_search(self, request: LiveRequest) -> None:
@@ -2874,6 +3102,8 @@ class LiveSession:
             # here, once per job: a restart that re-applies the same cached job
             # result finds them already in the (durable) audit and adds nothing.
             self._emit_search_completed(request.request_id, outcome, job_id=job_id)
+            if self._late_rate_result(request, job_id):
+                return
             self._apply_rate_outcome(request, outcome)
             self._emit_rate_selected(request, job_id=job_id)
         elif status.state is JobState.FAILED:
@@ -2922,6 +3152,36 @@ class LiveSession:
             # is now QUEUED again) reads as pending, not failed — a request must
             # never keep a stale failure for a job that is back on the queue.
             request.rate_failure = None
+
+    def _late_rate_result(self, request: LiveRequest, job_id: str | None) -> bool:
+        """§11.9: a result for a request whose committed state has left
+        VALIDATED (a person or a later decision settled it while the search
+        ran) is recorded and never applied. The search events above are the
+        record; the committed state is mirrored and the job is forgotten.
+
+        The business status is read only while the conversation engine is
+        on; with it ``off`` there is none and no ci:* key is read.
+        """
+        stored = self._working.get_request(request.request_id)
+        if stored is None:
+            return False
+        # A stored pre-send state (an older store) was rewound to VALIDATED in
+        # memory on restore and its card is being rebuilt: not late.
+        committed = (
+            RequestState.VALIDATED if stored.state in self._REDERIVE_STATES else stored.state
+        )
+        if rate_result_applies(committed, self._business_status(request.request_id)):
+            return False
+        _log.warning(
+            "Late rate result for %s (job %s) not applied: request is %s",
+            request.request_id,
+            job_id,
+            stored.state.value,
+        )
+        request.state = stored.state
+        request.rate_job_id = None
+        request.rate_failure = None
+        return True
 
     def _apply_rate_outcome(self, request: LiveRequest, outcome: RateSearchOutcome) -> None:
         """Record a finished rate outcome and build the approval packet if any.
@@ -3744,7 +4004,7 @@ class LiveSession:
             self._demonstration.include(request_id)
         self._drafts_to_save.discard(request_id)
 
-    def _claim_draft(self, request: LiveRequest) -> None:
+    def _claim_draft(self, request: LiveRequest, *, sends: bool = True) -> None:
         self._flush_intake_writes()
         request_id = request.request_id
         if request_id in self._drafts_to_save:
@@ -3753,7 +4013,16 @@ class LiveSession:
             raise LiveSequenceError("Check Gmail Sent before retrying this clarification.")
         # Mark the attempt before contacting Gmail. An exception from the claim
         # can mean Redis accepted it but its response was lost.
-        request.clarification_delivery_uncertain = True
+        business = self._business_status(request_id) if sends else None
+        if business is not None and business in CLOSED_STATUSES:
+            # §13.7: a business-closed request's draft is never sent. A
+            # person reverses or overrides the status first. Closing the
+            # draft (nothing sent) agrees with the closed status and stays open.
+            request.clarification_delivery_uncertain = False
+            raise LiveSequenceError(
+                "This conversation is closed by a recorded decision. Reverse or "
+                "override it before acting on the draft."
+            )
         if not self._durable.claim_draft(self._draft_snapshots[request_id]):
             raise LiveSequenceError(
                 "This clarification was already acted on or changed. Refresh the request."

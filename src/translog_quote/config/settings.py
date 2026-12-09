@@ -780,6 +780,17 @@ class ConversationSettings(BaseModel):
     there is no baseline yet to set it from (plan §14.4). Unused while off."""
     max_messages: int = Field(default=12, ge=1)
     max_chars: int = Field(default=12_000, ge=1_000)
+    max_analyses_per_poll: int = Field(default=4, ge=0)
+    """Conversations analysed per account per poll (§14.1). Unused while off."""
+    sent_budget: int = Field(default=3, ge=0)
+    """Sent-side messages fetched per analysis (§14.2). Unused while off."""
+    analyzer_get_budget: int = Field(default=10, ge=0)
+    """Gmail GETs the engine may spend per poll (§14.2), so it never starves
+    intake. One analysis costs at most ``4 + sent_budget`` (a probe, then a
+    full read); an analysis starts only if that worst case still fits, and
+    actual spend is counted. Unused while off."""
+    sent_check_interval_minutes: int = Field(default=10, ge=1)
+    """Minimum gap between Sent-side checks of one open enquiry (§14.2)."""
 
 
 class Settings(BaseSettings):

@@ -37,6 +37,15 @@ RULE_MODULES = (
     "translog_quote.pipeline.inbound",
     "translog_quote.pipeline.clarification_loop",
     "translog_quote.adapters.email.gmail",
+    # M3: the outcome engine (scored in the engine_candidate variant only).
+    "translog_quote.domain.conversation.outcome",
+    "translog_quote.domain.conversation.matrix",
+    "translog_quote.domain.conversation.lexical",
+    "translog_quote.domain.conversation.relevance",
+    "translog_quote.domain.conversation.status",
+    "translog_quote.domain.conversation.decision",
+    "translog_quote.pipeline.conversation.reconstructor",
+    "translog_quote.pipeline.conversation.analyzer",
 )
 
 _TITLES = {
@@ -51,6 +60,10 @@ _TITLES = {
     "completion_precision": "Automatic completion: precision",
     "reopening": "Reopening: closed enquiry visible again",
     "abstention_recall": "Abstention: review where review is correct",
+    "business_status": "Outcome engine: business status (non-abstained)",
+    "outstanding_owner": "Outcome engine: outstanding-action owner (non-abstained)",
+    "outcome_abstention_recall": "Outcome engine: review where review is correct",
+    "completion_suggested_precision": "Outcome engine: suggested completion precision",
 }
 
 
@@ -137,6 +150,9 @@ def _variant(agg: Aggregate) -> dict[str, Any]:
         "unsafe_suggestions": agg.unsafe_suggestions,
         "handled_but_still_waiting": agg.waiting_after_handled,
         "unnecessary_abstentions": agg.unnecessary_abstentions,
+        "outcome_engine": agg.engine,
+        "engine_abstentions": agg.engine_abstentions,
+        "terminal_outcomes_held_for_review": agg.held_candidates,
     }
 
 
@@ -182,7 +198,14 @@ def render_markdown(report: dict[str, Any]) -> str:
             ("Unsafe suggestions", "unsafe_suggestions"),
             ("Handled but still waiting on the desk", "handled_but_still_waiting"),
             ("Unnecessary abstentions", "unnecessary_abstentions"),
+            ("Outcome engine: abstentions (NEEDS_REVIEW)", "engine_abstentions"),
+            (
+                "Outcome engine: terminal outcomes held for review",
+                "terminal_outcomes_held_for_review",
+            ),
         ):
+            if key.startswith(("engine_", "terminal_")) and not variant["outcome_engine"]:
+                continue
             lines += ["", f"### {title}", ""]
             lines += [f"- {item}" for item in variant[key]] or ["- none"]
         for kind, heading in (

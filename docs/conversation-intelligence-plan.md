@@ -2263,6 +2263,107 @@ trivially safe.
 | Regression tests | Existing: `test_backlog_reconciliation.py`, `test_employee_response_review.py` (legacy notes still written), `test_close_clarification.py`, `test_delivery_intents.py`, `test_active_exit_paths.py`, `test_clarification_send_failure.py`, `test_account_state.py`, `test_historical_viewer.py`, `test_automation_pause.py`. New: `test_decision_commit.py` (idempotency: the same decision twice gives one row; a stale revision is refused; WatchError re-queues; pause blocks; every gate in §10.4 blocks); `test_transition_matrix.py` (every cell of §10.2 × §10.3, generated from the data tables, including **every** forbidden cell); `test_rvis.py` (a customer message after close always surfaces); `test_compat_rollback.py` (a Redis fixture written by the new code loads into vendored c10d3b2 models, and `RedisHistoryReader` reports no problems); `test_purge_ci_keys.py`; `test_late_rate_result.py`; a test that restart rebuilds aliases and status from Redis with zero model calls |
 | Acceptance | All matrix tests pass. The rollback-load test passes. A4 and A5 measured on the test set (shadow-only, no production). A6 ≥ the baseline. AGENTS.md storage-class checks recorded: compatibility, integrity (fsck-like validation of `ci:*` against requests), and safety (pause, maintenance). |
 
+#### M3 as implemented (2026-12-09, branch `m3/conversation-outcome-engine`, not deployed)
+
+**Scope shipped:** the outcome engine, its decision ledger, the human
+actions, the rollback fence and the gated desk wiring. `ConversationSettings.mode`
+is still `Literal["off"]`, so no production setting can turn the engine on.
+With mode `off`, the desk builds no analyzer and issues no `ci:*` command, and
+no conversation model is called. Tests prove this on the Redis command log. No
+persisted request, thread, draft or audit model gained or lost a field.
+Customer sending stays disabled.
+
+**What was built:**
+- **Domain** (`domain/conversation/`):
+  - `status.py`: `BusinessStatus`, `ConversationStatus` (frozen, every field defaulted, `schema_version`; a future version loads as `None`, S-5), the §10.1 legacy derivation.
+  - `lexical.py`: deterministic readings (`m3-lexicon-1`), role-gated, with V5 polarity and conditional detection. Lexical readings are **E3-text**: they rank with E1 and never act alone.
+  - `relevance.py`: R1–R8.
+  - `matrix.py`: the §10.2 matrix and §10.3 effect table as data, and the §10.4 gates.
+  - `outcome.py`: events (§9.2), the rules (§9.3), the §9.4 evidence policy, outstanding action (§9.5), degraded evidence (§9.7).
+  - `decision.py`: `DecisionRecord` (§11.3), revisions, deterministic decision ids, the mode table.
+  - `reconstruction.py`: the conversation and mailbox DTOs.
+- **Ports:** `ConversationStorePort`, `ConversationSource`.
+- **Adapters:**
+  - Gmail `conversation_messages`: the anchor thread plus one bounded Sent search (`in:sent {to:X cc:X} after:N`, `maxResults` = budget). Overflow, a next page or a 404 marks the history truncated.
+  - Stores: `ci_*` reads and `commit_decision` on memory, JSON file (`conversation-intelligence.json`, written lazily, included in `reset-state`) and Redis (WATCH on requests, threads, drafts, claims, delivery intents, legacy reviews, every `ci:*` hash and the audit list; one MULTI/EXEC; `WatchError` gives `stale`).
+- **Pipeline** (`pipeline/conversation/`): `ConversationReconstructor`, `ConversationAnalyzer` (off / shadow / suggest / auto), `ConversationActions` (confirm, override with pin, reverse with a `~r<n>` successor).
+
+**Deviations from the table above, and why:**
+- **A NO_QUOTE matrix column** was added for employee "unable to quote" replies (CLOSED_WITHOUT_QUOTATION at SA from NEW, OPEN, AWAITING_CUSTOMER; review from QUOTED and ACCEPTED). §10.2 had no column for it.
+- **§9.4 is applied strictly.** ACCEPTED, DECLINED, CANCELLED and an employee no-quote need E2 even to be *suggested*. Without a model they become NEEDS_REVIEW with the candidate status recorded.
+- **Conflicting quotes abstain.** §9.7 says QUOTED with a flag. M3 proposes NEEDS_REVIEW with no current quotation, because the evidence contradicts itself. This matches the ADV-008 label.
+- **The analysis key excludes the status version**, so committing a decision does not by itself trigger another analysis. The decision's input revision still includes it (§11.2).
+- **Restart key in shadow and suggest modes.** A suggestion writes a bookkeeping `ci:status` row (status unchanged, `analysed_revision` and `version` move). Shadow never writes `ci:status`, so its key lives in the shadow record and `restore()` also reads `ci:shadow` in shadow mode only.
+- **An event cursor, `ConversationStatus.analysed_through`** (new, defaulted). Once a row exists, only messages after it are applied to the stored status. Without it, re-analysis after a decision (which a workflow effect always triggers) replayed the customer's own acceptance as a reply after the close. A decision advances it to the newest message analysed; a suggestion does not (its events are not applied yet); a person's override or reverse advances it to the decision time. A legacy-closed request with no row still uses its `settled_at`.
+- **Outcome rules live in `outcome.py`**, not `rules.py`, which keeps the M2-B intent rules and their hash unchanged.
+- **Not persisted:** `ci:messages`, `ci:observations`. The reconstruction is recomputed; the decision record keeps the evidence spans.
+- **Commit-time stale detection** covers the request, thread, draft and status row. A Gmail-side edit after analysis changes the next analysis key but is not re-read inside the transaction.
+- **The delivery gate** checks the quotation and no-rates intents and the clarification claim. Manual and review intents are keyed by payload digest and are not enumerated.
+- **Cross-mailbox recognition** always goes to review: there is no Q8 alias registry yet.
+- **`quoted_employee_without_sent`** is not detected.
+- **Local stores** keep the engine's audit entries in the ledger file, not the desk's audit log.
+
+**Desk wiring, behind the mode.** Every production-path change sits behind `conversation.mode != "off"`, which current settings cannot select. Tests reach those branches by injection. With mode `off`, a poll, an approve, a close and a finished rate search issue **zero** `ci:*` commands. `test_conversation_live.py` checks this on the Redis command log.
+- **§11.7 restart.** The analyzer rebuilds its analysed keys and status rows from one `HGETALL ci:status`, plus `ci:shadow` in shadow mode. `_restore_reconciliations` merges the validated `ci:status` links into the router aliases, and a missing, foreign-account, self or cyclic link stops the start. Successors need no alias: the router derives them from stored request ids, so a reversal successor survives a restart.
+- **§11.8 approve and close.**
+  - An automatic RESOLVED and an Approve or Close cannot both succeed, on every store, in both orders. The commit removes the draft, so the claim fails afterwards. A claim made first blocks the commit, which also WATCHes the claim and draft hashes. The race tests cover memory, JSON, the WATCH fake and real Redis.
+  - A status-only close (an override to DECLINED, say) is enforced at the claim: with the engine on, `_claim_draft` refuses a draft whose business status is closed. This is a read-then-claim under the desk's single lock, which the poller and every desk action share, rather than a `ci:status` read inside the claim script. That keeps the script, and its cost while off, unchanged.
+- **§11.9 late results.** A rate result for a request whose committed state left VALIDATED is recorded (the RATES_* events) and never applied. With the engine on, the same holds for a closed business status (`rate_result_applies`).
+- **§13.7 fence.** `pipeline/conversation/fence.py` covers record, assess, lift and acknowledge, and the `G-FENCE` gate blocks automatic decisions only. The operator command `python -m translog_quote.interface.conversation_fence` is dry-run by default and needs `--write`, a named `--by` and, to lift, a `--note`. A clean stop with the engine on writes a checkpoint for older-writer detection, never over a fence. The procedure is in `docs/railway-deployment.md`.
+- **Integrity.** `domain/conversation/integrity.py` (`check_ci_integrity`) checks every status row against its request, its last decision and its links. It also checks decisions against requests and archives, and counts future-schema rows. It runs when a fence is lifted, and the operator command's `status` reports it.
+- **§14 work selection and cost.**
+  - Candidates are those with a new committed message, an open enquiry whose Sent check is due (`sent_check_interval_minutes`, default 10), or a missing analysed revision. Owner us comes first.
+  - Analyses per poll are capped by `max_analyses_per_poll` and by a Gmail sub-budget (`analyzer_get_budget`, default 10 calls). Spend is counted as an upper bound: 2 per probe and `2 + sent_budget` per full read. An analysis starts only if its worst case, `4 + sent_budget`, still fits. An idle poll costs no Gmail call and no Redis command.
+  - The model is called only when the deterministic pass holds a terminal outcome for review (the §14.4 prefilter), through the M2-B observer behind an in-memory cache. `max_model_calls_per_account_per_day` returns DEFER when spent.
+
+- **§14.2 probe and change feed.**
+  - Before a full read, the analyzer probes: `threads.get?format=minimal` gives the anchor thread's `historyId`, and the same Sent search lists ids only. That is two calls and no bodies. If neither changed, nothing is read in full.
+  - The probe state is per process, so after a restart the first check of each conversation reads in full.
+  - The change feed (`users.history.list`, `pipeline/conversation/change_feed.py`) is built and tested offline. Its cursor lives in `ci:meta`, and fence writes keep it. A 404 or the page bound drops the cursor and falls back to the per-thread check.
+  - **Nothing calls the change feed yet. M4 measures it and decides (§14.2).**
+- **§13.2 and §14.3 caches.**
+  - `ci:messages` holds role, direction, Gmail ids, time, a content digest and attachment metadata per message, never a body. It is written once per message: one HMGET and one HSET per full analysis.
+  - `ci:observations` holds each validated model observation keyed by view and model. It is read before the budget and before any call, so a restart or a second mode asks the model at most once per view.
+  - §14.5 retention runs at startup and keeps each request's latest entry plus 30 days.
+- **G14 restart.** The status row records the thread length it analysed. A restarted desk does not re-read a conversation whose thread is unchanged, or one that has no row. It waits for new mail or its Sent-check interval. A thread that grew is read on the first poll.
+
+**Not in M3:**
+- **M4:** HTTP endpoints, the desk display of suggestions and the decision timeline, the Sent-check lag on the maintenance dashboard (§14.2; dashboard work), the alias and identity registry, historical replay, and the change-feed decision.
+- **M1-B:** real-data measurement (A4–A6 on real mail).
+
+**Tests:**
+- `test_conversation_outcome.py`: legacy derivation; employee quotes in and across threads; forged senders; revisions and conflicts; acceptance with and without model evidence; conditional, negated, superseded, other-lane and unauthorised acceptances; decline, cancel, revision, employee and desk no-rates; reopening; pinning; determinism.
+- `test_conversation_matrix.py`: every row and column; no visibility cell closes; every workflow effect is an existing `TRANSITIONS` edge for every state × status; approvals never move; the mode table; every §10.4 gate blocks an automatic decision.
+- `test_conversation_commit.py`: the same contract on memory, JSON, a WATCH-capable Redis fake and a disposable real `redis-server` (skipped where absent; CI installs it): idempotency, stale revision, stale version, shadow isolation, legal and illegal edges, the archive pre-image, both delivery intents, a concurrent Redis write (`WatchError`), a wrong key type, no `ci:*` read until asked, JSON restart.
+- `test_conversation_rollback.py`: the persisted model field sets and audit event types are pinned to 2bbbe4f; an automatic RESOLVED, a reversal and its `r1~r1` successor written by the new code load through `RedisStore` and the strict `RedisHistoryReader` with no problems; old code issues no `ci:*` command.
+- `test_conversation_engine.py`: reconstruction (cross-thread, Gmail-authenticated and spoofed inbound employees, unauthenticated company address, foreign and unlinked messages, no anchor, truncation); mode off touches nothing; production settings allow only `off`; restart with zero model calls; suggest then confirm; model failure; the prefilter and DEFER; override, reverse and successor; no replay of a decision's own evidence; the offline transport's single query shape.
+- `test_conversation_live.py`: with mode off, zero `ci:*` commands through poll, approve, close and a finished rate search. With the mode forced on: a dangling link stops the start, a closed business status blocks Approve and Close, a late result with a closed status, and work selection (idle, new message, due check) with its budgets.
+- `test_conversation_fence.py`: no checkpoint; clean; fenced; a lift that re-derives as the named person and refuses an earlier suggestion; an unfenced older writer; the G-FENCE gate; every integrity finding; the link rebuild; the operator command's dry run and its refusals.
+- `test_live_browser_bridge.py` (§11.9): a result for a request settled while the job ran is recorded, not applied. A mutation check confirmed the test fails without the guard.
+- `test_conversation_commit.py` (§11.8): an automatic close and an Approve/Close claim cannot both succeed, in either order, nor when the claim lands inside the Redis transaction.
+
+**Evaluation (harness 1.3.0, scoring 1.3.0, frozen dataset `0bf4c14e…` unchanged):**
+- The production variants (`rate_search_active`, `automation_paused`; engine off) are identical to the M2-B record.
+- A third variant, `engine_candidate`, runs the engine in shadow with deterministic readings only (no model):
+  - employee quote recognition 5/5 and precision 5/5, scored on the *current* quotation;
+  - business status 19/19 and owner 19/19 on non-abstained enquiries;
+  - 7 abstentions (ADV-005 conditional, ADV-008 conflicting quotes, REG-001 lexical-only acceptance held, and REG-002, REG-003, REG-010, REG-011 already under review);
+  - no unsafe suggestion and no automatic decision.
+- REG-012 (G18) passes in `engine_candidate` and stays a strict xfail in production variants, where the engine is off.
+- These are synthetic regression results, not estimates (§18.3). A4, A5 and A6 on real data need M1-B.
+
+**Acceptance status (M3 row), line by line:**
+- **All matrix tests pass:** met.
+- **The rollback-load test passes:** met (`test_conversation_rollback.py`). It is checked against the 2bbbe4f model fingerprints, the production baseline, rather than vendored c10d3b2 models.
+- **A4 and A5 on the test set:** synthetic only (above). Real data needs M1-B.
+- **A6 ≥ the baseline:** met on the synthetic set (thread association 7/7 in every variant).
+- **Storage-class checks:**
+  - compatibility: met (rollback test; S-5 future-schema rows load as absent);
+  - integrity: met (`check_ci_integrity`, run over the ledger the real engine and actions wrote, in memory and in Redis; zero problems);
+  - safety: met (pause, maintenance, delivery, rate-job, conflict, history and fence gates block every automatic effect, read from their sources of truth in the desk wiring).
+- **The Changes row:** done. The change feed is prototyped, as §14.2 requires of M3; deciding it is M4.
+- **A4–A6 on real mail:** open until M1-B. The plan makes M1-B a precondition of activation (M5), not of merging M3.
+
 ### M4: Dashboard integration and historical replay
 
 | Item | Content |

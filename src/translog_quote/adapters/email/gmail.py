@@ -49,8 +49,19 @@ from translog_quote.adapters.extraction.transport import (
     _parse_retry_after,
 )
 from translog_quote.domain.conversation import HeaderChainCorrelation
+from translog_quote.domain.conversation.reconstruction import (
+    ConversationProbe,
+    HistoryChanges,
+    MailboxConversation,
+    MailboxMessage,
+)
 from translog_quote.domain.email import RawEmail
-from translog_quote.domain.email.facts import NO_FACTS, AttachmentInfo, InboundFacts
+from translog_quote.domain.email.facts import (
+    NO_FACTS,
+    AttachmentInfo,
+    InboundFacts,
+    safe_filename,
+)
 from translog_quote.domain.email.model import validate_email_address
 from translog_quote.errors import (
     ContractViolation,
@@ -1109,6 +1120,182 @@ class GmailEmailSource:
         if unverified_quote and not (note and blocks_automatic_delivery((note,))):
             return unverified_colleague_note()
         return note
+
+    def conversation_messages(
+        self, thread_id: str, *, anchor: str, client: str, budget: int
+    ) -> MailboxConversation:
+        """Read-only facts for the outcome engine (plan §7.2, M3).
+
+        The anchor's thread at ``format=full``, then **our own Sent messages to
+        the customer after the anchor in other threads** (one bounded
+        ``messages.list``, at most ``budget`` further GETs), so a quotation sent
+        under a new subject is still seen (G18). Nothing here decides which
+        message belongs to the enquiry: the pipeline applies header correlation.
+        A budget-limited, paged-out or missing read sets ``truncated``.
+        """
+        if not _GMAIL_ID.fullmatch(thread_id):
+            return MailboxConversation(truncated=True)
+        try:
+            data = self._transport.get_json(f"threads/{thread_id}", {"format": "full"})
+        except _NotFound:
+            return MailboxConversation(anchor_thread=thread_id, truncated=True)
+        raw = [m for m in data.get("messages", []) if isinstance(m, dict)]
+        truncated = False
+        seen = {str(m.get("id", "")) for m in raw}
+        anchor_ms = next(
+            (
+                int(m["internalDate"])
+                for m in raw
+                if str(m.get("internalDate", "")).isdecimal()
+                and _header_map(m.get("payload", {})).get("message-id") == anchor
+            ),
+            None,
+        )
+        address = client.strip().casefold()
+        sent_after: int | None = None
+        listed_ids: tuple[str, ...] = ()
+        if anchor_ms is not None and validate_email_address(address) and budget > 0:
+            sent_after = anchor_ms // 1000 - 1
+            query = f"in:sent {{to:{address} cc:{address}}} after:{sent_after}"
+            try:
+                listed = self._transport.get_json(
+                    "messages", {"q": query, "maxResults": str(budget)}
+                )
+            except _NotFound:
+                listed = {}
+                truncated = True
+            ids = [
+                ref
+                for entry in listed.get("messages", [])
+                if (ref := _ref_id(entry)) and _GMAIL_ID.fullmatch(ref) and ref not in seen
+            ]
+            listed_ids = tuple(
+                ref
+                for entry in listed.get("messages", [])
+                if (ref := _ref_id(entry)) and _GMAIL_ID.fullmatch(ref)
+            )
+            if listed.get("nextPageToken"):
+                truncated = True
+            for ref in ids[:budget]:
+                try:
+                    raw.append(self._transport.get_json(f"messages/{ref}", {"format": "full"}))
+                except _NotFound:
+                    truncated = True
+            if len(ids) > budget:
+                truncated = True
+        messages = tuple(message for m in raw if (message := self._mailbox_message(m)) is not None)
+        return MailboxConversation(
+            messages=tuple(sorted(messages, key=lambda m: (m.sent_at is None, m.sent_at))),
+            anchor_thread=thread_id,
+            truncated=truncated,
+            history_id=str(data.get("historyId", "")),
+            sent_after=sent_after,
+            sent_ids=listed_ids,
+        )
+
+    def conversation_probe(
+        self, thread_id: str, *, client: str, after: int, budget: int
+    ) -> ConversationProbe:
+        """Has the conversation moved since the last full read (§14.2)? One
+        ``threads.get?format=minimal`` for the anchor thread's ``historyId``
+        and the same Sent search as :meth:`conversation_messages`, ids only.
+        Anything unexpected is reported as truncated, which forces a full read."""
+        address = client.strip().casefold()
+        if not _GMAIL_ID.fullmatch(thread_id) or not validate_email_address(address):
+            return ConversationProbe(truncated=True)
+        try:
+            data = self._transport.get_json(f"threads/{thread_id}", {"format": "minimal"})
+            listed = self._transport.get_json(
+                "messages",
+                {
+                    "q": f"in:sent {{to:{address} cc:{address}}} after:{after}",
+                    "maxResults": str(budget),
+                },
+            )
+        except _NotFound:
+            return ConversationProbe(truncated=True)
+        ids = tuple(
+            ref
+            for entry in listed.get("messages", [])
+            if (ref := _ref_id(entry)) and _GMAIL_ID.fullmatch(ref)
+        )
+        return ConversationProbe(
+            history_id=str(data.get("historyId", "")),
+            sent_ids=ids,
+            truncated=bool(listed.get("nextPageToken")) or not data.get("historyId"),
+        )
+
+    def history_changes(
+        self, start_history_id: str, *, max_pages: int = 3
+    ) -> HistoryChanges | None:
+        """Prototype change feed (§14.2, decided in M4): messages added since
+        ``start_history_id`` across the mailbox, from ``users.history.list``.
+        ``None`` when Gmail no longer holds that history (404): the caller
+        falls back to the bounded per-thread check. Read-only."""
+        if not start_history_id.isdecimal():
+            return None
+        added: list[str] = []
+        latest = start_history_id
+        token = ""
+        for _ in range(max_pages):
+            params = {"startHistoryId": start_history_id, "historyTypes": "messageAdded"}
+            if token:
+                params["pageToken"] = token
+            try:
+                page = self._transport.get_json("history", params)
+            except _NotFound:
+                return None
+            for entry in page.get("history", []):
+                for item in entry.get("messagesAdded", []) if isinstance(entry, dict) else []:
+                    ref = _ref_id(item.get("message") if isinstance(item, dict) else None)
+                    if ref and _GMAIL_ID.fullmatch(ref) and ref not in added:
+                        added.append(ref)
+            latest = str(page.get("historyId", latest))
+            token = str(page.get("nextPageToken", ""))
+            if not token:
+                return HistoryChanges(history_id=latest, added=tuple(added))
+        return HistoryChanges(history_id=latest, added=tuple(added), truncated=True)
+
+    def _mailbox_message(self, msg: dict[str, Any]) -> MailboxMessage | None:
+        stamp = msg.get("internalDate", "")
+        payload = msg.get("payload")
+        if not isinstance(stamp, str) or not stamp.isdecimal() or not isinstance(payload, dict):
+            return None
+        try:
+            headers = _header_map(payload)
+        except ContractViolation:
+            return None
+        try:
+            body, unreadable = _extract_body_text(payload), False
+        except ContractViolation:
+            body, unreadable = "", True
+        names: list[str] = []
+        kinds: list[str] = []
+        for part in _attachment_parts(payload):
+            filename = part.get("filename")
+            names.append(safe_filename(filename if isinstance(filename, str) else ""))
+            kinds.append(str(part.get("mimeType", "")).lower()[:80])
+        labels = msg.get("labelIds")
+        gmail_id = str(msg.get("id", ""))
+        return MailboxMessage(
+            message_id=headers.get("message-id", ""),
+            gmail_id=gmail_id,
+            provider_thread=str(msg.get("threadId", "")),
+            labels=tuple(str(x) for x in labels) if isinstance(labels, list) else (),
+            sender=parseaddr(headers.get("from", ""))[1].casefold(),
+            to=tuple(a.casefold() for _, a in getaddresses([headers.get("to", "")]) if a),
+            cc=tuple(a.casefold() for _, a in getaddresses([headers.get("cc", "")]) if a),
+            sent_at=datetime.fromtimestamp(int(stamp) / 1000, tz=UTC),
+            in_reply_to=headers.get("in-reply-to") or None,
+            references=tuple(headers.get("references", "").split()),
+            authentication_results=headers.get("authentication-results", ""),
+            desk_header="x-translog-request-id" in headers,
+            in_sent_ledger=self._sent_by_us(gmail_id),
+            body_text=body,
+            body_unreadable=unreadable,
+            attachment_names=tuple(names),
+            attachment_kinds=tuple(kinds),
+        )
 
     def _verified_employee_inbox(
         self, sender: str, headers: dict[str, str], labels: list[str]

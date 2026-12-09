@@ -8,10 +8,11 @@ sent.
 """
 
 from translog_quote.adapters.store.json_file import (
+    CI_FILE,
     REQUESTS_FILE,
     THREADS_FILE,
     JsonFileStore,
 )
 from translog_quote.adapters.store.memory import InMemoryStore
 
-__all__ = ["REQUESTS_FILE", "THREADS_FILE", "InMemoryStore", "JsonFileStore"]
+__all__ = ["CI_FILE", "REQUESTS_FILE", "THREADS_FILE", "InMemoryStore", "JsonFileStore"]

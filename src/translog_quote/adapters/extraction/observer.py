@@ -152,6 +152,7 @@ class CachingObserver:
         self._inner = inner
         self._cache: MutableMapping[str, ObservationSet] = {} if cache is None else cache
         self.hits = 0
+        self.model_id = str(getattr(inner, "model_id", ""))
 
     def observe_conversation(self, view: ConversationView) -> ObservationSet:
         key = observation_cache_key(view, str(getattr(self._inner, "model_id", "")))
