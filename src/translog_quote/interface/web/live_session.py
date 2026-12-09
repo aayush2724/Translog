@@ -976,9 +976,16 @@ class LiveSession:
 
     @property
     def _held_ledger_available(self) -> bool:
-        return self.operations_mode and callable(
-            getattr(self._demonstration, "record_held_replies", None)
+        return (
+            self.operations_mode
+            and callable(getattr(self._demonstration, "record_held_replies", None))
+            and getattr(self._demonstration, "held_ledger_usable", True)
         )
+
+    @property
+    def held_ledger_degraded(self) -> bool:
+        """The ledger exists in this build but this mailbox's Redis user may not use it."""
+        return self.operations_mode and not getattr(self._demonstration, "held_ledger_usable", True)
 
     def _restore_held_replies(self) -> None:
         records = getattr(self._demonstration, "held_replies", None)
@@ -2689,7 +2696,7 @@ class LiveSession:
         pinned = self._oldest_pinned_at
         if pinned is not None and self._clock.now() - pinned > self._PIN_ALERT_AFTER:
             return "limited_progress"
-        if self.unresolved_held_replies:
+        if self.unresolved_held_replies or self.held_ledger_degraded:
             return "limited_progress"
         return "healthy"
 

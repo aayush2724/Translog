@@ -11,27 +11,28 @@ no existing key is rewritten. A release without the hotfix never reads or writes
 
 ## Redis ACL requirements (documentation only; do not change production ACLs)
 
-The web user already needs, for the other store keys: `GET`, `SET`, `HGETALL`, `HSET`,
-`HDEL`, `HLEN`, `EXISTS`, `PIPELINE`-style batching (no `MULTI` needed: the ledger uses
-a non-transactional pipeline). The ledger adds **no new command**, only a new key:
+The new key needs `HGETALL` (one read at startup), `HSET` and `HDEL` (changed records only,
+sent as one non-transactional pipeline). No new command is introduced.
 
-| Command | Key | Used for |
-|---|---|---|
-| `HGETALL` | `translog:store:*:held-replies` | one read at startup |
-| `HSET` | same | add or change a record |
-| `HDEL` | same | remove a released record |
+**Read-only finding, 2026-12-10, against the real mailbox namespaces** (`<slot>-<hash>`):
+the Redis user can `EXISTS`/`HGETALL` the `held-replies` key in 2 of the 3 namespaces that
+hold data, and is **refused (NOPERM) in the third** (63 requests), although its `requests`
+and `watermark` keys are readable. So the grant is per key in at least one namespace, and
+a new key is not covered. Bare slot letters and unconfigured namespaces are refused
+entirely and are irrelevant. `ACL WHOAMI`/`ACL GETUSER` are refused, so the rules themselves
+cannot be read; the owner can read them in the Upstash console.
 
-Confirmed read-only on production on 2026-12-09: `EXISTS` on the new key returns 0 with no
-permission error, and `HGETALL`/`HSET`/`HDEL` already work on sibling store keys, so a
-key-pattern ACL of `~translog:store:*` covers the new key. Still **unverified**: a write to
-the new key (no production writes were authorised). `HKEYS`, `TYPE` and `SCAN` are denied
-and are not used.
+What the hotfix does about it (tested): a mailbox refused the key **still starts**, runs on
+the previous pinning behaviour, and reports `limited_progress`
+(`held_ledger_degraded`), never `polling_failed`. Nothing is lost, but that mailbox gets no
+benefit of the fix until its ACL is extended by the owner to
+`~translog:store:<namespace>:held-replies` with `+hgetall +hset +hdel`.
 
-Authorised compatibility check, to run once before deploying, by someone allowed to write:
-`redis-cli ... HSET translog:store:<throwaway-slot>:held-replies probe '{}'` then `HDEL`
-the same field, using a slot that holds no data. If `HSET` is refused, stop: with the
-ledger unwritable the hotfix fails closed (the checkpoint stays pinned and health shows
-`polling_failed`), so it degrades to the old behaviour rather than losing mail.
+A write probe on a throwaway key under a namespace-wide pattern was authorised but could not
+run: a key in an invented namespace is outside the grant (refused, nothing written), and the
+only keys known to be inside the grant are the real ledger keys, which must not be touched.
+Safe probe once the owner confirms the pattern: `HSET`/`HGETALL`/`HDEL` of a field on a key
+that matches it and is not a real ledger key, then confirm `EXISTS` is 0.
 
 ## Crash safety
 
@@ -64,12 +65,13 @@ in the ledger) but the older release will not show them until the hotfix runs ag
 1. PR #28 merged into its baseline only after CI passes on the exact SHA; confirm the SHA.
 2. Run the compatibility check above and `remote_inventory.py` to record the starting counts.
 3. Deploy `translog-web` only (the worker is unchanged). Auto-deploy remains disabled.
-4. Watch: `/health`; per-mailbox `health` on the desk; inventory `held_replies.records`.
+4. Before step 3 pause automation (`run_remote.sh pause`) and resume after the smoke check, as for 2bbbe4f.
+5. Watch: `/health`; per-mailbox `health` on the desk; inventory `held_replies.records`.
    Expect about 45 minutes of "Catching up" on mailbox g after the first restart, while
    the old pinned window is replayed once; new mail is read in each poll from the reserved
    slice. Mailboxes whose grant is revoked show `auth_required` and are not retried more
    than every 10 minutes (doubling to 2 hours).
-5. Rollback: follow the previous section, then redeploy `2bbbe4f` to `translog-web`.
+6. Rollback: follow the previous section, then redeploy `2bbbe4f` to `translog-web`.
 
 ## Mailbox consent (human actions)
 

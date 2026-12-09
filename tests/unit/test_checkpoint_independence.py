@@ -601,3 +601,78 @@ def test_a_corrupt_ledger_record_fails_closed_rather_than_loading_as_empty() -> 
     client.hset("translog:store:acct:held-replies", "x", "{not json")
     with pytest.raises(ContractViolation, match="held reply"):
         RedisDemonstrationStore(client, account_id="acct")
+
+
+# --- a mailbox whose Redis user may not use the new key ---------------------------
+
+
+class NoLedgerRedis(FakeRedis):
+    """Per-key ACL granted before the ledger existed: everything but held-replies."""
+
+    def _deny(self, name: str) -> None:
+        from redis.exceptions import NoPermissionError
+
+        if str(name).endswith(":held-replies"):
+            raise NoPermissionError("this user has no permissions to access one of the keys")
+
+    def hgetall(self, name):
+        self._deny(name)
+        return super().hgetall(name)
+
+    def hset(self, name, key=None, value=None, *a, **kw):
+        self._deny(name)
+        return super().hset(name, key, value, *a, **kw)
+
+    def hdel(self, name, *keys):
+        self._deny(name)
+        return super().hdel(name, *keys)
+
+
+def test_a_mailbox_not_permitted_the_ledger_still_starts_and_keeps_the_old_safe_pinning(
+    tmp_path, monkeypatch
+) -> None:
+    client = NoLedgerRedis()
+    monkeypatch.setattr("translog_quote.bootstrap.build_redis_client", lambda _: client)
+    inbox = DatedInbox([["reply1", "enquiry"]])
+    reply_to(inbox, "reply1", "enquiry")
+
+    session = make_session(inbox, tmp_path)  # must not raise at construction
+    for _ in range(3):
+        session.poll()
+
+    assert session.requests  # the enquiry was ingested
+    assert session.held_ledger_degraded
+    assert session.mailbox_health == "limited_progress"  # visible, not hidden
+    assert session.last_poll_error is None  # not reported as a failing mailbox
+    assert not session._demonstration.held_replies
+    # No ledger means the previous behaviour: the reply is not passed by the checkpoint.
+    assert watermark(session) <= minute(2)
+    assert not any(k.endswith(":held-replies") for k in client._hashes)
+
+
+def test_a_write_refused_mid_run_degrades_instead_of_failing_every_poll(
+    tmp_path, monkeypatch
+) -> None:
+    client = FakeRedis()
+    monkeypatch.setattr("translog_quote.bootstrap.build_redis_client", lambda _: client)
+    inbox = DatedInbox([["reply1", "enquiry"]])
+    reply_to(inbox, "reply1", "enquiry")
+    session = make_session(inbox, tmp_path)
+
+    from redis.exceptions import NoPermissionError
+
+    real_hset = client.hset
+
+    def refuse(name, key=None, value=None, *a, **k):
+        if str(name).endswith(":held-replies"):
+            raise NoPermissionError("no permissions")
+        return real_hset(name, key, value, *a, **k)
+
+    monkeypatch.setattr(client, "hset", refuse)
+    session.poll()  # may report one failed poll
+    session.poll()
+    session.poll()
+
+    assert session.held_ledger_degraded
+    assert session.last_poll_error is None  # converged to the legacy behaviour
+    assert session.mailbox_health == "limited_progress"
