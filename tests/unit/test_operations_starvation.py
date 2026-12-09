@@ -156,8 +156,10 @@ def test_a_backlog_of_drafts_stops_starving_newer_mail_across_polls(tmp_path: ob
     session.poll()
     assert _mids(session) == {"<d1@x>", "<d2@x>", "<d3@x>", "<new@x>"}
     assert session.requests[_rid(session, "<new@x>")].state is RequestState.NEEDS_INFO
-    # Still pinned behind the oldest unresolved draft, even though it was skipped.
-    assert session.demonstration.last_poll_watermark == d1_received
+    # Saved drafts are durable, so waiting for a person no longer pins discovery: the
+    # checkpoint moves through every message that is durably accounted for.
+    new_received = session.requests[_rid(session, "<new@x>")].enquiry.received_at
+    assert session.demonstration.last_poll_watermark >= new_received > d1_received
 
     # Each message was extracted exactly once: settled drafts are not re-processed
     # on the second poll, so no duplicate request or clarification is produced.
@@ -210,18 +212,38 @@ def _bare_session(settings: object, *, durable: InMemoryStore) -> LiveSession:
     )
 
 
-def test_advance_watermark_holds_behind_a_needs_info_draft_not_in_scope(tmp_path: object) -> None:
-    """Part B, isolated. A NEEDS_INFO draft that the fetch has skipped is no
-    longer in ``in_scope``, so the cutoff would jump past it — unless the live
-    request pins it. It does: the watermark stays at the draft's enquiry even
-    though only a newer, committed message is in scope this poll."""
+def test_advance_watermark_passes_a_saved_needs_info_draft(tmp_path: object) -> None:
+    """A NEEDS_INFO draft whose snapshot is durably saved no longer pins the
+    checkpoint: its thread holds the enquiry and is restored on startup, so a
+    person taking days to approve it must not keep the mailbox re-scanning."""
     settings = _operations(_base_settings(tmp_path), since=SEED)
     session = _bare_session(settings, durable=InMemoryStore())
     session._demonstration.record_watermark(SEED)
 
     draft_enquiry = _email("<draft@x>", NOW.replace(hour=9))
     session._route(draft_enquiry)
-    # A newer message that IS committed (recorded in a durable thread).
+    assert not session._drafts_to_save  # the snapshot is saved
+    session._durable.save_thread(Thread(request_id="R-c", message_ids=("<committed@x>",)))
+    committed = _email("<committed@x>", NOW.replace(hour=11))
+
+    session._advance_watermark([committed])
+
+    assert session.demonstration.last_poll_watermark == committed.received_at
+
+
+def test_advance_watermark_still_holds_behind_a_draft_that_is_not_yet_saved(
+    tmp_path: object,
+) -> None:
+    """The safety half: until the snapshot is durably saved, the draft's source
+    message has no durable record, so the checkpoint must not pass it."""
+    settings = _operations(_base_settings(tmp_path), since=SEED)
+    session = _bare_session(settings, durable=InMemoryStore())
+    session._demonstration.record_watermark(SEED)
+
+    draft_enquiry = _email("<draft@x>", NOW.replace(hour=9))
+    session._route(draft_enquiry)
+    (request_id,) = session._draft_snapshots
+    session._drafts_to_save.add(request_id)  # a save that has not completed
     session._durable.save_thread(Thread(request_id="R-c", message_ids=("<committed@x>",)))
     committed = _email("<committed@x>", NOW.replace(hour=11))
 
@@ -347,8 +369,8 @@ def test_a_minus_zero_date_header_does_not_freeze_the_mailbox(tmp_path: object) 
     zoneless = session.requests[_rid(session, "<zoneless@x>")].enquiry
     assert zoneless is not None
     assert zoneless.received_at == datetime(2026, 8, 24, 9, 0, tzinfo=UTC)
-    # Both drafts are unresolved, so the cutoff holds at the older one — and is
-    # an aware instant a later comparison can use.
+    # Both drafts are saved, so the cutoff moves through both to the newer one — and
+    # is an aware instant a later comparison can use.
     watermark = session.demonstration.last_poll_watermark
-    assert watermark == datetime(2026, 8, 24, 9, 0, tzinfo=UTC)
+    assert watermark == datetime(2026, 8, 25, 9, 0, tzinfo=UTC)
     assert watermark is not None and watermark.tzinfo is not None

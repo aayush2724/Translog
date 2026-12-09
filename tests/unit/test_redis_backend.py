@@ -196,7 +196,9 @@ def test_draft_restores_without_gmail_after_the_watermark_has_advanced(
     request = next(iter(first.requests.values()))
     first._source.last_examined_ceiling = ENQUIRY.received_at + timedelta(days=1)
     first._advance_watermark([])
-    assert first.demonstration.last_poll_watermark == ENQUIRY.received_at
+    # The saved draft no longer pins the checkpoint; the next lines prove why that is
+    # safe: the draft restores from its own durable snapshot with no Gmail read.
+    assert first.demonstration.last_poll_watermark == first._source.last_examined_ceiling
     assert first._durable.all_requests() == first._durable.all_threads() == ()
 
     # An older or externally advanced checkpoint cannot hide a durable draft.

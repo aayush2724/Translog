@@ -803,3 +803,55 @@ def test_operator_forwarded_message_uses_operator_address_as_from() -> None:
     assert f"-from:{operator_address}" not in q, (
         "operator address is NOT excluded — forwarded enquiries from operators reach the desk"
     )
+
+
+# ---------------------------------------------------------------------------
+# Fairness: newest mail is not starved behind a long oldest-first catch-up
+# ---------------------------------------------------------------------------
+
+
+def _backlog(count: int) -> tuple[list[str], dict[str, Any]]:
+    ids = [f"m{i:03d}" for i in range(count)]  # m000 oldest
+    bodies = {
+        f"messages/{gid}": dated(
+            gid, f"Fri, 20 Nov 2026 {10 + i // 60:02d}:{i % 60:02d}:00 +0000", f"<{gid}@x>"
+        )
+        for i, gid in enumerate(ids)
+    }
+    return ids, bodies
+
+
+def test_a_catch_up_poll_reserves_part_of_its_budget_for_the_newest_mail() -> None:
+    ids, bodies = _backlog(100)
+    transport = PagingTransport([(list(reversed(ids)), None)], bodies)  # Gmail lists newest first
+    source = _source(transport, get_budget=50, max_results=500)
+
+    source.fetch_new(since=SINCE)
+
+    got = _gets(transport)
+    assert len(got) == 50
+    assert got[:40] == ids[:40]  # the oldest-first replay still makes progress
+    assert set(got[40:]) == set(ids[-10:])  # and the newest ten were not starved
+    assert source.last_scan_incomplete
+    assert source.last_checkpoint_unsafe  # out-of-order reads never advance the checkpoint
+
+
+def test_a_poll_that_finishes_the_window_reads_everything_in_order_and_stays_safe() -> None:
+    ids, bodies = _backlog(30)
+    transport = PagingTransport([(list(reversed(ids)), None)], bodies)
+    source = _source(transport, get_budget=50, max_results=500)
+
+    source.fetch_new(since=SINCE)
+
+    assert _gets(transport) == ids
+    assert not source.last_scan_incomplete and not source.last_checkpoint_unsafe
+
+
+def test_the_email_cap_also_leaves_room_for_the_newest_message() -> None:
+    ids, bodies = _backlog(30)
+    transport = PagingTransport([(list(reversed(ids)), None)], bodies)
+    source = _source(transport, get_budget=50, max_results=5)
+
+    emails = source.fetch_new(since=SINCE)
+
+    assert [e.message_id for e in emails] == [f"<{g}@x>" for g in ids[:4]] + [f"<{ids[-1]}@x>"]

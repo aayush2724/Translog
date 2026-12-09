@@ -200,6 +200,37 @@ If it keeps failing: the address is not a Test user; the employee consented with
 (`no_refresh_token`; remove the app under the Google account's third-party access, retry); or the account
 passed 100 refresh tokens for this client.
 
+### Backoff, and how often a grant needs renewing
+
+A revoked grant never recovers by retrying, so the multi-mailbox poll does **not** ask Google again at the
+normal 2-minute cadence. After a `GmailAuthorizationRevoked` it skips that mailbox and probes again after
+10 minutes, doubling to a 2-hour cap; a successful poll or *Reconnect* clears it at once. Every other
+mailbox keeps polling on its own schedule and budget. The desk shows the mailbox as *Mailbox down* until a
+person reconnects it. Only a new consent fixes this, so it is the only case that asks a human.
+
+Observed 2026-12-09: slot f's `operations_since` was 2026-12-02 08:46:10 and Google first refused its
+refresh at 08:46:21 on 2026-12-09, seven days to the minute. That matches Google's documented 7-day
+refresh-token life for an OAuth app in **Testing** mode (above). Expect each hosted mailbox to need a
+reconnect roughly weekly until the consent screen is published/verified (a Google Cloud decision for the
+owner, not a code change). Reconnecting restarts that clock.
+
+### Checkpoints are separate from workflow completion
+
+The Gmail discovery checkpoint (watermark) only has to prove that every message it passed is **durably
+accounted for**. It no longer waits for a person:
+
+- A saved clarification draft carries its own thread (with the enquiry) and is restored at startup, so it
+  does not hold the checkpoint however long approval takes.
+- A client reply that arrives behind an unsent draft is written to a per-mailbox **held-reply ledger**
+  (`translog:store:<account>:held-replies`, one `GET` at startup and one `SET` when it changes, no expiry)
+  *before* the checkpoint may pass it. When its request stops waiting, the reply is fetched again by Gmail
+  id and applied once; the entry is dropped only after that. An unreadable ledger fails closed.
+- Mail with no durable record (an extraction outage, an unsaved draft, a failed ledger write) still holds
+  the checkpoint, exactly as before.
+
+Mailbox health on the desk: *Live*, *Catching up* (reading a backlog, or something unrecorded is holding
+the checkpoint back), *Reconnecting* (a failing poll) and *Mailbox down* (authorisation needed).
+
 ## Failure handling (Local)
 
 | Situation | Behaviour |
