@@ -686,7 +686,8 @@ function renderDashboard() {
   }
 
   holder.replaceChildren(...[
-    historyNotice, automation, mailboxDown, requestSearch(), totals, filterToggle(bar), bar,
+    historyNotice, automation, mailboxDown, requestSearch(), totals, businessPanel(snap),
+    filterToggle(bar), bar,
     adminPendingNotice(snap), deskTabs(tabs),
     el("div", { class: "work-column" }, pendingSection, uncertainSection),
     archive,
@@ -2712,12 +2713,146 @@ function renderDetail() {
     sectionMerged(detail),
     ...(sectionLateMessages(detail) || []),
     sectionManualReview(detail),
+    sectionConversation(detail),
     sectionRates(detail),
     sectionApproval(detail),
     sectionQuotation(detail),
   ].filter(Boolean);
 
   document.getElementById("sections").replaceChildren(...sections);
+}
+
+/* ------------------------------------------- conversation outcomes (M4) */
+
+/* Rendered only when the snapshot carries `business`. The server adds it only
+   while the conversation engine is on, so with the engine off (production) none
+   of this appears and the desk is exactly as before (owner decision,
+   2026-12-09: tiles hidden until M5). Evidence, notes and ids are text, built
+   through el()/textContent like everything else here — never innerHTML (§15.5).
+   Each action is recorded under the operator's own sign-in (the server refuses
+   the shared desk login) and needs a note; each can be reversed. */
+
+const BUSINESS_TILES = [
+  ["needs_action", "Needs our action"],
+  ["awaiting_customer", "Awaiting customer"],
+  ["won", "Won"],
+  ["lost", "Lost"],
+  ["closed_without_quotation", "Closed without quotation"],
+  ["other_closed", "Other closed"],
+  ["excluded", "Excluded"],
+  ["linked", "Linked follow-ups"],
+];
+const EXCLUDED_PAGE = 50;
+const LEVEL_LABELS = { auto: "Automatic", suggest: "Suggested", human: "By a person", shadow: "Shadow" };
+const LEVEL_TONES = { auto: "amber", suggest: "blue", human: "green", shadow: "gray" };
+
+function conversationStatus(requestId) {
+  const business = ui.snap && ui.snap.business;
+  return business && business.statuses ? business.statuses[requestId] || null : null;
+}
+
+function conversationNoteField(requestId) {
+  ui.conversationNote = ui.conversationNote || {};
+  return el("input", {
+    type: "text",
+    class: "conversation-note",
+    "aria-label": "Why (recorded with your sign-in)",
+    placeholder: "Why (recorded with your sign-in)",
+    value: ui.conversationNote[requestId] || "",
+    onFocus: () => { ui.editing = true; },
+    onBlur: () => { ui.editing = false; },
+    onInput: (event) => { ui.conversationNote[requestId] = event.target.value; },
+  });
+}
+
+function conversationPost(route, requestId, body) {
+  ui.conversationNote = ui.conversationNote || {};
+  const note = (ui.conversationNote[requestId] || "").trim();
+  if (!note) {
+    ui.error = "Say why. The note is recorded with the decision.";
+    render();
+    return Promise.resolve();
+  }
+  const status = conversationStatus(requestId);
+  ui.conversationNote[requestId] = "";
+  return post(route, { ...body, note, expected_version: status ? status.version : 0 },
+    "Recording the decision…", requestId);
+}
+
+function businessPanel(snap) {
+  const business = snap && snap.business;
+  if (!business) return null;
+  const tiles = BUSINESS_TILES.map(([key, label]) =>
+    el("div", { class: "business-tile", "data-tile": key },
+      el("span", { class: "business-tile-count" }, String((business.tiles || {})[key] || 0)),
+      el("span", { class: "business-tile-label" }, label)));
+  const excluded = (business.lists && business.lists.excluded) || [];
+  const shown = excluded.slice(0, EXCLUDED_PAGE);
+  return el("section", { class: "card business-panel", "aria-label": "Business status" },
+    el("h2", null, "Business status"),
+    el("div", { class: "business-tiles" }, ...tiles),
+    el("p", { class: "muted small" }, `Enquiries received: ${business.received || 0}`),
+    el("h3", null, `Excluded correspondence (${excluded.length})`),
+    el("ul", { class: "excluded-list" },
+      ...shown.map((requestId) => el("li", { class: "excluded-row" },
+        el("span", null, requestId),
+        button("Open", "ghost", () => {
+          ui.selected = requestId;
+          ui.view = "detail";
+          render();
+        })))),
+    excluded.length > EXCLUDED_PAGE
+      ? el("p", { class: "muted small" },
+        `Showing ${EXCLUDED_PAGE} of ${excluded.length}. Search the archive for the rest.`)
+      : null);
+}
+
+function decisionEntry(decision) {
+  return el("li", { class: `decision decision-${decision.level}` },
+    pill(LEVEL_LABELS[decision.level] || decision.level, LEVEL_TONES[decision.level] || "gray"),
+    el("span", { class: "decision-move" }, `${decision.from || "—"} → ${decision.to}`),
+    el("span", { class: "muted small" },
+      [decision.by, decision.actor_role, decision.cross_mailbox ? "other mailbox" : null,
+        decision.at ? fmtStamp(decision.at) : null].filter(Boolean).join(" · ")),
+    decision.note ? el("p", { class: "small decision-note" }, decision.note) : null,
+    ...(decision.evidence || []).filter((ev) => ev.span).map((ev) =>
+      el("blockquote", { class: "evidence" }, ev.span)));
+}
+
+function sectionConversation(detail) {
+  const status = conversationStatus(detail.request_id);
+  if (!status) return null;
+  const requestId = detail.request_id;
+  const controls = [];
+  const suggestion = status.suggestion;
+  if (suggestion) {
+    controls.push(button(`Confirm ${suggestion.to}`, "primary",
+      () => conversationPost("conversation/confirm", requestId, { suggestion_id: suggestion.decision_id })));
+    controls.push(button("Reject", "ghost",
+      () => conversationPost("conversation/reject", requestId, { suggestion_id: suggestion.decision_id })));
+  }
+  if (status.status === "EXCLUDED") {
+    controls.push(button("Restore as enquiry", "primary",
+      () => conversationPost("excluded/restore", requestId, {})));
+  }
+  if (status.status === "LINKED") {
+    controls.push(button("Unlink", "ghost", () => conversationPost("conversation/unlink", requestId, {})));
+  }
+  if (status.last_decision_id) {
+    controls.push(button("Reverse last decision", "ghost",
+      () => conversationPost("conversation/reverse", requestId, { decision_id: status.last_decision_id })));
+  }
+  return card(
+    [el("h2", null, "Conversation"), pill(status.status, status.owner === "us" ? "amber" : "gray")],
+    el("p", { class: "muted small" },
+      `Owner: ${status.owner} · ${status.source === "ci" ? "recorded status" : "derived from the workflow"}`),
+    suggestion ? el("div", { class: "banner banner-blue suggestion" },
+      el("strong", null, `Suggested: ${suggestion.to}`),
+      ...(suggestion.evidence || []).filter((ev) => ev.span).map((ev) =>
+        el("blockquote", { class: "evidence" }, ev.span))) : null,
+    controls.length ? conversationNoteField(requestId) : null,
+    controls.length ? el("div", { class: "actions" }, ...controls) : null,
+    el("ol", { class: "decision-timeline" }, ...(status.decisions || []).map(decisionEntry)));
 }
 
 /* ----------------------------------------------------------------- render */

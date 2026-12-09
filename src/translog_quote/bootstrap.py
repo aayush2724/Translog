@@ -196,6 +196,7 @@ def build_gmail_email_source(
         # What this run has already sent, so a mailbox that both reads and
         # sends does not feed Translog its own words back as a client's.
         sent_by_us=sent_by_us,
+        pdf_quote_text=settings.conversation.pdf_quote_text,
         # What this run has already handled, so an old unresolved clarification
         # draft cannot keep spending the oldest-first fetch budget and starve
         # newer mail behind it. Operations path only; None elsewhere.
@@ -345,6 +346,7 @@ def build_conversation_analyzer(
     desk_facts: Any = None,
     fence_closed: Any = None,
     ceilings: Mapping[str, str] | None = None,
+    registry: Any = None,
 ) -> Any:
     """The conversation outcome engine (plan §9, §11) for one account.
 
@@ -361,9 +363,16 @@ def build_conversation_analyzer(
 
     if mode not in ("off", "shadow", "suggest", "auto"):
         raise ValueError(f"unknown conversation mode {mode!r}")
+    configured = registry or IdentityRegistry()
     registry = IdentityRegistry(
-        employees={k.casefold(): v.casefold() for k, v in (employees or {}).items()},
-        company_domains=frozenset(d.casefold() for d in company_domains),
+        employees={
+            **configured.employees,
+            **{k.casefold(): v.casefold() for k, v in (employees or {}).items()},
+        },
+        company_domains=configured.company_domains
+        | frozenset(d.casefold() for d in company_domains),
+        automated_senders=configured.automated_senders,
+        aliases=dict(configured.aliases),
     )
     reconstructor = ConversationReconstructor(
         source,
@@ -393,6 +402,14 @@ def build_conversation_observer(settings: Settings) -> Any:
     from translog_quote.adapters.extraction.factory import build_openrouter_observer
 
     return build_openrouter_observer(settings)
+
+
+def load_conversation_registry(path: Path) -> Any:
+    """The identity and alias registry file (§7.1, Q6). Raises on a missing or
+    malformed file: a desk with a broken registry must not start the engine."""
+    from translog_quote.domain.conversation.registry import parse_registry
+
+    return parse_registry(Path(path).read_text(encoding="utf-8"))
 
 
 def build_memory_store() -> StorePort:
@@ -456,6 +473,34 @@ def build_persistent_store(settings: Settings, *, account_id: str | None = None)
 #: they use one connection pattern (see ``build_redis_client``).
 _REDIS_SOCKET_TIMEOUT_SECONDS = 5
 _REDIS_HEALTH_CHECK_INTERVAL_SECONDS = 30
+
+
+def build_readonly_redis(url: str, *, client: Any = None) -> Any:
+    """A read-only client over a LOCAL Redis holding a copy of a store, for
+    the historical replay (plan M4). Refuses any host but loopback or a unix
+    socket, so it can never be pointed at production. ``client`` lets a test
+    pass a disposable server or a fake."""
+    from urllib.parse import urlparse
+
+    from translog_quote.adapters.store.readonly_redis import ReadOnlyRedis
+
+    if client is None:
+        parsed = urlparse(url)
+        local = parsed.scheme == "unix" or parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        if parsed.scheme not in {"redis", "unix"} or not local:
+            raise ValueError("The replay reads only a local Redis copy (loopback or unix socket).")
+        from redis import Redis
+
+        client = Redis.from_url(url)
+    return ReadOnlyRedis(client)
+
+
+def build_store_over(client: Any, *, account_id: str) -> Any:
+    """A ``RedisStore`` over an already built client (the replay's read-only
+    copy). Its constructor only reads."""
+    from translog_quote.adapters.store.redis import RedisStore
+
+    return RedisStore(client, account_id=account_id)
 
 
 def build_redis_client(settings: Settings) -> Any:

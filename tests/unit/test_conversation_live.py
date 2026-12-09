@@ -349,3 +349,100 @@ def test_counted_gmail_spend_stops_the_pass_inside_the_sub_budget() -> None:
         session._working.save_thread(thread.model_copy(update={"request_id": rid}))
     session._analyse_conversations()
     assert len(engine.calls) == 1  # 7 spent; another worst case (7) would pass 10
+
+
+# --- M4: the business projection on the snapshot --------------------------------
+
+
+def test_mode_off_snapshot_is_unchanged_and_issues_no_ci_command() -> None:
+    from translog_quote.interface.web.live_serialize import _snapshot, snapshot
+
+    redis = WatchingRedis()
+    session = _session(
+        _settings(WebCargoMode.MOCK), RedisStore(redis, account_id="a"), CollectingEmailSink()
+    )
+    session.poll()
+    before = len(redis.commands)
+    payload = snapshot(session)
+    assert "business" not in payload
+    assert payload == _snapshot(session)  # byte-for-byte the pre-M4 desk
+    assert not [c for c in redis.commands[before:] if ":ci:" in c]
+    assert session.business_views() is None
+
+
+def test_with_the_engine_on_the_snapshot_carries_conserved_tiles() -> None:
+    from translog_quote.interface.web.live_serialize import snapshot
+
+    store = InMemoryStore()
+    session = _session(_engine_on(_settings(WebCargoMode.MOCK)), store, CollectingEmailSink())
+    session.poll()
+    request = _only(session)
+    engine = _StubEngine(store)
+    engine.rows = {
+        request.request_id: ConversationStatus(
+            request_id=request.request_id, status=BusinessStatus.QUOTED, owner="customer"
+        )
+    }
+    session._engine = engine
+    business = snapshot(session)["business"]
+    for tile, count in business["tiles"].items():
+        assert count == len(business["lists"][tile])
+    assert business["lists"]["awaiting_customer"] == [request.request_id]
+    assert business["statuses"][request.request_id]["source"] == "ci"
+
+
+def test_mode_off_conversation_actions_issue_no_redis_command() -> None:
+    redis = WatchingRedis()
+    session = _session(
+        _settings(WebCargoMode.MOCK), RedisStore(redis, account_id="a"), CollectingEmailSink()
+    )
+    session.poll()
+    request = _only(session)
+    before = list(redis.commands)
+    for kind in sorted(session.CONVERSATION_ACTIONS):
+        with pytest.raises(LiveSequenceError, match="engine is off"):
+            session.conversation_action(
+                kind,
+                {"request_id": request.request_id, "note": "x", "expected_version": 0},
+                actor="opa@example.com",
+                attribution={},
+            )
+    assert session.conversation_request_of({"suggestion_id": "s"}) is None
+    assert redis.commands == before  # not one command, ci:* or otherwise
+
+
+def _reconcile_non_quotation(session: LiveSession) -> str:
+    from translog_quote.domain.conversation.reconciliation import Reconciliation
+
+    request = _only(session)
+    session.reconcile_request(
+        request.request_id,
+        expected_revision=session.reconciliation_revision(request.request_id) or "",
+        decision=Reconciliation(
+            kind="non_quotation",
+            by="Ana",
+            at=session._clock.now(),
+            note="A newsletter.",
+            evidence_ids=(next(iter(request.messages)),),
+        ),
+    )
+    return request.request_id
+
+
+def test_the_legacy_reconcile_is_mirrored_only_while_the_engine_is_on() -> None:
+    redis = WatchingRedis()
+    off = _session(
+        _settings(WebCargoMode.MOCK), RedisStore(redis, account_id="a"), CollectingEmailSink()
+    )
+    off.poll()
+    _reconcile_non_quotation(off)
+    assert not [c for c in redis.commands if ":ci:" in c]
+
+    store = RedisStore(WatchingRedis(), account_id="b")
+    on = _session(_engine_on(_settings(WebCargoMode.MOCK)), store, CollectingEmailSink())
+    on.poll()
+    on._engine = _StubEngine(store)
+    rid = _reconcile_non_quotation(on)
+    (mirrored,) = store.ci_decisions()
+    assert mirrored.category == "legacy:reconcile:non_quotation" and mirrored.by == "Ana"
+    assert on._engine.rows[rid].status is BusinessStatus.EXCLUDED

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from translog_quote import bootstrap
@@ -809,6 +809,127 @@ _SEA_REASON = "out_of_scope_sea_freight"
 #: accepted or declined by them).
 _QUOTED = frozenset({RequestState.QUOTATION_SENT, RequestState.ACCEPTED, RequestState.DECLINED})
 _airport_code = bootstrap.build_airport_code_lookup()
+
+
+def freight_by_request(events: Iterable[AuditEvent]) -> dict[str, str]:
+    """request_id -> "sea" or "domestic" for the enquiries the desk handed to a
+    person for that reason (audit, never notes: K-5). Everything else is air."""
+    found: dict[str, str] = {}
+    for event in events:
+        if event.event is AuditEventType.MANUAL_REVIEW_ESCALATED:
+            reason = event.detail.get("reason")
+            if reason == _SEA_REASON:
+                found[event.request_id] = "sea"
+            elif reason == "domestic_lane":
+                found[event.request_id] = "domestic"
+    return found
+
+
+def request_facts(request: LiveRequest, *, account_id: str, freight: str) -> Any:
+    """The business projection's input for one desk request (§15.1)."""
+    from translog_quote.domain.conversation.business_view import RequestFacts
+
+    return RequestFacts(
+        request_id=request.request_id,
+        account_id=account_id,
+        state=request.state,
+        legacy_reconciliation=request.reconciliation.kind if request.reconciliation else None,
+        notes=tuple(request.manual_review_notes),
+        received_at=request.enquiry.received_at if request.enquiry else None,
+        freight=freight,  # type: ignore[arg-type]
+    )
+
+
+def business_block(session: Any, *, account_filter: str | None = None) -> Json | None:
+    """The §15.2 tiles, or ``None`` when no session's engine is on. With the
+    engine off nothing is read and the snapshot gains no key: the desk is
+    unchanged (owner decision, 2026-12-09)."""
+    from translog_quote.domain.conversation.business_view import TILES, kpis
+
+    owners = getattr(session, "sessions", None)
+    sessions = (
+        [s for a, s in owners.items() if account_filter is None or a == account_filter]
+        if isinstance(owners, dict)
+        else [session]
+    )
+    views: list[Any] = []
+    decisions: list[Any] = []
+    versions: dict[str, int] = {}
+    last: dict[str, str | None] = {}
+    on = False
+    for owner in sessions:
+        produce = getattr(owner, "business_views", None)
+        result = produce() if callable(produce) else None
+        if result is None:
+            continue
+        on = True
+        views.extend(result[0])
+        decisions.extend(result[1])
+        for rid, row in owner._engine.rows.items():
+            versions[rid] = row.version
+            last[rid] = row.last_decision_id
+    if not on:
+        return None
+    totals = kpis(views, decisions=decisions)
+    timelines: dict[str, list[Json]] = {}
+    for d in sorted(decisions, key=lambda d: (d.at.isoformat() if d.at else "", d.decision_id)):
+        timelines.setdefault(d.request_id, []).append(_decision_json(d))
+    superseded = {d.supersedes for d in decisions if d.supersedes}
+    return {
+        "tiles": {tile: totals.count(tile) for tile in TILES},
+        "lists": {tile: list(totals.lists[tile]) for tile in TILES},
+        "received": len(totals.received),
+        "quoted": list(totals.quoted),
+        "by_freight": totals.by_freight,
+        "excluded_by_category": totals.excluded_by_category,
+        "statuses": {
+            v.request_id: {
+                "status": v.status.value,
+                "owner": v.owner,
+                "source": v.source,
+                "tile": v.tile,
+                "version": versions.get(v.request_id, 0),
+                "last_decision_id": last.get(v.request_id),
+                "suggestion": next(
+                    (
+                        entry
+                        for entry in reversed(timelines.get(v.request_id, []))
+                        if entry["level"] == "suggest"
+                        and entry["decision_id"] not in superseded
+                        and entry["decision_id"] != last.get(v.request_id)
+                    ),
+                    None,
+                ),
+                "decisions": timelines.get(v.request_id, []),
+            }
+            for v in views
+        },
+    }
+
+
+def _decision_json(decision: Any) -> Json:
+    """One decision on the timeline. Evidence spans are text for ``textContent``
+    only (§15.5); the facts shown are attribution, never message text."""
+    facts = decision.facts or {}
+    return {
+        "decision_id": decision.decision_id,
+        "level": decision.level,
+        "from": decision.from_status.value if decision.from_status else None,
+        "to": decision.to_status.value,
+        "owner": decision.owner,
+        "category": decision.category,
+        "by": decision.by,
+        "at": decision.at.isoformat() if decision.at else None,
+        "note": decision.note,
+        "supersedes": decision.supersedes,
+        "workflow_effect": decision.workflow_effect.value if decision.workflow_effect else None,
+        "actor_role": facts.get("actor_role"),
+        "cross_mailbox": bool(facts.get("cross_mailbox", False)),
+        "evidence": [
+            {"message_id": ref.message_id, "kind": ref.kind, "span": ref.span}
+            for ref in decision.evidence
+        ],
+    }
 
 
 def sea_markers_by_request(events: Iterable[AuditEvent]) -> dict[str, tuple[str, ...]]:
@@ -1972,6 +2093,32 @@ def _rate_mode(mode: WebCargoMode | None) -> tuple[str | None, str]:
 
 
 def snapshot(
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
+    *,
+    selected: str | None = None,
+    now: datetime | None = None,
+    include_archived: bool = False,
+    show_handler: bool = True,
+    account_filter: str | None = None,
+) -> Json:
+    """Everything the browser may know, in one shape (see :func:`_snapshot`).
+    With the conversation engine on, a ``business`` block is added (§15.2);
+    with it off the payload is exactly what it was before M4."""
+    payload = _snapshot(
+        session,
+        selected=selected,
+        now=now,
+        include_archived=include_archived,
+        show_handler=show_handler,
+        account_filter=account_filter,
+    )
+    business = business_block(session, account_filter=account_filter)
+    if business is not None:
+        payload["business"] = business
+    return payload
+
+
+def _snapshot(
     session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
     *,
     selected: str | None = None,

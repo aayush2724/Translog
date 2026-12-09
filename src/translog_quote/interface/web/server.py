@@ -535,6 +535,21 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
 }
 
 
+#: §12.2 conversation actions: route -> the session's action kind. Each needs an
+#: individually signed-in operator (D3, §12.5; owner decision 2026-12-09: the
+#: shared desk login is always refused) and is refused, with nothing read or
+#: written, while the conversation engine is off.
+_CONVERSATION_ACTIONS: dict[str, str] = {
+    "conversation/confirm": "confirm",
+    "conversation/reject": "reject",
+    "conversation/override": "override",
+    "conversation/reverse": "reverse",
+    "conversation/link": "link",
+    "conversation/unlink": "unlink",
+    "excluded/restore": "restore",
+}
+
+
 #: Read-only live POST routes: they compose and return something and change
 #: nothing (no audit, no state, no email). Kept apart from `_LIVE_ACTIONS` so the
 #: list of things that *do* something stays exactly the human gates.
@@ -1498,7 +1513,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/live/"):
             name = path.removeprefix("/api/live/")
-            if name in _LIVE_READS:
+            if name in _CONVERSATION_ACTIONS:
+                self._do_conversation_post(name)
+            elif name in _LIVE_READS:
                 self._do_live_preview()
             else:
                 self._do_live_post(name)
@@ -2243,6 +2260,105 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # page reports that the server did not respond — which is both
             # wrong and unactionable. The class name is safe and says enough.
             _log.exception("Unhandled failure in live action %s", name)
+            self._send_json({"error": type(exc).__name__}, status=500)
+
+    def _conversation_actor(self) -> tuple[str, str | None, bool] | None:
+        """(username, slot, is_admin) of the individually signed-in operator,
+        or ``None`` for the shared desk login or an unsigned session."""
+        credential = self._dashboard_credential()
+        if credential is None:
+            return None
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        username = _session_username(cookie, credential.key)
+        if username is None:
+            return None
+        return username, self._session_slot(), self._is_admin_session()
+
+    def _do_conversation_post(self, name: str) -> None:
+        """One §12.2 action. In order: individual identity (401), the engine
+        (409, nothing read), the named request and its mailbox (403), then the
+        action under the desk lock. A refusal changes nothing."""
+        live = self._demo.live
+        if live is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        actor = self._conversation_actor()
+        if actor is None:
+            self._send_json(
+                {
+                    "error": "Conversation decisions need your own sign-in. "
+                    "The shared desk login cannot make them."
+                },
+                status=401,
+            )
+            return
+        username, slot, is_admin = actor
+        by = body.get("by")
+        if by is not None and by != username:
+            self._send_json({"error": "A decision is recorded under your own sign-in."}, status=403)
+            return
+        if not getattr(live, "conversation_enabled", False):
+            self._send_json({"error": LiveSession.ENGINE_OFF}, status=409)
+            return
+        poller = self._demo.poller
+        try:
+            with self._demo.lock:
+                request_id = live.conversation_request_of(body)
+                if request_id is None or request_id not in live.requests:
+                    self._send_json({"error": "Unknown request or decision."}, status=409)
+                    return
+                owner = (
+                    live.account_of(request_id)
+                    if isinstance(live, MultiAccountSession)
+                    else (live.account.account_id if live.account is not None else "")
+                )
+                own = slot is not None and slot == owner
+                # The desk sends its one required note; it is the reason for a
+                # cross-mailbox correction unless a separate reason is given.
+                reason = " ".join(str(body.get("reason") or body.get("note") or "").split())
+                if not own and not is_admin:
+                    self._send_json({"error": "unauthorized"}, status=403)
+                    return
+                if not own and not reason:
+                    self._send_json(
+                        {"error": "A correction in another mailbox needs a reason."}, status=403
+                    )
+                    return
+                if not self._live_history_scope_allows(live, slot, request_id):
+                    self._send_json({"error": "Historical mailbox is read-only."}, status=409)
+                    return
+                attribution: dict[str, str | bool | int] = {
+                    "actor": username,
+                    "actor_slot": slot or "",
+                    "actor_role": "admin" if is_admin else "employee",
+                    "request_slot": owner,
+                    "cross_mailbox": not own,
+                }
+                if reason:
+                    attribution["reason"] = reason[:500]
+                live.conversation_action(
+                    _CONVERSATION_ACTIONS[name], body, actor=username, attribution=attribution
+                )
+                snap = live_serialize.snapshot(
+                    live,
+                    selected=request_id,
+                    show_handler=False,
+                    account_filter=None if is_admin else slot,
+                )
+                if poller is not None:
+                    from translog_quote.interface.web.live_poller import _make_frozen
+
+                    poller.frozen_session = _make_frozen(live)
+            self._send_json(snap)
+        except LiveSequenceError as exc:
+            self._send_json({"error": str(exc)}, status=409)
+        except TranslogError as exc:
+            _log.warning("Conversation action %s failed: %s", name, exc, exc_info=True)
             self._send_json({"error": type(exc).__name__}, status=500)
 
     def _do_live_preview(self) -> None:

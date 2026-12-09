@@ -658,6 +658,9 @@ class LiveSession:
         self._engine_seen: dict[str, tuple[int, datetime.datetime]] = {}
         if self._conversation_mode != "off":
             self._engine = self._build_conversation_engine()
+            if self._engine is not None:
+                # Restored excluded requests route again (needs the rows).
+                self._restore_reconciliations()
 
     @property
     def _ci_store(self) -> Any:
@@ -696,6 +699,11 @@ class LiveSession:
             employees=dict(gmail.employee_review_addresses),
             company_domains=tuple(gmail.company_domains),
             sent_budget=self._settings.conversation.sent_budget,
+            registry=(
+                bootstrap.load_conversation_registry(self._settings.conversation.registry_path)
+                if self._settings.conversation.registry_path is not None
+                else None
+            ),
             observer=bootstrap.build_conversation_observer(self._settings),
             max_model_calls=self._settings.conversation.max_model_calls_per_account_per_day,
             gates=self._conversation_gates,
@@ -836,6 +844,173 @@ class LiveSession:
             request.clarification = None
             self._draft_snapshots.pop(request.request_id, None)
             self._drafts_to_save.discard(request.request_id)
+
+    #: The §12.2 conversation actions a signed-in person may take.
+    CONVERSATION_ACTIONS = frozenset(
+        {"confirm", "reject", "override", "reverse", "link", "unlink", "restore"}
+    )
+    ENGINE_OFF = "The conversation engine is off. Nothing was changed."
+
+    @property
+    def conversation_enabled(self) -> bool:
+        """Whether §12.2 conversation actions can run (the engine is on)."""
+        return self._engine is not None
+
+    def conversation_request_of(self, body: dict[str, object]) -> str | None:
+        """The request a conversation action is about, without writing
+        anything: named directly, or through the decision it acts on. Used by
+        the server for mailbox authorisation before the action runs."""
+        rid = body.get("request_id")
+        if isinstance(rid, str) and rid:
+            return rid
+        decision_id = body.get("suggestion_id") or body.get("decision_id")
+        if self._engine is None or not isinstance(decision_id, str):
+            return None
+        found = next(
+            (d for d in self._ci_store.ci_decisions() if d.decision_id == decision_id), None
+        )
+        return found.request_id if found is not None else None
+
+    def conversation_action(
+        self,
+        kind: str,
+        body: dict[str, object],
+        *,
+        actor: str,
+        attribution: dict[str, str | bool | int],
+    ) -> Any:
+        """One §12.2 action by an authenticated person (the server checked the
+        identity and the mailbox). Refused, with nothing read or written, while
+        the engine is off. Every decision is a ``human`` record carrying the
+        actor, slot, role and reason (§12.5); each can be reversed."""
+        if kind not in self.CONVERSATION_ACTIONS:
+            raise LiveSequenceError("Unknown conversation action.")
+        if self._engine is None:
+            raise LiveSequenceError(self.ENGINE_OFF)
+        from translog_quote.domain.conversation.status import BusinessStatus
+        from translog_quote.errors import IllegalTransition
+        from translog_quote.pipeline.conversation.actions import ConversationActions
+
+        version = body.get("expected_version")
+        if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+            raise LiveSequenceError("expected_version is required.")
+        note = str(body.get("note", "") or "")
+        actions = ConversationActions(
+            self._ci_store,
+            self._clock,
+            account_id=self.account.state_id if self.account is not None else "",
+            attribution=attribution,
+        )
+        try:
+            if kind == "confirm":
+                suggestion = str(body.get("suggestion_id", ""))
+                rid = self.conversation_request_of({"suggestion_id": suggestion}) or ""
+                stored = self._durable.get_request(rid)
+                record = actions.confirm(
+                    suggestion,
+                    by=actor,
+                    note=note,
+                    expected_version=version,
+                    gates=self._conversation_gates(stored) if stored is not None else None,
+                )
+            elif kind == "reject":
+                record = actions.reject(
+                    str(body.get("suggestion_id", "")),
+                    by=actor,
+                    note=note,
+                    expected_version=version,
+                )
+            elif kind == "override":
+                try:
+                    to_status = BusinessStatus(str(body.get("to_status", "")))
+                except ValueError as exc:
+                    raise LiveSequenceError("Unknown business status.") from exc
+                owner = str(body.get("owner", "us"))
+                if owner not in ("us", "customer", "none", "unknown"):
+                    raise LiveSequenceError("Unknown owner.")
+                record = actions.override(
+                    str(body.get("request_id", "")),
+                    to_status=to_status,
+                    owner=owner,  # type: ignore[arg-type]
+                    by=actor,
+                    note=note,
+                    reason_category=str(body.get("reason_category", "")),
+                    expected_version=version,
+                )
+            elif kind == "reverse":
+                record = actions.reverse(
+                    str(body.get("decision_id", "")), by=actor, note=note, expected_version=version
+                )
+            elif kind == "link":
+                record = actions.link(
+                    str(body.get("request_id", "")),
+                    canonical_request_id=str(body.get("canonical_request_id", "")),
+                    by=actor,
+                    note=note,
+                    expected_version=version,
+                )
+            elif kind == "unlink":
+                record = actions.unlink(
+                    str(body.get("request_id", "")), by=actor, note=note, expected_version=version
+                )
+            else:
+                record = actions.restore(
+                    str(body.get("request_id", "")), by=actor, note=note, expected_version=version
+                )
+        except IllegalTransition as exc:
+            raise LiveSequenceError(str(exc)) from exc
+        self._after_conversation_decision(record)
+        return record
+
+    def _after_conversation_decision(self, record: Any) -> None:
+        """Bring this session's memory in line with a committed decision."""
+        from translog_quote.domain.conversation.status import BusinessStatus
+
+        rid = record.request_id
+        row = self._ci_store.ci_status(rid)
+        if row is not None:
+            self._engine.rows[rid] = row
+            if row.successor_request_id and row.successor_request_id not in self.requests:
+                successor = self._durable.get_request(row.successor_request_id)
+                if successor is not None:
+                    self._working.save_request(successor)
+                    self.requests[successor.request_id] = self._restored_request(successor, None)
+        if record.workflow_effect is not None and rid in self.requests:
+            self._mirror_decision(self.requests[rid])
+        request = self.requests.get(rid)
+        legacy = getattr(request, "reconciliation", None)
+        if row is not None and legacy is not None and legacy.kind == "non_quotation":
+            # Routing follows the status, the same rule as at start: restored
+            # correspondence routes like any enquiry again (§15.4), and a
+            # reversed restore is blocked again, so reversal is real.
+            if row.status is BusinessStatus.EXCLUDED:
+                self._router.non_quotation_ids.add(rid)
+            else:
+                self._router.non_quotation_ids.discard(rid)
+
+    def business_views(self) -> tuple[list[Any], list[Any]] | None:
+        """§15.1 views of this mailbox's requests and its decision history, or
+        ``None`` while the engine is off (nothing read). Status rows come from
+        the analyzer's memory; the decisions are one ``ci:decisions`` read."""
+        if self._engine is None:
+            return None
+        from translog_quote.domain.conversation.business_view import business_view
+        from translog_quote.interface.web.live_serialize import freight_by_request, request_facts
+
+        freight = freight_by_request(self.audit.events)
+        rows = self._engine.rows
+        views = [
+            business_view(
+                request_facts(
+                    r,
+                    account_id=self.account.account_id if self.account else "",
+                    freight=freight.get(rid, "air"),
+                ),
+                rows.get(rid),
+            )
+            for rid, r in self.requests.items()
+        ]
+        return views, list(self._ci_store.ci_decisions())
 
     def _business_status(self, request_id: str) -> Any:
         """The stored business status, read only while the engine is on."""
@@ -1924,8 +2099,16 @@ class LiveSession:
             except LinkIntegrityError as exc:
                 raise LiveSequenceError(f"Conversation link invalid: {exc}") from exc
         self._router.followup_aliases = aliases
+        engine = getattr(self, "_engine", None)
+        restored = (
+            {rid for rid, row in engine.rows.items() if row.status.value != "EXCLUDED"}
+            if engine is not None
+            else set()
+        )
         self._router.non_quotation_ids = {
-            rid for rid, decision in reviews.items() if decision.kind == "non_quotation"
+            rid
+            for rid, decision in reviews.items()
+            if decision.kind == "non_quotation" and rid not in restored
         }
 
     def reconciliation_revision(self, request_id: str) -> str | None:
@@ -1991,6 +2174,23 @@ class LiveSession:
         self.requests[request_id].reconciliation = decision
         self.audit.events.append(event)  # already appended atomically to Redis
         self._restore_reconciliations()
+        if self._engine is not None:
+            # §12.2: mirrored into ci:decisions so the old and new views agree.
+            # Only while the engine is on: with it off, no ci:* command.
+            from translog_quote.pipeline.conversation.actions import ConversationActions
+
+            mirrored = ConversationActions(
+                self._ci_store,
+                self._clock,
+                account_id=self.account.state_id if self.account is not None else "",
+                attribution={"source": "request/reconcile"},
+            ).mirror_reconciliation(
+                request_id, kind=decision.kind, by=decision.by, note=decision.note
+            )
+            if mirrored is not None:
+                row = self._ci_store.ci_status(request_id)
+                if row is not None:
+                    self._engine.rows[request_id] = row
 
     def mark_unresolved(self, request_id: str, *, by: str, reason: str) -> LiveRequest:
         """A named person reopens a completed enquiry from the desk.

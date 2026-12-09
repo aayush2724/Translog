@@ -133,6 +133,7 @@ function load(fetchStub, options) {
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
     " automationPanel, renderLiveIndicator, loadArchive, requestCard," +
+    " businessPanel, sectionConversation," +
     " syncApprover: () => syncApprover && syncApprover()," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
@@ -2742,6 +2743,113 @@ checkAsync("history-only viewing blocks operational fetches after maintenance en
   eq(t.canDecide(), false, "history remains read only outside maintenance");
   await t.post("clarification/approve", {});
   eq(calls, 0, "no operational request");
+});
+
+/* --- conversation outcomes (M4) ------------------------------------------ */
+
+const HOSTILE = '<img src=x onerror="alert(1)">We accept & <b>confirm</b>';
+
+function businessBlock(overrides) {
+  return Object.assign({
+    tiles: { needs_action: 2, awaiting_customer: 1, won: 1, lost: 0, closed_without_quotation: 0,
+      other_closed: 0, excluded: 1, linked: 0 },
+    lists: { excluded: ["R-9"] },
+    received: 4,
+    statuses: {
+      "R-1": {
+        status: "QUOTED", owner: "customer", source: "ci", tile: "awaiting_customer", version: 3,
+        last_decision_id: "d-2",
+        suggestion: { decision_id: "s-1", level: "suggest", to: "ACCEPTED",
+          evidence: [{ message_id: "<m@x>", kind: "QUOTE_ACCEPTED", span: HOSTILE }] },
+        decisions: [
+          { decision_id: "d-1", level: "auto", from: "OPEN", to: "QUOTED", by: "system",
+            at: "2026-12-01T10:00:00+00:00", note: "", evidence: [] },
+          { decision_id: "d-2", level: "human", from: "QUOTED", to: "QUOTED", by: "opa@example.com",
+            actor_role: "employee", at: "2026-12-01T11:00:00+00:00", note: HOSTILE, evidence: [] },
+        ],
+      },
+      "R-9": { status: "EXCLUDED", owner: "none", source: "legacy", tile: "excluded", version: 0,
+        last_decision_id: null, suggestion: null, decisions: [] },
+    },
+  }, overrides);
+}
+
+check("with the engine off (no business block) nothing new is rendered", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request()], {});
+  eq(t.businessPanel(t.ui.snap), null, "no business panel");
+  eq(t.sectionConversation({ request_id: "R-1" }), null, "no conversation section");
+  t.renderDashboard();
+  eq(/Business status/.test(t.holderFor("dashboard-list").textContent), false, "dashboard unchanged");
+});
+
+check("the business tiles show the server's counts and the excluded list", () => {
+  const t = load();
+  t.ui.snap = Object.assign(snapshotWith([request()], {}), { business: businessBlock() });
+  const panel = t.businessPanel(t.ui.snap);
+  const tile = (key) => panel.find((n) => n.attrs && n.attrs["data-tile"] === key);
+  eq(tile("needs_action").find((n) => n.className === "business-tile-count").textContent, "2", "needs action");
+  eq(tile("won").find((n) => n.className === "business-tile-count").textContent, "1", "won");
+  eq(/Excluded correspondence \(1\)/.test(panel.textContent), true, "excluded heading");
+  eq(/R-9/.test(panel.textContent), true, "excluded row");
+});
+
+check("evidence and notes are rendered as text, never markup", () => {
+  const t = load();
+  t.ui.snap = Object.assign(snapshotWith([request()], {}), { business: businessBlock() });
+  const section = t.sectionConversation({ request_id: "R-1" });
+  const quotes = section.findAll((n) => n.tagName === "blockquote");
+  eq(quotes.length >= 1, true, "evidence shown");
+  eq(quotes[0].textContent, HOSTILE, "the span verbatim, as text");
+  eq(section.findAll((n) => n.tagName === "img" || n.tagName === "b").length, 0, "no element from text");
+  eq(/By a person/.test(section.textContent) && /Automatic/.test(section.textContent), true,
+    "automatic and human decisions are badged");
+});
+
+check("confirm needs a note, then posts the suggestion with the row version", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(t.ui.snap) });
+  });
+  t.ui.snap = Object.assign(snapshotWith([request()], {}), { business: businessBlock() });
+  let section = t.sectionConversation({ request_id: "R-1" });
+  section.findAll(isButton).find((b) => /^Confirm ACCEPTED/.test(b.textContent)).fire("click");
+  eq(calls.length, 0, "no post without a note");
+  eq(/Say why/.test(t.ui.error || ""), true, "asks for a note");
+  section = t.sectionConversation({ request_id: "R-1" });
+  section.find((n) => n.className === "conversation-note").fire("input", { target: { value: "Customer email." } });
+  section.findAll(isButton).find((b) => /^Confirm ACCEPTED/.test(b.textContent)).fire("click");
+  eq(calls.length, 1, "one post");
+  eq(calls[0].url, "/api/live/conversation/confirm", "endpoint");
+  eq(calls[0].body.suggestion_id, "s-1", "suggestion");
+  eq(calls[0].body.expected_version, 3, "expected version");
+  eq(calls[0].body.note, "Customer email.", "note");
+  eq(calls[0].body.request_id, "R-1", "request");
+  eq("by" in calls[0].body, false, "no typed name: the sign-in is the identity");
+});
+
+check("reverse, reject and restore post to their own endpoints", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(t.ui.snap) });
+  });
+  t.ui.snap = Object.assign(snapshotWith([request()], {}), { business: businessBlock() });
+  const press = (rid, label) => {
+    t.ui.busy = false;
+    const section = t.sectionConversation({ request_id: rid });
+    section.find((n) => n.className === "conversation-note").fire("input", { target: { value: "x" } });
+    t.sectionConversation({ request_id: rid }).findAll(isButton)
+      .find((b) => label.test(b.textContent)).fire("click");
+  };
+  press("R-1", /^Reverse last decision/);
+  press("R-1", /^Reject/);
+  press("R-9", /^Restore as enquiry/);
+  eq(calls.map((c) => c.url).join(" "),
+    "/api/live/conversation/reverse /api/live/conversation/reject /api/live/excluded/restore", "endpoints");
+  eq(calls[0].body.decision_id, "d-2", "reverses the latest decision");
+  eq(calls[2].body.request_id, "R-9", "restores the excluded request");
 });
 
 (async () => {

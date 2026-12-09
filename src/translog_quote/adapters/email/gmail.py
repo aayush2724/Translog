@@ -822,6 +822,7 @@ class GmailEmailSource:
         quarantined_ids: frozenset[str] | None = None,
         terminal_skips: Mapping[str, tuple[str, datetime | None, datetime]] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        pdf_quote_text: bool = False,
     ) -> None:
         if not mailbox_address:
             raise PermanentFailure(
@@ -829,6 +830,7 @@ class GmailEmailSource:
             )
         self._transport = transport
         self._mailbox_address = mailbox_address
+        self._pdf_quote_text = pdf_quote_text
         self._employee_review_addresses = {
             address.strip().casefold(): signer.strip().casefold()
             for address, signer in (employee_review_addresses or {}).items()
@@ -1271,12 +1273,17 @@ class GmailEmailSource:
             body, unreadable = "", True
         names: list[str] = []
         kinds: list[str] = []
+        pdf_text = ""
+        pdf_unreadable = False
+        gmail_id = str(msg.get("id", ""))
         for part in _attachment_parts(payload):
             filename = part.get("filename")
             names.append(safe_filename(filename if isinstance(filename, str) else ""))
             kinds.append(str(part.get("mimeType", "")).lower()[:80])
+            if self._pdf_quote_text and not pdf_text and kinds[-1] == "application/pdf":
+                text = self._pdf_text(gmail_id, part.get("body"))
+                pdf_text, pdf_unreadable = (text, False) if text else ("", True)
         labels = msg.get("labelIds")
-        gmail_id = str(msg.get("id", ""))
         return MailboxMessage(
             message_id=headers.get("message-id", ""),
             gmail_id=gmail_id,
@@ -1295,7 +1302,45 @@ class GmailEmailSource:
             body_unreadable=unreadable,
             attachment_names=tuple(names),
             attachment_kinds=tuple(kinds),
+            attachment_unreadable=pdf_unreadable,
+            attachment_text=pdf_text,
         )
+
+    def _pdf_text(self, gmail_id: str, body: object) -> str | None:
+        """The first quotation PDF's text (off unless ``pdf_quote_text``).
+        Within the per-poll GET budget and the size limit; never rendered."""
+        from translog_quote.adapters.email.pdf_quote import PDF_QUOTE_MAX_BYTES, pdf_quote_text
+
+        if not isinstance(body, dict):
+            return None
+        size = body.get("size")
+        if isinstance(size, int) and size > PDF_QUOTE_MAX_BYTES:
+            return None
+        data = body.get("data")
+        if not (isinstance(data, str) and data):
+            attachment_id = body.get("attachmentId")
+            if (
+                not isinstance(attachment_id, str)
+                or not _GMAIL_ID.fullmatch(attachment_id)
+                or not _GMAIL_ID.fullmatch(gmail_id)
+                or self._budget_spent()
+            ):
+                return None
+            self.last_gets += 1
+            try:
+                fetched = self._transport.get_json(
+                    f"messages/{gmail_id}/attachments/{attachment_id}"
+                )
+            except (_NotFound, ContractViolation, TransientFailure):
+                return None
+            data = fetched.get("data") if isinstance(fetched, dict) else None
+            if not isinstance(data, str):
+                return None
+        try:
+            raw = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+        except (binascii.Error, ValueError):
+            return None
+        return pdf_quote_text(raw)
 
     def _verified_employee_inbox(
         self, sender: str, headers: dict[str, str], labels: list[str]
