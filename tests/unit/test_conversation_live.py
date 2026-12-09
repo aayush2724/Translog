@@ -367,28 +367,84 @@ def test_mode_off_snapshot_is_unchanged_and_issues_no_ci_command() -> None:
     assert "business" not in payload
     assert payload == _snapshot(session)  # byte-for-byte the pre-M4 desk
     assert not [c for c in redis.commands[before:] if ":ci:" in c]
-    assert session.business_views() is None
+    assert session.conversation_rows() is None
+    assert session.conversation_decisions() == ()
+    assert all(r.conversation is None for r in session.requests.values())
 
 
-def test_with_the_engine_on_the_snapshot_carries_conserved_tiles() -> None:
+def _engine_with(store: Any, session: LiveSession, status: BusinessStatus, owner: str) -> Any:
+    request = _only(session)
+    engine = _StubEngine(store)
+    engine.rows = {
+        request.request_id: ConversationStatus(
+            request_id=request.request_id,
+            status=status,
+            owner=owner,  # type: ignore[arg-type]
+        )
+    }
+    session._engine = engine
+    return request
+
+
+@pytest.mark.parametrize(
+    ("status", "owner", "counted", "bucket", "outcome"),
+    [
+        # A delivered quotation and a commercially completed one stay distinct.
+        (BusinessStatus.QUOTED, "customer", 1, "quoted", "quotation_sent"),
+        (BusinessStatus.ACCEPTED, "none", 1, "quoted", "accepted"),
+        (BusinessStatus.CLOSED_WITHOUT_QUOTATION, "none", 1, "closed", None),
+        # Excluded correspondence and linked duplicates are not enquiries.
+        (BusinessStatus.EXCLUDED, "none", 0, None, None),
+        (BusinessStatus.LINKED, "none", 0, None, None),
+        # Ours to act on: back on Pending.
+        (BusinessStatus.NEW, "us", 1, "pending", None),
+    ],
+)
+def test_with_the_engine_on_the_existing_tiles_count_the_validated_outcome(
+    status: BusinessStatus, owner: str, counted: int, bucket: str | None, outcome: str | None
+) -> None:
     from translog_quote.interface.web.live_serialize import snapshot
 
     store = InMemoryStore()
     session = _session(_engine_on(_settings(WebCargoMode.MOCK)), store, CollectingEmailSink())
     session.poll()
-    request = _only(session)
-    engine = _StubEngine(store)
-    engine.rows = {
-        request.request_id: ConversationStatus(
-            request_id=request.request_id, status=BusinessStatus.QUOTED, owner="customer"
-        )
-    }
-    session._engine = engine
-    business = snapshot(session)["business"]
-    for tile, count in business["tiles"].items():
-        assert count == len(business["lists"][tile])
-    assert business["lists"]["awaiting_customer"] == [request.request_id]
-    assert business["statuses"][request.request_id]["source"] == "ci"
+    _engine_with(store, session, status, owner)
+    payload = snapshot(session)
+    counts = payload["counts"]
+    assert set(payload["business"]) == {"statuses", "selected_decisions"}  # no new tiles
+    assert counts["received"] == counted
+    assert counts["received"] == counts["pending"] + counts["quoted"] + counts["closed"]
+    if bucket is not None:
+        assert counts[bucket] == 1
+    if outcome is not None:
+        assert counts["outcome"][outcome] == 1
+
+
+def test_decision_history_is_read_once_and_only_for_the_open_request() -> None:
+    from translog_quote.interface.web.live_serialize import snapshot
+
+    store = InMemoryStore()
+    session = _session(_engine_on(_settings(WebCargoMode.MOCK)), store, CollectingEmailSink())
+    session.poll()
+    request = _engine_with(store, session, BusinessStatus.QUOTED, "customer")
+    reads = 0
+    real = store.ci_decisions
+
+    def counting() -> Any:
+        nonlocal reads
+        reads += 1
+        return real()
+
+    store.ci_decisions = counting  # type: ignore[method-assign]
+
+    session._decisions_cache = None
+    for _ in range(3):
+        listed = snapshot(session)
+    assert reads == 1  # cached until a decision is committed
+    assert listed["business"]["selected_decisions"] == []
+    opened = snapshot(session, selected=request.request_id)
+    assert "decisions" not in opened["business"]["statuses"][request.request_id]
+    assert reads == 1
 
 
 def test_mode_off_conversation_actions_issue_no_redis_command() -> None:

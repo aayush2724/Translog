@@ -278,6 +278,10 @@ class LiveRequest:
     final_reply_text: str | None = None
     resolution_note: str | None = None
     reconciliation: Reconciliation | None = None
+    #: The conversation engine's status row (M4), set in memory from the
+    #: analyzer's rows only while the engine is on; ``None`` otherwise, so every
+    #: desk rule is then exactly the legacy one. Never persisted.
+    conversation: Any = None
 
     last_manual_email: tuple[str, str, str] | None = None
     """The (recipient, subject, body) of the most recent operator-sent manual
@@ -473,6 +477,9 @@ class LiveSession:
     credential stops the session at construction rather than halfway through a
     client's enquiry.
     """
+
+    #: The cached ``ci:decisions`` read (engine on only); ``None`` means stale.
+    _decisions_cache: tuple[Any, ...] | None = None
 
     def __init__(
         self,
@@ -815,6 +822,7 @@ class LiveSession:
                 if not thread_id:
                     continue
                 analysis, outcome = self._engine.run(rid, thread_id=thread_id)
+                self._decisions_cache = None
             except TranslogError as exc:
                 self.last_poll_error = type(exc).__name__
                 return
@@ -867,7 +875,7 @@ class LiveSession:
         if self._engine is None or not isinstance(decision_id, str):
             return None
         found = next(
-            (d for d in self._ci_store.ci_decisions() if d.decision_id == decision_id), None
+            (d for d in self.conversation_decisions() if d.decision_id == decision_id), None
         )
         return found.request_id if found is not None else None
 
@@ -966,6 +974,7 @@ class LiveSession:
         """Bring this session's memory in line with a committed decision."""
         from translog_quote.domain.conversation.status import BusinessStatus
 
+        self._decisions_cache = None
         rid = record.request_id
         row = self._ci_store.ci_status(rid)
         if row is not None:
@@ -988,29 +997,22 @@ class LiveSession:
             else:
                 self._router.non_quotation_ids.discard(rid)
 
-    def business_views(self) -> tuple[list[Any], list[Any]] | None:
-        """§15.1 views of this mailbox's requests and its decision history, or
-        ``None`` while the engine is off (nothing read). Status rows come from
-        the analyzer's memory; the decisions are one ``ci:decisions`` read."""
-        if self._engine is None:
-            return None
-        from translog_quote.domain.conversation.business_view import business_view
-        from translog_quote.interface.web.live_serialize import freight_by_request, request_facts
+    def conversation_rows(self) -> dict[str, Any] | None:
+        """The analyzer's in-memory status rows, or ``None`` while the engine is
+        off. No Redis command: the rows are held by the analyzer."""
+        return None if self._engine is None else self._engine.rows
 
-        freight = freight_by_request(self.audit.events)
-        rows = self._engine.rows
-        views = [
-            business_view(
-                request_facts(
-                    r,
-                    account_id=self.account.account_id if self.account else "",
-                    freight=freight.get(rid, "air"),
-                ),
-                rows.get(rid),
-            )
-            for rid, r in self.requests.items()
-        ]
-        return views, list(self._ci_store.ci_decisions())
+    def conversation_decisions(self) -> tuple[Any, ...]:
+        """This mailbox's decision history, read once and kept until a decision
+        is committed here (an engine run, a desk action or a mirrored legacy
+        review). Empty, with nothing read, while the engine is off."""
+        if self._engine is None:
+            return ()
+        cached = self._decisions_cache
+        if cached is None:
+            cached = tuple(self._ci_store.ci_decisions())
+            self._decisions_cache = cached
+        return cached
 
     def _business_status(self, request_id: str) -> Any:
         """The stored business status, read only while the engine is on."""
@@ -2188,6 +2190,7 @@ class LiveSession:
                 request_id, kind=decision.kind, by=decision.by, note=decision.note
             )
             if mirrored is not None:
+                self._decisions_cache = None
                 row = self._ci_store.ci_status(request_id)
                 if row is not None:
                     self._engine.rows[request_id] = row

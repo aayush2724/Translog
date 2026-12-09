@@ -2377,26 +2377,40 @@ Customer sending stays disabled.
 
 #### M4 as implemented (2026-12-09, branch `m4/dashboard-integration`, PR #27, not merged or deployed)
 
-Owner decisions, 2026-12-09: the new §15.2 tiles stay hidden until M5; every
-conversation action needs an individual sign-in (the shared desk token is always
-refused); the A13 drill is deferred to M5/M6 and `mode` stays `Literal["off"]`;
-the registry is a reviewed config file with no admin UI.
+Owner decisions, 2026-12-09: every conversation action needs an individual
+sign-in (the shared desk token is always refused); the A13 drill is deferred to
+M5/M6 and `mode` stays `Literal["off"]`; the registry is a reviewed config file
+with no admin UI.
+
+**Revised frontend direction (owner, 2026-12-09, supersedes the §15.2 tiles and
+lists for M4–M6):** the existing desk is kept as it is: the four tiles
+(Received, Pending, Quotes sent, Closed without quotation), the statistics,
+Pending and Completed, search, the responsive layout, and Mark as resolved, Mark
+as unresolved and Open request. The engine works *behind* that interface: once
+validated and activated, the existing tiles, bands, outcome facets and archive
+count and group by the engine's status. No new KPI tiles, and no decision
+buttons on enquiry cards. Exceptional actions live in the request details,
+review actions in view, corrections folded under "Advanced corrections".
+Reversing an automatic closure is what Mark as unresolved does. The §15.2
+tile model (`business_view`, K-1..K-5) stays as the tested projection used by
+the replay and for any later reporting.
 
 | Component | Where | Notes |
 |---|---|---|
 | `business_view()`, tiles, K-1..K-5 | `domain/conversation/business_view.py` | Exclusive tiles, `count_identity`/root dedupe, window, excluded-by-category, quoted from decisions |
-| Snapshot `business` block | `live_serialize.business_block` | Added **only** when an account's engine is on. With `mode=off` the snapshot equals the previous one and no `ci:*` key is read (tested by equality and Redis command log) |
+| Engine behind the existing desk | `live_serialize.sync_conversation`, `counts_as_enquiry`, `stage_of`, `bucket_of`, `outcome_of` | Engine on only: each request carries its status row in memory (no Redis read). EXCLUDED and LINKED are not counted (excluded mail, automatic duplicates); "needs our action" is Pending, every other status Completed; QUOTED, AWAITING_CUSTOMER and ACCEPTED count as Quotes sent; ACCEPTED keeps its own outcome, so a delivered quotation and a commercially completed one stay distinct. With the engine off every rule is the legacy one |
+| Snapshot `business` block | `live_serialize.business_block` | Added **only** when an account's engine is on, and small: per request the status, owner, version, last decision, the closing decision Mark as unresolved reverses, and a pending suggestion; the full timeline only for the open request. Decisions come from one cached `ci:decisions` read per mailbox, refreshed only after a decision is committed. With `mode=off` the snapshot equals the previous one and no `ci:*` key is read (tested by equality and the Redis command log) |
 | §12.2 endpoints | `server._do_conversation_post`, `LiveSession.conversation_action`, `ConversationActions` | confirm, reject, override, reverse, link, unlink, excluded/restore. 401 for the shared login; 403 for a `by` that is not the signed-in user, an employee outside their own mailbox, or an admin cross-mailbox without a reason (the desk's required note serves as the reason unless `reason` is given); 409 when the engine is off (no read, no write) or the version is stale. `by` is always the sign-in, never the body. Every record carries actor, slot, role, request slot, cross-mailbox and reason; every action is reversible. Routing of a legacy "not a quotation" request follows its status: restore unblocks it, and reversing the restore blocks it again |
 | Legacy reconcile mirror | `LiveSession.reconcile_request` | Mirrored into `ci:decisions` only while the engine is on |
 | Identity and alias registry | `domain/conversation/registry.py`, `deploy/conversation-registry.example.json`, `TRANSLOG_CONVERSATION__REGISTRY_PATH` | Strict JSON (`extra="forbid"`); organisations are aliases, never roles; read only while the engine is on (tested: mode off never opens it); the loader raises on a missing or malformed file, so the engine is not built from it (tested on the loader) |
-| Desk UI | `static/live.js` (`businessPanel`, `sectionConversation`) | Rendered only when `business` is present. Evidence and notes via `textContent`; Automatic/Suggested/By a person badges; a note is required. Buttons for confirm, reject, reverse, restore and unlink. **Override and link have endpoints and tests but no buttons yet.** The Excluded list shows the first 50 rows with a pointer to the archive search (**not** `ARCHIVE_PAGE_MAX` paging) |
+| Desk UI | `static/live.js` (`sectionConversation`, `unresolvePanel`) | Dashboard unchanged (tested: identical buttons and text with the engine on). In the request details only, when `business` is present: a pending suggestion with its evidence and Confirm/Reject; the decision history in a closed fold; restore, unlink and reverse under a closed "Advanced corrections" fold. Mark as unresolved on an engine closure posts the reversal (sign-in identity, the reason as note); otherwise it is the legacy reopen. Override and link stay endpoint-only (admin/API). Excluded correspondence is found through the existing archive outcome filter, paged by `ARCHIVE_PAGE`/`ARCHIVE_PAGE_MAX`. Evidence and notes via `textContent` |
 | Historical replay | `interface/conversation_replay.py`, `adapters/store/readonly_redis.py` | Reads a local Redis copy through a read-only proxy (any write raises); seeds a scratch in-memory store; analyzer in shadow only; mailbox source is caller-supplied only (the CLI supplies none); report only under the git-ignored `evaluation/reports/`; local URLs only |
 | PDF quote text | `adapters/email/pdf_quote.py`, `TRANSLOG_CONVERSATION__PDF_QUOTE_TEXT` | **Off by default.** Lazy `pypdf`; ≤ 2 MiB, 5 pages, 16 000 chars; text appended after a marker to `current_text`, so spans are validated as usual (V2) |
 
 Acceptance, line by line:
 
 - **A12 (K-1..K-5):** met by seeded property tests (`test_business_view.py`, 200 seeds) and the endpoint/live tests.
-- **Engine-on snapshot size:** `business.statuses` carries each request's full decision timeline on every poll. Irrelevant while the engine is off; to be measured and trimmed (selected request only) before M5.
+- **Engine-on snapshot size:** resolved: timelines are sent only for the open request, and decisions are read once and cached.
 - **A13 (reversal drill):** deferred to M5/M6 (owner decision). Reversal is implemented and tested locally for every action.
 - **Historical replay report on the production copy, A1/A2 estimates and KPI deltas:** **open.** Validated only on synthetic Redis fixtures. Needs an authorised data copy (no production Redis or customer mail was accessed) and the M1-B labelled subset for A1/A2, which is itself blocked on company authorisation (D1) and labellers (D2); the report records A1/A2 as "not measured".
 - **Deviation, restore:** restore makes an attributed, reversible EXCLUDED → NEW decision, unblocks routing and places the request in "Needs our action". It does not re-run extraction automatically: re-routing the original through intake would duplicate the request. A person continues it from the desk.

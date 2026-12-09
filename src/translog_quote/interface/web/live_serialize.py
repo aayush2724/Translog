@@ -840,71 +840,91 @@ def request_facts(request: LiveRequest, *, account_id: str, freight: str) -> Any
     )
 
 
-def business_block(session: Any, *, account_filter: str | None = None) -> Json | None:
-    """The §15.2 tiles, or ``None`` when no session's engine is on. With the
-    engine off nothing is read and the snapshot gains no key: the desk is
-    unchanged (owner decision, 2026-12-09)."""
-    from translog_quote.domain.conversation.business_view import TILES, kpis
-
+def _engine_sessions(session: Any, account_filter: str | None = None) -> list[Any]:
     owners = getattr(session, "sessions", None)
     sessions = (
         [s for a, s in owners.items() if account_filter is None or a == account_filter]
         if isinstance(owners, dict)
         else [session]
     )
-    views: list[Any] = []
-    decisions: list[Any] = []
-    versions: dict[str, int] = {}
-    last: dict[str, str | None] = {}
+    return [s for s in sessions if callable(getattr(s, "conversation_rows", None))]
+
+
+def sync_conversation(session: Any) -> bool:
+    """Give each request its engine status row, in memory, so the desk's own
+    rules (counts, Pending/Completed, outcome, archive) use the validated
+    outcome. Returns whether any engine is on. With every engine off nothing
+    is read or changed, and every rule stays the legacy one."""
     on = False
-    for owner in sessions:
-        produce = getattr(owner, "business_views", None)
-        result = produce() if callable(produce) else None
-        if result is None:
+    for owner in _engine_sessions(session):
+        rows = owner.conversation_rows()
+        if rows is None:
             continue
         on = True
-        views.extend(result[0])
-        decisions.extend(result[1])
-        for rid, row in owner._engine.rows.items():
-            versions[rid] = row.version
-            last[rid] = row.last_decision_id
+        for rid, request in owner.requests.items():
+            request.conversation = rows.get(rid)
+    return on
+
+
+def business_block(
+    session: Any, *, selected: str | None = None, account_filter: str | None = None
+) -> Json | None:
+    """What the request details need about conversation outcomes, or ``None``
+    when no session's engine is on (nothing read; the snapshot gains no key).
+
+    Deliberately small (revised M4 direction, 2026-12-09): no extra tiles or
+    lists (the existing desk counts already use the engine's status). Per
+    request only the status, the row version and what Mark as unresolved and
+    a pending suggestion need; the full decision timeline only for the
+    request that is open. Decisions come from each session's cached read."""
+    from translog_quote.domain.conversation.status import CLOSED_STATUSES
+
+    statuses: dict[str, Json] = {}
+    timeline: list[Json] = []
+    on = False
+    for owner in _engine_sessions(session, account_filter):
+        rows = owner.conversation_rows()
+        if rows is None:
+            continue
+        on = True
+        decisions = owner.conversation_decisions()
+        by_id = {d.decision_id: d for d in decisions}
+        superseded = {d.supersedes for d in decisions if d.supersedes}
+        open_suggestion: dict[str, Any] = {}
+        for d in decisions:
+            if d.level == "suggest" and d.decision_id not in superseded:
+                open_suggestion[d.request_id] = d
+        for rid, row in rows.items():
+            last = by_id.get(row.last_decision_id) if row.last_decision_id else None
+            suggestion = open_suggestion.get(rid)
+            if suggestion is not None and suggestion.decision_id == row.last_decision_id:
+                suggestion = None
+            statuses[rid] = {
+                "status": row.status.value,
+                "owner": row.owner,
+                "version": row.version,
+                "last_decision_id": row.last_decision_id,
+                # A closing decision Mark as unresolved reverses (§12.3).
+                "closure": (
+                    row.last_decision_id
+                    if last is not None
+                    and row.status in CLOSED_STATUSES
+                    and last.category != "reverse"
+                    else None
+                ),
+                "suggestion": _decision_json(suggestion) if suggestion is not None else None,
+            }
+        if selected is not None and selected in rows:
+            timeline = [
+                _decision_json(d)
+                for d in sorted(
+                    (d for d in decisions if d.request_id == selected),
+                    key=lambda d: (d.at.isoformat() if d.at else "", d.decision_id),
+                )
+            ]
     if not on:
         return None
-    totals = kpis(views, decisions=decisions)
-    timelines: dict[str, list[Json]] = {}
-    for d in sorted(decisions, key=lambda d: (d.at.isoformat() if d.at else "", d.decision_id)):
-        timelines.setdefault(d.request_id, []).append(_decision_json(d))
-    superseded = {d.supersedes for d in decisions if d.supersedes}
-    return {
-        "tiles": {tile: totals.count(tile) for tile in TILES},
-        "lists": {tile: list(totals.lists[tile]) for tile in TILES},
-        "received": len(totals.received),
-        "quoted": list(totals.quoted),
-        "by_freight": totals.by_freight,
-        "excluded_by_category": totals.excluded_by_category,
-        "statuses": {
-            v.request_id: {
-                "status": v.status.value,
-                "owner": v.owner,
-                "source": v.source,
-                "tile": v.tile,
-                "version": versions.get(v.request_id, 0),
-                "last_decision_id": last.get(v.request_id),
-                "suggestion": next(
-                    (
-                        entry
-                        for entry in reversed(timelines.get(v.request_id, []))
-                        if entry["level"] == "suggest"
-                        and entry["decision_id"] not in superseded
-                        and entry["decision_id"] != last.get(v.request_id)
-                    ),
-                    None,
-                ),
-                "decisions": timelines.get(v.request_id, []),
-            }
-            for v in views
-        },
-    }
+    return {"statuses": statuses, "selected_decisions": timeline}
 
 
 def _decision_json(decision: Any) -> Json:
@@ -979,7 +999,33 @@ def empty_desk_counts() -> Json:
     }
 
 
+#: Engine statuses that are never a counted enquiry: excluded correspondence
+#: and a follow-up linked to its canonical enquiry (automatic duplicates).
+_ENGINE_NOT_COUNTED = frozenset({"EXCLUDED", "LINKED"})
+#: Engine statuses that mean a quotation was delivered. ACCEPTED is the
+#: commercial outcome after delivery and stays distinct (its own outcome).
+_ENGINE_QUOTED = frozenset({"QUOTED", "AWAITING_CUSTOMER", "ACCEPTED"})
+_ENGINE_OUTCOME = {
+    "QUOTED": "quotation_sent",
+    "AWAITING_CUSTOMER": "quotation_sent",
+    "ACCEPTED": "accepted",
+    "DECLINED": "client_declined",
+    "EXCLUDED": "non_quotation",
+    "LINKED": "followup",
+}
+
+
+def _engine_status(request: LiveRequest) -> tuple[str, str] | None:
+    row = getattr(request, "conversation", None)
+    return None if row is None else (row.status.value, row.owner)
+
+
 def counts_as_enquiry(request: LiveRequest) -> bool:
+    engine = _engine_status(request)
+    if engine is not None:
+        # Evidence-validated classification (engine on only). A restored
+        # request counts again; a legacy review is superseded by its decision.
+        return engine[0] not in _ENGINE_NOT_COUNTED and not is_reopen_successor(request.request_id)
     if is_reopen_successor(request.request_id):
         # A reopened conversation is the same business as its original, which
         # already counts (M2-A, G5). Listed for a person, never counted twice.
@@ -1163,6 +1209,16 @@ def stage_of(request: LiveRequest) -> str:
     is on the Pending band — not settled, not restored already terminal — so
     a request in manual review is pending (a person owes it a decision) and
     the same request never shows in both bands."""
+    engine = _engine_status(request)
+    if engine is not None:
+        from translog_quote.domain.conversation.business_view import tile_of
+        from translog_quote.domain.conversation.status import BusinessStatus
+
+        # Ours to act on is Pending (R-VIS-3); everything else, a delivered
+        # quotation awaiting the customer included, is Completed, as the desk
+        # already files a sent quotation.
+        tile = tile_of(BusinessStatus(engine[0]), engine[1])  # type: ignore[arg-type]
+        return "pending" if tile == "needs_action" else "completed"
     return "completed" if request.is_settled or request.history else "pending"
 
 
@@ -1174,6 +1230,11 @@ def bucket_of(request: LiveRequest) -> str:
     pending even if its state is otherwise a quoted one."""
     if stage_of(request) == "pending":
         return "pending"
+    engine = _engine_status(request)
+    if engine is not None and engine[0] in _ENGINE_QUOTED:
+        return "quoted"
+    if engine is not None and engine[0] == "CLOSED_WITHOUT_QUOTATION":
+        return "closed"
     if request.reconciliation is not None and (
         request.reconciliation.kind == "manual_quotation" or request.reconciliation.manually_quoted
     ):
@@ -1246,6 +1307,10 @@ ARCHIVE_PAGE = 25
 
 
 def outcome_of(request: LiveRequest) -> tuple[str, str]:
+    engine = _engine_status(request)
+    if engine is not None and engine[0] in _ENGINE_OUTCOME:
+        key = _ENGINE_OUTCOME[engine[0]]
+        return key, OUTCOME_LABELS[key]
     if request.reconciliation is not None:
         kind = request.reconciliation.kind
         return kind, OUTCOME_LABELS[kind]
@@ -1347,6 +1412,7 @@ def archive(
         ]
     else:
         owners = [(None, session)]
+    sync_conversation(session)
     text = query.text.casefold().strip()
     first_seen_of = {account: first_seen_by_request(sess.audit.events) for account, sess in owners}
     markers = {account: sea_markers_by_request(sess.audit.events) for account, sess in owners}
@@ -2104,6 +2170,7 @@ def snapshot(
     """Everything the browser may know, in one shape (see :func:`_snapshot`).
     With the conversation engine on, a ``business`` block is added (§15.2);
     with it off the payload is exactly what it was before M4."""
+    on = sync_conversation(session)
     payload = _snapshot(
         session,
         selected=selected,
@@ -2112,7 +2179,9 @@ def snapshot(
         show_handler=show_handler,
         account_filter=account_filter,
     )
-    business = business_block(session, account_filter=account_filter)
+    business = (
+        business_block(session, selected=selected, account_filter=account_filter) if on else None
+    )
     if business is not None:
         payload["business"] = business
     return payload

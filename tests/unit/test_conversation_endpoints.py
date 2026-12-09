@@ -337,3 +337,53 @@ def test_an_unknown_suggestion_is_refused_without_a_write(desk: DemoServer) -> N
         )
         assert status == 409
     assert _ledger(desk) == []
+
+
+def test_mark_as_unresolved_reverses_a_closing_decision(desk: DemoServer) -> None:
+    """The desk offers Mark as unresolved for a decision that closed the
+    request; posting the reversal brings it back to Pending, attributed."""
+    _seed(desk, engine=True)
+    cookie = _signup_cookie(desk, "opa@example.com")
+    status, payload, _ = call(
+        desk, "POST", "/api/live/conversation/override", _override(A), cookie=cookie
+    )
+    assert status == 200, payload
+    closing = _ledger(desk)[-1]
+    entry = payload["business"]["statuses"][A]
+    assert entry["closure"] == closing.decision_id
+    status, payload, _ = call(
+        desk,
+        "POST",
+        "/api/live/conversation/reverse",
+        {
+            "request_id": A,
+            "decision_id": entry["closure"],
+            "note": "The customer is still deciding.",
+            "expected_version": entry["version"],
+        },
+        cookie=cookie,
+    )
+    assert status == 200, payload
+    assert payload["business"]["statuses"][A]["closure"] is None
+    row = next(r for r in payload["requests"] if r["request_id"] == A)
+    assert row["stage"] == "pending"
+    assert _ledger(desk)[-1].by == "opa@example.com"
+
+
+def test_excluded_correspondence_pages_through_the_existing_archive(desk: DemoServer) -> None:
+    _seed(desk, engine=True)
+    cookie = _signup_cookie(desk, "opa@example.com")
+    status, payload, _ = call(
+        desk,
+        "POST",
+        "/api/live/conversation/override",
+        _override(A, to_status="EXCLUDED", reason_category="newsletter"),
+        cookie=cookie,
+    )
+    assert status == 200, payload
+    assert payload["counts"]["received"] == 1  # A2 only: excluded is not an enquiry
+    status, archive, _ = call(
+        desk, "GET", "/api/live/archive?outcome=non_quotation&limit=1", cookie=cookie
+    )
+    assert status == 200
+    assert archive["total"] == 1 and [i["request_id"] for i in archive["items"]] == [A]

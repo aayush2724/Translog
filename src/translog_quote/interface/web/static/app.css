@@ -688,14 +688,8 @@ details.excluded ul { margin: 0.5rem 0 0; padding-left: 1.3rem; font-size: 0.86r
   html { scroll-behavior: auto; }
 }
 
-/* Conversation outcomes (M4). Rendered only while the conversation engine is on. */
-.business-tiles { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
-.business-tile { display: flex; flex-direction: column; min-width: 120px; padding: 8px 12px; border: 1px solid var(--stone); border-radius: 8px; }
-.business-tile-count { font-size: 1.4rem; font-weight: 600; }
-.business-tile-label { color: var(--muted); font-size: 0.85rem; }
-.excluded-list { list-style: none; padding: 0; margin: 0; }
-.excluded-row { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--stone); }
-.decision-timeline { list-style: none; padding: 0; margin: 12px 0 0; }
+/* Conversation outcomes (M4): request details only. Rendered only while the conversation engine is on. */
+.decision-timeline { list-style: none; padding: 0; margin: 8px 0 0; }
 .decision { padding: 6px 0; border-bottom: 1px solid var(--stone); display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
 .decision-note { flex-basis: 100%; margin: 2px 0; }
 .evidence { flex-basis: 100%; margin: 4px 0; padding: 4px 8px; border-left: 3px solid var(--stone-strong); white-space: pre-wrap; }
