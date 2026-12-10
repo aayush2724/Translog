@@ -78,3 +78,27 @@ in the ledger) but the older release will not show them until the hotfix runs ag
 Revoked grants only recover through a new Gmail consent: admin console -> Reconnect on the
 slot -> single-use link (72 h) -> the employee consents with the same Google account.
 While the OAuth app is in Testing mode every grant expires after 7 days.
+
+## Ambiguous messages (`ambiguous-messages` hash)
+
+A message whose headers place it in more than one known request is never merged into a
+guess. It is recorded in `translog:store:<namespace>:ambiguous-messages` (field = Gmail id,
+value = JSON `HeldReplyRecord` with `reason=ambiguous_correlation`, `candidates`, and the
+resolution state), shown in the request's manual-review area, and the mailbox checkpoint
+may pass it once that write has succeeded.
+
+**Redis commands used, nothing else:** `HGETALL` at start-up; `HSET` and `HDEL` in one
+non-transactional pipeline on change. The same per-mailbox namespace pattern that already
+admits `held-replies` admits this key. The prepared probe is
+`acl_probe_ambiguous_remote.py` in the ops folder (not run by default; owner approves it).
+
+**Rollback.** The previous release (`e70241b`) never reads this hash, and its strict
+`held-replies` schema would reject extra fields, which is why the records are kept apart.
+Before rolling back, pause automation and set each mailbox's watermark to the value printed
+by `rollback_floor_remote.py`. It now takes the older of the held-reply floor and the floor
+for ambiguous records still open or dismissed (applied ones have a durable thread, so the
+older release already treats them as handled). Never advance a watermark during rollback.
+
+**Reversal.** A dismissal is reversed with *Reopen*. An attachment already went through the
+normal reply path and is not silently undone: *Flag as wrongly placed* shows it to the
+request's reviewer as disputed (with who and why) until a person clears the flag.

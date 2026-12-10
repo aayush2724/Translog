@@ -1993,6 +1993,69 @@ function canMarkResolved(request) {
   ].includes(request.status.state);
 }
 
+function sectionAmbiguous(detail) {
+  /* A message whose headers point at this request AND another. The system kept it
+     and decided nothing; a named person chooses. Shown inside the request's own
+     manual-review area, never as a new request and never counted in the totals. */
+  const items = detail.ambiguous_messages || [];
+  if (!items.length) return null;
+  const short = (id) => (id || "").split(":").pop();
+  const rows = items.map((item) => {
+    const when = item.received_at ? ` received ${fmtStamp(item.received_at)}` : "";
+    const ref = el("code", null, item.ref);
+    if (item.state === "decided") {
+      const why = el("input", {
+        class: "approver-input", type: "text", "aria-label": "What is wrong with this placement",
+        placeholder: "What is wrong?",
+        onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+      });
+      return el("div", { class: "ambiguous-item" },
+        el("p", null, ref, ` — a person attached this message to ${short(item.attached_to)}.`),
+        el("label", { class: "note-label" }, "If that was wrong", why),
+        el("div", { class: "decision-actions" },
+          button("Flag as wrongly placed", "secondary",
+            () => post("ambiguous/escalate", { ref: item.ref, note: why.value || "" },
+              "Flagging…", detail.request_id), !canDecide())));
+    }
+    if (item.state === "disputed") {
+      return el("div", { class: "ambiguous-item" },
+        el("p", null, ref, ` — placed${item.attached_to ? " in " + short(item.attached_to) : ""}; ` +
+          "flagged as wrongly placed. Review it before relying on this request."),
+        el("div", { class: "decision-actions" },
+          button("Clear the flag", "secondary",
+            () => post("ambiguous/escalate", { ref: item.ref, clear: true },
+              "Clearing…", detail.request_id), !canDecide())));
+    }
+    const note = el("input", {
+      class: "approver-input", type: "text", "aria-label": "Note (optional)",
+      placeholder: "Note (optional)",
+      onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+    });
+    const attach = (target) => button(`Belongs to ${short(target)}`, "secondary",
+      () => post("ambiguous/resolve",
+        { ref: item.ref, action: "attach", note: note.value || "" },
+        "Attaching…", target), !canDecide());
+    return el("div", { class: "ambiguous-item" },
+      el("p", null, ref, `${when}. Its headers match ${item.candidates.length} requests.`),
+      el("label", { class: "note-label" }, "Note", note),
+      el("div", { class: "decision-actions" },
+        ...item.candidates.map(attach),
+        button("Start a new enquiry", "secondary",
+          () => post("ambiguous/resolve",
+            { ref: item.ref, action: "new_enquiry", note: note.value || "" },
+            "Starting…", detail.request_id), !canDecide()),
+        button("Not a shipment message", "secondary",
+          () => post("ambiguous/resolve",
+            { ref: item.ref, action: "dismiss", note: note.value || "" },
+            "Dismissing…", detail.request_id), !canDecide())));
+  });
+  return card([el("h2", null, "Message awaiting a decision"), pill("NEEDS A PERSON", "amber")],
+    el("p", null,
+      "A client message could belong to more than one request, so nothing was merged " +
+      "automatically. Nothing is sent. A name is required."),
+    ...rows);
+}
+
 function sectionManualReview(detail) {
   /* Why a person has to take over, in the model's own words. Rendered only
      for a request that was actually escalated; an empty card would imply a
@@ -2717,6 +2780,7 @@ function renderDetail() {
     sectionMerged(detail),
     ...(sectionLateMessages(detail) || []),
     sectionManualReview(detail),
+    sectionAmbiguous(detail),
     sectionRates(detail),
     sectionApproval(detail),
     sectionQuotation(detail),

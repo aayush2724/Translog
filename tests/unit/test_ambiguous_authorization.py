@@ -1,0 +1,71 @@
+"""Who may decide an ambiguous message: individually named, and only in their mailbox."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from translog_quote.interface.web import server
+from translog_quote.interface.web.live_session import LiveSequenceError
+
+KEY = "signing-key-for-tests"
+
+
+class StubLive:
+    def __init__(self, owner: dict[str, str]) -> None:
+        self.owner = owner
+
+    def ambiguous_account(self, ref: str) -> str:
+        if ref not in self.owner:
+            raise LiveSequenceError("There is no ambiguous message with that reference.")
+        return self.owner[ref]
+
+
+def handler(username: str | None):
+    sent: list[tuple[dict[str, object], int]] = []
+    cookie = None
+    if username is not None:
+        cookie = f"{server._SESSION_COOKIE}={server._mint_user_session(KEY, username)}"
+    stub = SimpleNamespace(
+        headers={"Cookie": cookie} if cookie else {},
+        _dashboard_credential=lambda: SimpleNamespace(key=KEY),
+        _send_json=lambda payload, status=200: sent.append((payload, status)),
+    )
+    return stub, sent
+
+
+def authorize(stub, live, slot, body) -> bool:
+    return server.DemoRequestHandler._authorize_ambiguous(stub, live, slot, body)
+
+
+def test_the_audited_name_is_the_signed_in_person_not_the_one_in_the_body() -> None:
+    stub, _ = handler("sam@example.test")
+    body: dict[str, object] = {"ref": "r1", "by": "someone else"}
+    assert authorize(stub, StubLive({"r1": "f"}), None, body)
+    assert body["by"] == "sam@example.test"
+
+
+def test_a_mailbox_operator_cannot_touch_another_mailboxs_message() -> None:
+    stub, sent = handler("sam@example.test")
+    live = StubLive({"r1": "g"})
+    assert not authorize(stub, live, "f", {"ref": "r1"})
+    assert sent == [({"error": "unauthorized"}, 403)]
+
+
+def test_an_unknown_reference_reveals_nothing_to_a_scoped_operator() -> None:
+    stub, sent = handler("sam@example.test")
+    assert not authorize(stub, StubLive({}), "f", {"ref": "nope"})
+    assert sent == [({"error": "unauthorized"}, 403)]
+
+
+def test_a_scoped_operator_cannot_attach_to_a_request_of_another_mailbox() -> None:
+    stub, sent = handler("sam@example.test")
+    live = StubLive({"r1": "f"})
+    body = {"ref": "r1", "action": "attach", "request_id": "g:R-1"}
+    assert not authorize(stub, live, "f", body)
+    assert sent[0][1] == 403
+    assert authorize(stub, live, "f", {"ref": "r1", "action": "attach", "request_id": "f:R-1"})
+
+
+def test_the_all_accounts_session_may_act_on_any_mailbox() -> None:
+    stub, _ = handler(None)
+    assert authorize(stub, StubLive({"r1": "g"}), None, {"ref": "r1"})

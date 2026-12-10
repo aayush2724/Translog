@@ -486,6 +486,41 @@ class MultiAccountSession:
     def close_clarification(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
         return self._owner(request_id).close_clarification(request_id, by=by, note=note)
 
+    def ambiguous_for(self, request_id: str) -> list[dict[str, object]]:
+        try:
+            return self._owner(request_id).ambiguous_for(request_id)
+        except LiveSequenceError:
+            return []
+
+    def _ambiguous_owner(self, ref: str) -> LiveSession:
+        for session in self.sessions.values():
+            try:
+                session._ambiguous_by_ref(ref)
+            except LiveSequenceError:
+                continue
+            return session
+        raise LiveSequenceError("There is no ambiguous message with that reference.")
+
+    def resolve_ambiguous(
+        self, ref: str, *, by: str, action: str, request_id: str | None = None, note: str = ""
+    ) -> None:
+        self._ambiguous_owner(ref).resolve_ambiguous(
+            ref, by=by, action=action, request_id=request_id, note=note
+        )
+
+    def ambiguous_account(self, ref: str) -> str:
+        """The mailbox (account id) that owns an ambiguous message."""
+        for account_id, session in self.sessions.items():
+            if session.ambiguous_exists(ref):
+                return account_id
+        raise LiveSequenceError("There is no ambiguous message with that reference.")
+
+    def escalate_ambiguous(self, ref: str, *, by: str, note: str, clear: bool = False) -> None:
+        self._ambiguous_owner(ref).escalate_ambiguous(ref, by=by, note=note, clear=clear)
+
+    def reopen_ambiguous(self, ref: str, *, by: str, note: str = "") -> None:
+        self._ambiguous_owner(ref).reopen_ambiguous(ref, by=by, note=note)
+
     def close(self) -> None:
         """Release every account session's pooled connections."""
         with self._pending_lock:
