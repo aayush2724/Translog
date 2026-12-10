@@ -625,6 +625,14 @@ class LiveSession:
         # record (what is actually holding the checkpoint) and whether the last
         # read stopped early on its budget.
         self._oldest_pinned_at: datetime.datetime | None = None
+        #: Messages the router refused to record (ambiguous correlation and similar):
+        #: id -> (checkpoint time, reason code). Kept only to *explain* a held
+        #: checkpoint; it never changes what is held or released.
+        self._unrecorded: dict[str, tuple[datetime.datetime, str]] = {}
+        #: What the checkpoint is held behind now (content-free), for logs and tests.
+        self.pin_blocker: dict[str, str] | None = None
+        self._pin_logged: tuple[str, str] | None = None
+        self._pin_logged_at: datetime.datetime | None = None
         self._scan_incomplete = False
         self._intake_writes: dict[str, Callable[[], None]] = {}
         self._polls_without_progress = 0
@@ -1207,6 +1215,8 @@ class LiveSession:
             and request.enquiry.message_id not in committed
         )
         self._oldest_pinned_at = min(uncommitted) if uncommitted else None
+        self._unrecorded = {m: v for m, v in self._unrecorded.items() if m not in committed}
+        self._explain_pin(in_scope, committed)
         if uncommitted:
             watermark = min(uncommitted)
         elif examined is not None or in_scope:
@@ -1222,6 +1232,82 @@ class LiveSession:
             watermark = min(watermark, previous)
         if watermark != previous:
             self._demonstration.record_watermark(watermark)
+
+    _PIN_LOG_EVERY = timedelta(hours=1)
+
+    def _explain_pin(self, in_scope: list[RawEmail], committed: set[str]) -> None:
+        """Name what the checkpoint is held behind: a hash, a time and a reason.
+
+        Diagnostic only: it reads state and logs; it changes no decision. Never
+        includes an address, subject, body or credential.
+        """
+        pinned = self._oldest_pinned_at
+        if pinned is None:
+            self.pin_blocker = None
+            self._pin_logged = None
+            return
+        kind, ident, reason = "unknown", "", "unaccounted"
+        match = next(
+            (mid for mid, at in self._intake_checkpoints.items() if at == pinned), None
+        ) or next(
+            (
+                e.message_id
+                for e in in_scope
+                if e.message_id not in committed and self._checkpoint_time(e) == pinned
+            ),
+            None,
+        )
+        if match is not None:
+            kind, ident = "message", match
+            if match in self._unrecorded:
+                reason = self._unrecorded[match][1]
+            elif self._extraction_held(match):
+                reason = "extraction_held"
+            elif self._outbound_held(match):
+                reason = "outbound_held"
+            elif match in self._deferred_replies or any(
+                r.message_id == match for r in self._held.values()
+            ):
+                reason = "deferred_reply"
+            elif match in self._routed:
+                reason = "routed_without_durable_thread"
+            else:
+                reason = "read_not_yet_recorded"
+        else:
+            for request_id, draft in self._draft_snapshots.items():
+                if draft.checkpoint_at == pinned:
+                    kind, ident, reason = "draft", request_id, "draft_snapshot_not_accounted"
+                    break
+            else:
+                for request in self.requests.values():
+                    if (
+                        request.state is RequestState.NEEDS_INFO
+                        and request.enquiry is not None
+                        and self._checkpoint_time(request.enquiry) == pinned
+                    ):
+                        kind, ident, reason = "needs_info", request.request_id, "needs_info_enquiry"
+                        break
+        digest = sha256(ident.encode()).hexdigest()[:12] if ident else ""
+        self.pin_blocker = {
+            "kind": kind,
+            "id_hash": digest,
+            "at": pinned.isoformat(),
+            "reason": reason,
+        }
+        now = self._clock.now()
+        key = (digest, reason)
+        if self._pin_logged != key or (
+            self._pin_logged_at is None or now - self._pin_logged_at >= self._PIN_LOG_EVERY
+        ):
+            self._pin_logged, self._pin_logged_at = key, now
+            _log.warning(
+                "Checkpoint held: account=%s kind=%s id_hash=%s checkpoint=%s reason=%s",
+                self.account.account_id if self.account else "default",
+                kind,
+                digest,
+                pinned.isoformat(),
+                reason,
+            )
 
     def _persist_new_quarantines(self) -> bool:
         """Merge parse failures from this poll into the durable quarantine store.
@@ -2884,6 +2970,14 @@ class LiveSession:
             )
             return
         if routed.was_refused or routed.outcome is None or routed.request_id is None:
+            # Nothing is recorded for this message, so it keeps the checkpoint where
+            # it is. Remember why, without its content, so the hold can be explained.
+            reason = (
+                "ambiguous_correlation"
+                if routed.needs_manual_review and routed.request_id is None
+                else "refused_unrecorded"
+            )
+            self._unrecorded[email.message_id] = (self._checkpoint_time(email), reason)
             return
 
         outcome = routed.outcome
