@@ -16,7 +16,6 @@ from tests.unit.test_checkpoint_independence import (
 
 from translog_quote.pipeline.inbound import RoutedMessage
 
-
 pytestmark = pytest.mark.usefixtures("redis")
 
 
