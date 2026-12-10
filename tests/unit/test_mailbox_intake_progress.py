@@ -107,7 +107,10 @@ def test_terminal_internal_skips_survive_restart_in_isolated_redis(redis_client,
     first.poll()
     first_gets = list(inbox.gets)
     assert len(first_gets) == 50
-    assert len(first._demonstration.terminal_skips) == 50
+    # The newest message (the real enquiry) is read in the first poll through the slice
+    # reserved for new mail, so 49 of the 50 gets are internal skips, not 50.
+    assert len(first._demonstration.terminal_skips) == 49
+    assert "client" in first_gets
     assert redis_client.ttl("translog:store:default:terminal-skips") > 0
 
     restarted, extractor = live_session(inbox, tmp_path, budget=50)
@@ -118,7 +121,7 @@ def test_terminal_internal_skips_survive_restart_in_isolated_redis(redis_client,
         request.enquiry is not None and request.enquiry.message_id == "<client@example.test>"
         for request in restarted.requests.values()
     )
-    assert len(extractor.calls) == 1
+    assert len(extractor.calls) == 0  # handled in the first poll; not extracted twice
 
 
 def test_new_arrival_during_pagination_is_read_on_next_fixed_horizon(monkeypatch) -> None:
@@ -332,7 +335,9 @@ def test_untrusted_date_header_cannot_move_gmail_checkpoint_past_unexamined_mail
     assert session.demonstration.last_poll_watermark == START
     assert inbox.gets == ["old"]
     session.poll()
-    assert session.demonstration.last_poll_watermark == START + timedelta(minutes=1)
+    # Both messages are now examined and the draft for the first is saved, so nothing
+    # unaccounted holds the checkpoint any more (it used to wait behind the draft).
+    assert session.demonstration.last_poll_watermark == START + timedelta(minutes=2)
 
 
 def test_duplicate_rfc_message_in_one_batch_creates_one_draft(redis_client, tmp_path) -> None:
@@ -347,7 +352,9 @@ def test_duplicate_rfc_message_in_one_batch_creates_one_draft(redis_client, tmp_
 
     assert len(extractor.calls) == len(session.requests) == 1
     assert next(iter(session.requests.values())).messages == ["<client@example.test>"]
-    assert session.demonstration.last_poll_watermark == START + timedelta(minutes=1)
+    # The duplicate shares the draft's RFC id, so it is already accounted for and the
+    # checkpoint moves through both rather than waiting behind the unsent draft.
+    assert session.demonstration.last_poll_watermark == START + timedelta(minutes=2)
     assert session.last_poll_new == 1
 
 

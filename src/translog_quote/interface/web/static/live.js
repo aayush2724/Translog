@@ -502,9 +502,12 @@ function renderLiveIndicator() {
   const problems = poll.mailbox_problems || [];
   const revoked = problems.filter((p) => p.needs_reauth);
   const named = (list) => list.map((p) => p.address || p.account || "a mailbox").join(", ");
-  indicator.className = failing ? "live live-stalled" : "live";
+  /* Reading, but not keeping up: a backlog being worked through, or mail with
+     no durable record holding the checkpoint back. Not a failure, and not "Live". */
+  const slow = problems.filter((p) => p.health === "backlog" || p.health === "limited_progress");
+  indicator.className = failing || (slow.length && !revoked.length) ? "live live-stalled" : "live";
   document.getElementById("live-label").textContent =
-    revoked.length ? "Mailbox down" : failing ? "Reconnecting" : syncing ? "Syncing mail" : "Live";
+    revoked.length ? "Mailbox down" : failing ? "Reconnecting" : slow.length ? "Catching up" : syncing ? "Syncing mail" : "Live";
   const checked = fmtStamp(poll.last_checked_at);
   indicator.setAttribute(
     "title",
@@ -512,7 +515,9 @@ function renderLiveIndicator() {
       ? `Not reading ${named(revoked)}: Google revoked its access. It will not recover until it is re-authorised.`
       : failing
       ? `${problems.length ? named(problems) : "The mailbox"} could not be reached on the last attempt. Retrying automatically.`
-      : checked
+      : slow.length
+        ? `${named(slow)} is reading but not yet caught up. New mail is still being read.`
+        : checked
         ? `Mailbox last checked ${checked}`
         : syncing ? "Showing saved requests while the mailbox syncs" : "Watching the mailbox"
   );

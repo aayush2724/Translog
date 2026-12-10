@@ -361,7 +361,14 @@ def test_a_revoked_mailbox_is_named_and_flagged_for_re_authorising(tmp_path: Pat
     ms.poll()
 
     problems = live_serialize.snapshot(ms)["poll"]["mailbox_problems"]  # type: ignore[index]
-    assert problems == [{"account": "alpha", "address": "alpha@example.com", "needs_reauth": True}]
+    assert problems == [
+        {
+            "account": "alpha",
+            "address": "alpha@example.com",
+            "needs_reauth": True,
+            "health": "auth_required",
+        }
+    ]
 
 
 def test_a_transient_poll_failure_is_named_but_not_flagged_for_re_authorising(
@@ -378,7 +385,14 @@ def test_a_transient_poll_failure_is_named_but_not_flagged_for_re_authorising(
     ms.poll()
 
     problems = live_serialize.snapshot(ms)["poll"]["mailbox_problems"]  # type: ignore[index]
-    assert problems == [{"account": "beta", "address": "beta@example.com", "needs_reauth": False}]
+    assert problems == [
+        {
+            "account": "beta",
+            "address": "beta@example.com",
+            "needs_reauth": False,
+            "health": "polling_failed",
+        }
+    ]
 
 
 def test_a_revoked_send_grant_is_flagged_while_the_read_side_polls_fine(tmp_path: Path) -> None:
@@ -394,7 +408,14 @@ def test_a_revoked_send_grant_is_flagged_while_the_read_side_polls_fine(tmp_path
 
     problems = live_serialize.snapshot(ms)["poll"]["mailbox_problems"]  # type: ignore[index]
 
-    assert problems == [{"account": "alpha", "address": "alpha@example.com", "needs_reauth": True}]
+    assert problems == [
+        {
+            "account": "alpha",
+            "address": "alpha@example.com",
+            "needs_reauth": True,
+            "health": "auth_required",
+        }
+    ]
     assert ms.sessions["alpha"].last_poll_error is None
 
 

@@ -44,6 +44,11 @@ _log = get_logger("interface.web.demonstration")
 DEMONSTRATION_FILE = "demonstration.json"
 QUARANTINE_FILE = "quarantine_records.json"
 TERMINAL_SKIPS_FILE = "terminal_skips.json"
+HELD_REPLIES_FILE = "held_replies.json"
+#: Far above any plausible backlog (the largest seen is ~230 unsent drafts). Over
+#: it, persisting refuses and the mailbox checkpoint holds, so mail is never
+#: dropped to stay under a cap.
+MAX_HELD_REPLY_RECORDS = 5_000
 MAX_TERMINAL_SKIP_RECORDS = 12_000
 TERMINAL_SKIP_TTL_SECONDS = 45 * 24 * 60 * 60
 
@@ -114,6 +119,36 @@ class TerminalSkipRecord(BaseModel):
     first_seen: datetime
 
 
+class HeldReplyRecord(BaseModel):
+    """A client message Gmail has delivered that cannot be applied *yet*.
+
+    It is a reply that arrived behind an unsent clarification draft (or whose
+    request is otherwise waiting on a person). The message is real mail that must
+    never be lost, but waiting for a human must not also freeze discovery: once
+    this record is durable the mailbox checkpoint may pass the message, and the
+    reply is fetched again **by Gmail id** when its request stops waiting.
+
+    No expiry on purpose. Unlike a terminal skip, dropping one of these silently
+    would lose customer mail.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    gmail_id: str
+    message_id: str
+    internal_ts: datetime | None = None
+    request_id: str | None = None
+    """The request this reply waits behind, when the pre-check could name it."""
+    first_seen: datetime
+    misses: int = 0
+    """Consecutive by-id reads Gmail answered with "not found". A 404 can be
+    transient, so the reply is kept and retried."""
+    unresolved: bool = False
+    """Set after repeated misses. The record is never dropped: it stays in the
+    ledger as customer correspondence a person must look at, retried slowly."""
+    next_attempt_at: datetime | None = None
+
+
 class Demonstration(BaseModel):
     """The demonstration in progress, if there is one."""
 
@@ -179,9 +214,11 @@ class DemonstrationFile:
         self._path = directory / DEMONSTRATION_FILE
         self._quarantine_path = directory / QUARANTINE_FILE
         self._terminal_skips_path = directory / TERMINAL_SKIPS_FILE
+        self._held_replies_path = directory / HELD_REPLIES_FILE
         self.current = self._load()
         self.quarantine_records: tuple[QuarantineRecord, ...] = self._load_quarantine()
         self.terminal_skips = self._load_terminal_skips()
+        self.held_replies = self._load_held_replies()
 
     @property
     def path(self) -> Path:
@@ -250,6 +287,40 @@ class DemonstrationFile:
         except OSError as exc:
             raise ContractViolation("Could not persist terminal Gmail skip records") from exc
         self.terminal_skips = {record.gmail_id: record for record in typed}
+
+    def _load_held_replies(self) -> dict[str, HeldReplyRecord]:
+        if not self._held_replies_path.exists():
+            return {}
+        try:
+            import json
+
+            raw = json.loads(self._held_replies_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, list) or len(raw) > MAX_HELD_REPLY_RECORDS:
+                raise ValueError("held reply record limit exceeded")
+            records = (HeldReplyRecord.model_validate(item) for item in raw)
+            return {record.gmail_id: record for record in records}
+        except (OSError, TypeError, ValueError) as exc:
+            # Unreadable means unknown, not empty: treating it as empty would let
+            # the checkpoint pass mail that only this ledger accounts for.
+            raise ContractViolation(
+                f"Could not load held reply records at {self._held_replies_path}"
+            ) from exc
+
+    def record_held_replies(self, records: tuple[HeldReplyRecord, ...]) -> None:
+        """Persist the full ledger of held replies before the checkpoint moves."""
+        import json
+
+        if len(records) > MAX_HELD_REPLY_RECORDS:
+            raise ContractViolation("Held reply record limit exceeded; mailbox checkpoint held")
+        try:
+            self._held_replies_path.parent.mkdir(parents=True, exist_ok=True)
+            self._held_replies_path.write_text(
+                json.dumps([record.model_dump(mode="json") for record in records]),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            raise ContractViolation("Could not persist held reply records") from exc
+        self.held_replies = {record.gmail_id: record for record in records}
 
     def _load(self) -> Demonstration:
         if not self._path.exists():
