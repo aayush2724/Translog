@@ -38,10 +38,14 @@ class AmbiguousCorrelation:
     person.
     """
 
-    __slots__ = ()
+    __slots__ = ("candidates",)
+
+    def __init__(self, candidates: tuple[str, ...] = ()) -> None:
+        #: The requests the headers point at, sorted, for a person to choose from.
+        self.candidates = candidates
 
     def __repr__(self) -> str:  # pragma: no cover - trivial
-        return "AmbiguousCorrelation()"
+        return f"AmbiguousCorrelation({self.candidates!r})"
 
 
 CorrelationResult = str | NewRequest | AmbiguousCorrelation

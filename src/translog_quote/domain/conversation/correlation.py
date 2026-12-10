@@ -64,7 +64,7 @@ class HeaderChainCorrelation:
             if len(owners) == 1:
                 return owners.pop()
             if len(owners) > 1:
-                return AmbiguousCorrelation()
+                return AmbiguousCorrelation(tuple(sorted(owners)))
         return result
 
     def correlate_headers(
@@ -81,7 +81,7 @@ class HeaderChainCorrelation:
                 # One message id claimed by two requests. Only reachable if the
                 # store was written inconsistently, but "impossible" is not a
                 # reason to merge into whichever one iterates first.
-                return AmbiguousCorrelation()
+                return AmbiguousCorrelation(tuple(sorted(owners)))
 
         if references:
             owners = _owners_of(references, threads)
@@ -90,7 +90,7 @@ class HeaderChainCorrelation:
             if len(owners) > 1:
                 # The chain spans two known requests and In-Reply-To did not
                 # settle it. A person decides which one this belongs to.
-                return AmbiguousCorrelation()
+                return AmbiguousCorrelation(tuple(sorted(owners)))
 
         # Either no correlating headers at all (a fresh enquiry), or headers
         # whose ancestors we have never seen (a reply to something outside this

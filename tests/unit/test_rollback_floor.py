@@ -29,3 +29,26 @@ def test_an_unplaceable_record_refuses_instead_of_guessing() -> None:
 
 def test_an_unset_watermark_stays_unset() -> None:
     assert rollback_watermark(None, [NOW]) is None
+
+
+def test_ambiguous_records_an_older_release_cannot_see_set_the_floor() -> None:
+    from translog_quote.ops.rollback_floor import ambiguous_floor_stamps
+
+    old, mid = NOW - timedelta(days=7), NOW - timedelta(days=3)
+    stamps = ambiguous_floor_stamps(
+        [
+            (old, None),  # waiting for a person
+            (mid, "dismissed"),  # an older release has no memory of the dismissal
+            (NOW - timedelta(days=20), "attached:f:R1"),  # applied: its thread is durable
+            (NOW - timedelta(days=30), "new_enquiry"),
+        ]
+    )
+    assert stamps == [old, mid]
+    assert rollback_watermark(NOW, stamps) == old - SAFETY_MARGIN
+
+
+def test_an_ambiguous_record_with_no_timestamp_refuses_the_floor() -> None:
+    from translog_quote.ops.rollback_floor import ambiguous_floor_stamps
+
+    with pytest.raises(ValueError, match="rollback floor is unknown"):
+        rollback_watermark(NOW, ambiguous_floor_stamps([(None, None)]))

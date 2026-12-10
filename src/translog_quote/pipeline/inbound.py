@@ -85,9 +85,17 @@ class RoutedMessage:
     """Set when this message opened, or belongs to, a linked successor of a
     settled request: the request it reopened (M2-A, G5)."""
 
+    candidates: tuple[str, ...] = ()
+    """For an ambiguous message: the requests its headers point at, sorted. Only
+    ever a list for a person to choose from; nothing was merged into any of them."""
+
     @property
     def was_refused(self) -> bool:
         return self.outcome is None
+
+
+NEW_ENQUIRY = "<new-enquiry>"
+"""``resolved_to`` value meaning a person decided the message starts a new request."""
 
 
 def is_shipment_status(subject: str) -> bool:
@@ -129,8 +137,14 @@ class InboundRouter:
         *,
         unsent_reply_to: str | None = None,
         facts: InboundFacts = NO_FACTS,
+        resolved_to: str | None = None,
     ) -> RoutedMessage:
         """Place one message and process it. Never merges into a maybe.
+
+        ``resolved_to`` is a named person's decision about an ambiguous message
+        (:data:`NEW_ENQUIRY` or the id of one of its candidates). It replaces the
+        correlation step only; everything after it runs exactly as for any reply.
+        The router still never chooses by itself.
 
         ``facts`` is what the mail adapter saw that ``RawEmail`` cannot carry:
         attachments and the auto-submitted marker (M2-A). They only ever make a
@@ -143,6 +157,8 @@ class InboundRouter:
             for t in self._store.all_threads()
         )
         decision = self._policy.correlate(email, threads)
+        if resolved_to is not None:
+            decision = NewRequest() if resolved_to == NEW_ENQUIRY else resolved_to
         if isinstance(decision, str):
             decision = self.followup_aliases.get(decision, decision)
             # A reply into a conversation that was reopened goes to its newest
@@ -163,6 +179,7 @@ class InboundRouter:
                     "The reply's headers place it in more than one known request. "
                     "A person must decide which enquiry it answers."
                 ),
+                candidates=decision.candidates,
             )
 
         subject = (

@@ -41,6 +41,7 @@ def test_an_ambiguous_message_holds_the_checkpoint_and_is_named_without_content(
     session = make_session(inbox, tmp_path)
     victim = "<mystery77@example.test>"
     session._router.route = _ambiguous(session._router.route, victim)  # type: ignore[method-assign]
+    session._hold_ambiguous = lambda *_a: None  # type: ignore[method-assign]  # no Gmail id: stays unrecorded
 
     with caplog.at_level(logging.WARNING):
         session.poll()
@@ -61,6 +62,7 @@ def test_the_same_pin_is_logged_once_not_every_poll(tmp_path, caplog) -> None:
     inbox = DatedInbox([["ambiguous", "enquiry"]])
     session = make_session(inbox, tmp_path)
     session._router.route = _ambiguous(session._router.route, "<ambiguous@example.test>")  # type: ignore[method-assign]
+    session._hold_ambiguous = lambda *_a: None  # type: ignore[method-assign]
     with caplog.at_level(logging.WARNING):
         for _ in range(4):
             session.poll()
