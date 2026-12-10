@@ -67,7 +67,7 @@ def test_duplicate_delivery_keeps_one_record_and_one_audit_event(tmp_path) -> No
     for _ in range(3):
         session.poll()
     assert len(ambiguous_records(session)) == 1
-    held = [e for e in session.audit.events if e.event.value == "ambiguous_message_held"]
+    held = [e for e in session.audit.events if e.detail.get("kind") == "ambiguous_message_held"]
     assert len(held) == 1
     assert "example.test" not in str(held[0].detail)
 
@@ -87,7 +87,7 @@ def test_a_failed_write_holds_the_checkpoint_and_nothing_is_announced(
         patched.setattr(session._demonstration, "record_held_replies", boom)
         session.poll()
     assert watermark(session) <= minute(3)  # not past the message: nothing durable yet
-    assert not [e for e in session.audit.events if e.event.value == "ambiguous_message_held"]
+    assert not [e for e in session.audit.events if e.detail.get("kind") == "ambiguous_message_held"]
     assert not redis.hgetall(session._demonstration._ambiguous_key)
     session.poll()
     assert len(ambiguous_records(session)) == 1
@@ -139,7 +139,9 @@ def test_a_person_attaches_it_to_one_candidate_and_it_is_applied_once(tmp_path) 
     with pytest.raises(LiveSequenceError):
         session.resolve_ambiguous(ref, by="Sam", action="attach", request_id=target)
 
-    audited = [e for e in session.audit.events if e.event.value == "ambiguous_message_resolved"]
+    audited = [
+        e for e in session.audit.events if e.detail.get("kind") == "ambiguous_message_resolved"
+    ]
     assert len(audited) == 1 and audited[0].detail["by"] == "Sam"
 
     restarted = make_session(inbox, tmp_path)
@@ -220,7 +222,7 @@ def test_a_wrong_attachment_is_flagged_not_hidden_and_the_flag_is_reversible(tmp
     assert session.unresolved_held_replies == 1  # stays visible in the mailbox's count
     with pytest.raises(LiveSequenceError):
         session.escalate_ambiguous(ref, by="Alex", note="again")  # idempotent, not stacked
-    events = [e.event.value for e in session.audit.events]
+    events = [e.detail.get("kind") for e in session.audit.events]
     assert events.count("ambiguous_message_escalated") == 1
 
     session.escalate_ambiguous(ref, by="Alex", note="", clear=True)
@@ -262,7 +264,9 @@ def test_two_reviewers_resolving_at_once_apply_it_once(tmp_path) -> None:
     for t in threads:
         t.join()
     assert sorted(outcomes) == ["ok", "refused"]
-    resolved = [e for e in session.audit.events if e.event.value == "ambiguous_message_resolved"]
+    resolved = [
+        e for e in session.audit.events if e.detail.get("kind") == "ambiguous_message_resolved"
+    ]
     assert len(resolved) == 1
 
 
@@ -345,3 +349,20 @@ def test_the_redis_commands_the_ambiguous_hash_needs_are_exactly_these(redis, tm
     make_session(inbox_with_ambiguous_reply(), tmp_path)  # a restart loads it
     assert "hgetall" in seen
     assert session._demonstration._ambiguous_key.startswith("translog:store:")
+
+
+def test_no_new_audit_event_type_so_an_older_release_can_still_read_every_entry(tmp_path) -> None:
+    """After a rollback the previous release re-reads the stored audit trail; an event
+    type it does not know would fail validation. Ambiguous-message entries therefore
+    reuse the manual-review types and carry their kind in the detail."""
+    from translog_quote.pipeline.audit import AuditEventType
+
+    assert not [t for t in AuditEventType if "ambiguous" in t.value]
+    session = reach_ambiguous(inbox_with_ambiguous_reply(), tmp_path)
+    ours = [
+        e for e in session.audit.events if str(e.detail.get("kind", "")).startswith("ambiguous")
+    ]
+    assert ours and {e.event for e in ours} <= {
+        AuditEventType.MANUAL_REVIEW_ESCALATED,
+        AuditEventType.MANUAL_REVIEW_RESOLVED,
+    }

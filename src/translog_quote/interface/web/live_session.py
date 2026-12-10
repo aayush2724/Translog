@@ -1388,6 +1388,9 @@ class LiveSession:
         )
         target = attached or (record.candidates[0] if record.candidates else "ambiguous")
         detail: dict[str, object] = {
+            # Existing event types only: an older release must still be able to read
+            # every audit entry after a rollback, so no new type is introduced.
+            "kind": event,
             "ref": self.ambiguous_ref(record.message_id),
             "reason": record.reason,
             "candidates": list(record.candidates),
@@ -1397,7 +1400,14 @@ class LiveSession:
             detail["by"] = by
         self.audit.record(
             AuditEvent(
-                request_id=target, event=AuditEventType(event), at=self._clock.now(), detail=detail
+                request_id=target,
+                event=(
+                    AuditEventType.MANUAL_REVIEW_RESOLVED
+                    if event == "ambiguous_message_resolved"
+                    else AuditEventType.MANUAL_REVIEW_ESCALATED
+                ),
+                at=self._clock.now(),
+                detail=detail,
             )
         )
 
