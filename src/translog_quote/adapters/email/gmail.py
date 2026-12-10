@@ -72,7 +72,7 @@ from translog_quote.errors import (
 from translog_quote.observability import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
     from translog_quote.domain.conversation import Thread
@@ -115,6 +115,8 @@ _DENSE_PAGE_CAP = _LIST_PAGE_SIZE * 100  # 10 000 ids
 #: in one poll, so an absurd window (a watermark set far in the past) cannot
 #: list the entire mailbox. The oldest are processed first, so anything beyond
 #: this is simply picked up on later polls as the watermark advances.
+_FAIRNESS_MIN_GETS = 10
+_FAIRNESS_MIN_RESULTS = 5
 _LIST_ID_CAP = 2000
 
 
@@ -410,7 +412,9 @@ class HttpxGmailTransport:
             revoked = response.status_code in (400, 401)
             raise (GmailAuthorizationRevoked if revoked else PermanentFailure)(
                 f"Gmail token refresh was rejected ({response.status_code}: "
-                f"{_oauth_error_code(response)}). Re-run the gmail-auth consent command."
+                f"{_oauth_error_code(response)}). The mailbox must be reconnected: send its "
+                "employee a reconnect link from the admin console (a mailbox set up by "
+                "file instead re-runs the gmail-auth consent command)."
             )
 
         try:
@@ -1510,19 +1514,54 @@ class GmailEmailSource:
                     trial_id = selected
                     # Reading out of order proves nothing about the unread prefix.
                     self.last_checkpoint_unsafe = True
-        for gmail_id in ids:
+        # Catching up is oldest-first, so the checkpoint can advance safely. That alone
+        # would leave the newest mail waiting behind a long replay, so a slice of each
+        # poll is reserved for the newest ids. Reading them out of order proves nothing
+        # about the unread prefix, so the checkpoint is held (never advanced) when it ran.
+        # Only a poll big enough to share (production: 50 gets, 5 emails) reserves.
+        reserve_emails = 1 if self._max_results >= _FAIRNESS_MIN_RESULTS else 0
+        reserve_gets = (
+            self._get_budget // 5
+            if self._get_budget is not None and self._get_budget >= _FAIRNESS_MIN_GETS
+            else 0
+        )
+        reached = 0
+        for position, gmail_id in enumerate(ids):
             if gmail_id == trial_id:
+                reached = position + 1
                 continue
-            if len(emails) >= self._max_results:
+            if len(emails) >= self._max_results - reserve_emails:
                 self.last_scan_incomplete = True
                 break
-            if self._get_budget is not None and self.last_gets >= self._get_budget:
+            if self._get_budget is not None and self.last_gets >= self._get_budget - reserve_gets:
                 self.last_budget_exhausted = True
                 self.last_scan_incomplete = True
                 break
+            reached = position + 1
             if self._ingest(gmail_id, emails, skip_seen=True):
                 self.last_gets += 1
+        if self.last_scan_incomplete and (reserve_emails or reserve_gets):
+            self._read_newest(ids[reached:], trial_id, emails)
         return tuple(emails)
+
+    def _read_newest(
+        self, unread: Sequence[str], trial_id: str | None, emails: list[RawEmail]
+    ) -> None:
+        """Spend the reserved slice of the poll on the newest unread ids."""
+        read_any = False
+        for gmail_id in reversed(unread):
+            if gmail_id == trial_id:
+                continue
+            if len(emails) >= self._max_results:
+                break
+            if self._get_budget is not None and self.last_gets >= self._get_budget:
+                self.last_budget_exhausted = True
+                break
+            if self._ingest(gmail_id, emails, skip_seen=True):
+                self.last_gets += 1
+                read_any = True
+        if read_any:
+            self.last_checkpoint_unsafe = True
 
     def _list_ids(self, query: str) -> tuple[list[str], bool]:
         return self._list_pages(query, _LIST_ID_CAP)
@@ -1684,6 +1723,42 @@ class GmailEmailSource:
             self._skipped_first_seen[gmail_id] = first_seen
             if internal_at is not None:
                 self._examined_at_by_gmail_id[gmail_id] = internal_at
+
+    def restore_held_replies(self, records: Mapping[str, tuple[str, datetime | None]]) -> None:
+        """Teach a fresh session which listed Gmail ids are replies already held.
+
+        ``records`` maps a Gmail id to ``(rfc_message_id, internal_at)`` from this
+        mailbox's durable ledger. With the RFC id known, the pre-get seen check
+        skips the full download, and the stored time lets the examined ceiling
+        pass the message, so a restart does not re-spend gets on mail that was
+        durably accounted for before it.
+        """
+        for gmail_id, (message_id, internal_at) in records.items():
+            self._message_id_by_gmail_id[gmail_id] = message_id
+            if internal_at is not None:
+                self._examined_at_by_gmail_id[gmail_id] = internal_at
+
+    def fetch_by_gmail_ids(
+        self, gmail_ids: Sequence[str]
+    ) -> tuple[tuple[RawEmail, ...], frozenset[str]]:
+        """Read specific messages by id, outside the dated listing.
+
+        Used to release a held reply after the checkpoint has passed it, when no
+        date query would list it again. Goes through ``_ingest`` so internal,
+        outbound and unparseable mail are filtered exactly as in a normal read.
+
+        Returns the mail and the ids Gmail answered "not found" for. The caller
+        must not treat those as accounted for: a 404 can be transient (the
+        listing path retries one too), and the reply is customer mail.
+        """
+        emails: list[RawEmail] = []
+        not_found: set[str] = set()
+        for gmail_id in gmail_ids:
+            before = self.last_skips.get("vanished", 0)
+            self._ingest(gmail_id, emails)
+            if self.last_skips.get("vanished", 0) > before:
+                not_found.add(gmail_id)
+        return tuple(emails), frozenset(not_found)
 
     def _ingest(
         self,

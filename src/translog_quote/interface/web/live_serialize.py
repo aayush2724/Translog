@@ -2365,8 +2365,23 @@ def _snapshot(
 _REAUTH_ERRORS = frozenset({"GmailAuthorizationRevoked"})
 
 
+#: Health states worth showing: everything except a mailbox that is reading and
+#: keeping up. ``backlog`` and ``limited_progress`` are not failures, but a desk
+#: that says "Live" while a mailbox is not keeping up is the misleading
+#: indicator this exists to remove.
+_NOTABLE_HEALTH = frozenset({"auth_required", "polling_failed", "backlog", "limited_progress"})
+
+
+def _health_of(session: LiveSession | HistoricalMailbox) -> str | None:
+    return getattr(session, "mailbox_health", None)
+
+
 def _has_mailbox_problem(session: LiveSession | HistoricalMailbox) -> bool:
-    return bool(session.last_poll_error) or session.send_authorization_revoked
+    return (
+        bool(session.last_poll_error)
+        or session.send_authorization_revoked
+        or _health_of(session) in _NOTABLE_HEALTH
+    )
 
 
 def _mailbox_problem(account: str | None, session: LiveSession | HistoricalMailbox) -> Json:
@@ -2378,6 +2393,8 @@ def _mailbox_problem(account: str | None, session: LiveSession | HistoricalMailb
         "address": session.mailbox_address,
         "needs_reauth": session.last_poll_error in _REAUTH_ERRORS
         or session.send_authorization_revoked,
+        # One of: healthy, auth_required, polling_failed, backlog, limited_progress.
+        "health": _health_of(session),
     }
 
 

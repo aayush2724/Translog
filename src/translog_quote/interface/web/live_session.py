@@ -105,7 +105,11 @@ from translog_quote.interface.jobs.automation import (
     pause_reason,
 )
 from translog_quote.interface.web.audit_log import JsonFileAuditLog, build_audit_log
-from translog_quote.interface.web.demonstration import QuarantineRecord, build_demonstration
+from translog_quote.interface.web.demonstration import (
+    HeldReplyRecord,
+    QuarantineRecord,
+    build_demonstration,
+)
 from translog_quote.interface.web.worker_alert import WorkerAlert
 from translog_quote.observability import get_logger
 from translog_quote.pipeline import RateSearchOutcome, RateSearchStage
@@ -468,6 +472,10 @@ class LiveRequest:
         }
 
 
+def _blocker_of(record: HeldReplyRecord | None) -> str | None:
+    return record.request_id if record is not None else None
+
+
 class LiveSession:
     """One browser-driven run of the real workflow.
 
@@ -611,6 +619,26 @@ class LiveSession:
         # durable deduplication set nor another mailbox considers them handled.
         self._deferred_replies: dict[str, str] = {}
         self._intake_checkpoints: dict[str, datetime.datetime] = {}
+        # Client replies Gmail delivered that cannot be applied yet, keyed by RFC
+        # Message-ID and mirrored in the mailbox's durable ledger. Once the
+        # ledger holds one, the discovery checkpoint may pass it: waiting for a
+        # person is workflow state, not a reason to keep re-scanning the mailbox.
+        self._held: dict[str, HeldReplyRecord] = {}
+        self._persisted_held: dict[str, HeldReplyRecord] = {}
+        self._released: dict[str, HeldReplyRecord] = {}
+        self._released_fetched: set[str] = set()
+        self._last_release_awaiting: frozenset[str] | None = None
+        self._held_restored = False
+        # Mailbox authorisation failure isolation. A refresh token Google has
+        # revoked never recovers by retrying, so the multi-mailbox poll stops
+        # asking at the normal cadence and backs off until someone reconnects it.
+        self.auth_failures = 0
+        self.auth_retry_at: datetime.datetime | None = None
+        # Health inputs, refreshed each poll: the oldest message with no durable
+        # record (what is actually holding the checkpoint) and whether the last
+        # read stopped early on its budget.
+        self._oldest_pinned_at: datetime.datetime | None = None
+        self._scan_incomplete = False
         self._intake_writes: dict[str, Callable[[], None]] = {}
         self._polls_without_progress = 0
         self.last_poll_new = 0
@@ -655,6 +683,7 @@ class LiveSession:
         )
         self._restore()
         self._restore_reconciliations()
+        self._restore_held_replies()
         # The conversation outcome engine (plan M3). ``None`` while
         # ``conversation.mode`` is ``off``, which is the only value production
         # settings allow: then no ci:* key is read or written and no
@@ -1055,6 +1084,10 @@ class LiveSession:
         self._flush_intake_writes()
         self._flush_drafts()
         received = self._fetch(since=self._mail_cutoff())
+        self._scan_incomplete = bool(getattr(self._source, "last_scan_incomplete", False))
+        released = self._release_held_replies()
+        if released:
+            received = (*received, *released)
         client_mail = [email for email in received if not self._is_internal(email)]
         self.skipped_internal = len(received) - len(client_mail)
 
@@ -1068,6 +1101,11 @@ class LiveSession:
         self.outside_demonstration = len(client_mail) - len(in_scope)
         if self.operations_mode:
             for email in in_scope:
+                if email.message_id in self._released:
+                    # Fetched by id after the checkpoint passed it. It is held
+                    # again below if it still cannot be applied, so it never
+                    # drags the checkpoint back to its own, much older, time.
+                    continue
                 if not self._extra_seen(email.message_id):
                     at = self._checkpoint_time(email)
                     previous_at = self._intake_checkpoints.get(email.message_id, at)
@@ -1082,6 +1120,7 @@ class LiveSession:
             and not self._extra_seen(email.message_id)
         ]
         self.last_poll_new = len(fresh)
+        self._released_fetched = {e.message_id for e in fresh if e.message_id in self._released}
 
         self.blocked_messages = 0
         for request in self.requests.values():
@@ -1090,6 +1129,10 @@ class LiveSession:
             if self._reply_is_deferred(message_id):
                 self.requests[request_id].waiting_replies.append(message_id)
                 self.blocked_messages += 1
+        # Held replies whose blocker is unknown are still waiting on a person.
+        self.blocked_messages += sum(
+            1 for record in self._held.values() if record.request_id is None
+        )
 
         routed_count = 0
         for email in fresh:
@@ -1141,6 +1184,7 @@ class LiveSession:
                         self.blocked_messages += 1
                     if self.operations_mode:
                         self._deferred_replies[email.message_id] = blocking
+                        self._hold_reply(email, blocking)
                     continue
                 if self._extraction_held(email.message_id) or self._outbound_held(email.message_id):
                     # Refused permanently a moment ago; asking again every poll would
@@ -1168,11 +1212,14 @@ class LiveSession:
                     # A draft or uncertain association still holds this message.
                     # Leave it unrecorded and continue with unrelated requests.
                     self.blocked_messages += 1
+                    self._hold_reply(email, None)
                     _log.info("Message deferred: clarification reply could not be applied")
                 else:
                     self._routed.add(email.message_id)
                     self._deferred_replies.pop(email.message_id, None)
                     routed_count += 1
+
+        self._rehold_unapplied_releases()
 
         # An extraction the provider refused did not stop this poll, but it is
         # still an outage the desk must see: report it the way a failed poll was
@@ -1207,9 +1254,16 @@ class LiveSession:
         # broken poll did not actually read.
         if self.operations_mode:
             before = self.demonstration.last_poll_watermark
-            if self._persist_new_quarantines():
+            quarantines_saved = self._persist_new_quarantines()
+            held_saved = self._persist_held_replies()
+            if quarantines_saved and held_saved:
                 self._persist_terminal_skips()
                 self._advance_watermark(in_scope)
+            elif self.last_poll_error is None:
+                # The checkpoint cannot move because its durable records could not
+                # be written. That is a failing mailbox, not a healthy one that
+                # happens to be standing still.
+                self.last_poll_error = "CheckpointPersistenceFailed"
             self._log_intake(routed_count, before)
 
     def _log_intake(self, routed: int, before: datetime.datetime | None) -> None:
@@ -1280,6 +1334,213 @@ class LiveSession:
         fallback = self.demonstration.last_poll_watermark or email.received_at
         return internal_at or min(fallback, email.received_at)
 
+    #: Held replies re-fetched per poll. Bounded so a release cannot spend the
+    #: whole get budget that new mail needs.
+    _MAX_RELEASES_PER_POLL = 25
+
+    def _accounted_draft_ids(self) -> frozenset[str]:
+        """Drafts whose source message is durably recorded, so they need no replay.
+
+        A draft counts only once its snapshot is saved (not while a save or finish
+        is pending) and its own thread contains the enquiry it answers."""
+        return frozenset(
+            request_id
+            for request_id, draft in self._draft_snapshots.items()
+            if request_id not in self._drafts_to_save
+            and request_id not in self._drafts_to_finish
+            and draft.thread is not None
+            and draft.enquiry is not None
+            and draft.enquiry.message_id in draft.thread.message_ids
+        )
+
+    @property
+    def _held_ledger_available(self) -> bool:
+        return (
+            self.operations_mode
+            and callable(getattr(self._demonstration, "record_held_replies", None))
+            and getattr(self._demonstration, "held_ledger_usable", True)
+        )
+
+    @property
+    def held_ledger_degraded(self) -> bool:
+        """The ledger exists in this build but this mailbox's Redis user may not use it."""
+        return self.operations_mode and not getattr(self._demonstration, "held_ledger_usable", True)
+
+    def _restore_held_replies(self) -> None:
+        records = getattr(self._demonstration, "held_replies", None)
+        if not self.operations_mode or not isinstance(records, dict):
+            return
+        for record in records.values():
+            self._held[record.message_id] = record
+            if record.request_id is not None:
+                self._deferred_replies[record.message_id] = record.request_id
+        self._persisted_held = dict(self._held)
+
+    def _hold_reply(self, email: RawEmail, blocking: str | None) -> None:
+        """Record a reply that cannot be applied yet, by its Gmail id.
+
+        Without a Gmail id (or a ledger that can persist) the reply simply stays
+        unrecorded, so the checkpoint keeps holding at it exactly as before."""
+        if not self._held_ledger_available:
+            return
+        provider_metadata = getattr(self._source, "provider_metadata", None)
+        meta = provider_metadata(email.message_id) if callable(provider_metadata) else None
+        gmail_id = getattr(meta, "gmail_id", None)
+        if not gmail_id:
+            return
+        previous = self._held.get(email.message_id)
+        self._held[email.message_id] = HeldReplyRecord(
+            gmail_id=gmail_id,
+            message_id=email.message_id,
+            internal_ts=getattr(meta, "internal_at", None) or email.received_at,
+            request_id=blocking if blocking is not None else _blocker_of(previous),
+            first_seen=previous.first_seen if previous else self._clock.now(),
+        )
+
+    #: A by-id read that finds nothing this many polls in a row marks the reply
+    #: *unresolved*: it stays in the ledger (never dropped), is retried slowly and
+    #: is shown on the desk, because it is customer correspondence.
+    _MAX_VANISHED_MISSES = 5
+    _UNRESOLVED_RETRY = timedelta(hours=6)
+
+    def _reconcile_held_replies(self) -> None:
+        """Put back any ledger record this process dropped from memory without the
+        reply having been recorded. A poll that raised after a release (a commit
+        failure, an unexpected route error) leaves the durable ledger correct but
+        the in-memory set short; without this the reply would be skipped by every
+        later poll until a restart."""
+        for message_id, record in self._persisted_held.items():
+            if message_id in self._held:
+                continue
+            if self.message_seen(message_id) or self._extra_seen(message_id):
+                continue
+            self._held[message_id] = record
+
+    @property
+    def unresolved_held_replies(self) -> int:
+        return sum(1 for record in self._held.values() if record.unresolved)
+
+    def _release_held_replies(self) -> tuple[RawEmail, ...]:
+        """Fetch held replies whose request has stopped waiting, by Gmail id.
+
+        The checkpoint may be long past them, so no dated listing would return
+        them. A reply held behind a named draft is released once that draft is no
+        longer awaiting approval. One with no named blocker is retried when a draft
+        that was awaiting stops awaiting (a new draft cannot unblock anything) and
+        once after a restart, so a still-blocked reply is not re-downloaded every
+        poll."""
+        self._released = {}
+        self._released_fetched = set()
+        if self._held_ledger_available:
+            self._reconcile_held_replies()
+        # The automation flag was read at the start of this poll; do not spend a
+        # second Redis command on it.
+        if (
+            not self._held
+            or not self._held_ledger_available
+            or not self.automation_status.allows_automation
+        ):
+            return ()
+        fetch = getattr(self._source, "fetch_by_gmail_ids", None)
+        if not callable(fetch):
+            return ()
+        awaiting = frozenset(
+            rid for rid, req in self.requests.items() if req.awaiting_clarification_approval
+        )
+        previous = self._last_release_awaiting
+        unblocked = previous is None or bool(previous - awaiting)
+        due = [
+            record
+            for record in sorted(self._held.values(), key=lambda r: (r.first_seen, r.gmail_id))
+            if self._release_due(record, awaiting, unblocked)
+        ]
+        eligible = due[: self._MAX_RELEASES_PER_POLL]
+        if not eligible:
+            self._last_release_awaiting = awaiting
+            return ()
+        # The marker moves only after a successful read that reached everything that
+        # was due: a failed fetch, or a cap that cut some replies off, must not strand
+        # them until some later draft happens to change state.
+        emails: tuple[RawEmail, ...]
+        not_found: frozenset[str]
+        emails, not_found = fetch([record.gmail_id for record in eligible])
+        if len(due) <= self._MAX_RELEASES_PER_POLL:
+            self._last_release_awaiting = awaiting
+        for record in eligible:
+            if record.gmail_id in not_found:
+                # Possibly transient. Keep it in the ledger and look again. After
+                # repeated misses it is marked unresolved and retried slowly, but it
+                # is never dropped: it may be the only trace of a client's message.
+                misses = record.misses + 1
+                update: dict[str, object] = {"misses": misses}
+                if misses >= self._MAX_VANISHED_MISSES:
+                    update["unresolved"] = True
+                    update["next_attempt_at"] = self._clock.now() + self._UNRESOLVED_RETRY
+                    if not record.unresolved:
+                        _log.warning(
+                            "Held reply %s was not found in Gmail %d times; kept as unresolved",
+                            record.gmail_id,
+                            misses,
+                        )
+                self._held[record.message_id] = record.model_copy(update=update)
+                continue
+            self._held.pop(record.message_id, None)
+            self._deferred_replies.pop(record.message_id, None)
+            self._released[record.message_id] = record
+        _log.info(
+            "Released %d held replies; %d fetched, %d not found",
+            len(self._released),
+            len(emails),
+            len(not_found),
+        )
+        return emails
+
+    def _release_due(
+        self, record: HeldReplyRecord, awaiting: frozenset[str], unblocked: bool
+    ) -> bool:
+        if record.unresolved:
+            # Slow retry, independent of drafts: Gmail may simply be back.
+            due_at = record.next_attempt_at
+            return due_at is None or self._clock.now() >= due_at
+        if record.request_id is not None:
+            return record.request_id not in awaiting
+        return unblocked
+
+    def _rehold_unapplied_releases(self) -> None:
+        """A released reply that was read but not applied goes back to the ledger.
+
+        Only those that were routable this poll. One that was filtered as internal,
+        already handled elsewhere or out of scope is accounted for, not retried."""
+        for message_id in self._released_fetched:
+            record = self._released[message_id]
+            if message_id in self._held or self.message_seen(message_id):
+                continue
+            if self._extra_seen(message_id):
+                continue
+            self._held[message_id] = record.model_copy(update={"request_id": None, "misses": 0})
+            if message_id in self._extraction_hold or message_id in self._outbound_hold:
+                # A provider outage, not a draft, is what is in the way: try again
+                # next poll instead of waiting for a draft to change.
+                self._last_release_awaiting = None
+        self._released_fetched = set()
+
+    def _persist_held_replies(self) -> bool:
+        """Make the held-reply ledger durable before the checkpoint can pass it.
+
+        Written only when it changed, so a quiet mailbox costs no Redis command.
+        Returns False on failure and the caller then holds the checkpoint."""
+        if not self._held_ledger_available or self._held == self._persisted_held:
+            return True
+        try:
+            self._demonstration.record_held_replies(
+                tuple(sorted(self._held.values(), key=lambda r: (r.first_seen, r.gmail_id)))
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed: the checkpoint holds
+            _log.warning("Could not persist held replies (%s); watermark held", exc)
+            return False
+        self._persisted_held = dict(self._held)
+        return True
+
     def _advance_watermark(self, in_scope: list[RawEmail]) -> None:
         """Advance only through the examined prefix, preserving unresolved work."""
         previous = self._demonstration.current.last_poll_watermark
@@ -1290,6 +1551,19 @@ class LiveSession:
             return
 
         committed = {mid for thread in self._durable.all_threads() for mid in thread.message_ids}
+        # Discovery is separate from workflow completion. A message that is
+        # durably accounted for needs no replay, however long a person takes:
+        #  - a saved draft snapshot carries its own thread, which holds the
+        #    enquiry and is restored into the correlation store on startup, so a
+        #    restart treats that message as already processed;
+        #  - a held reply is in the durable ledger and is fetched again by id.
+        # Only mail with no durable record keeps the checkpoint back.
+        accounted_drafts = self._accounted_draft_ids()
+        for request_id in accounted_drafts:
+            thread = self._draft_snapshots[request_id].thread
+            if thread is not None:
+                committed.update(thread.message_ids)
+        committed.update(self._persisted_held)
         self._intake_checkpoints = {
             mid: at for mid, at in self._intake_checkpoints.items() if mid not in committed
         }
@@ -1298,13 +1572,11 @@ class LiveSession:
             for email in in_scope
             if email.message_id not in committed and not self._extra_seen(email.message_id)
         ]
-        # Keep the source of a draft or deferred reply in the replay window
-        # even after the source starts skipping its full download.
         uncommitted.extend(self._intake_checkpoints.values())
         uncommitted.extend(
             draft.checkpoint_at
-            for draft in self._draft_snapshots.values()
-            if draft.checkpoint_at is not None
+            for request_id, draft in self._draft_snapshots.items()
+            if draft.checkpoint_at is not None and request_id not in accounted_drafts
         )
         uncommitted.extend(
             self._checkpoint_time(request.enquiry)
@@ -1313,6 +1585,7 @@ class LiveSession:
             and request.enquiry is not None
             and request.enquiry.message_id not in committed
         )
+        self._oldest_pinned_at = min(uncommitted) if uncommitted else None
         if uncommitted:
             watermark = min(uncommitted)
         elif examined is not None or in_scope:
@@ -2767,6 +3040,13 @@ class LiveSession:
                     is_internal=self._is_internal,
                     sent_by_us=self._sent_provider_ids,
                 )
+        if not self._held_restored:
+            restore_held = getattr(self._source, "restore_held_replies", None)
+            if callable(restore_held):
+                restore_held(
+                    {r.gmail_id: (r.message_id, r.internal_ts) for r in self._held.values()}
+                )
+            self._held_restored = True
         if not self._terminal_skips_restored:
             restore = getattr(self._source, "restore_terminal_skips", None)
             if callable(restore):
@@ -2809,6 +3089,46 @@ class LiveSession:
             self.send_authorization_revoked
         )
 
+    #: Backoff for a revoked grant: 10 minutes, doubling, never more than 2 hours.
+    _AUTH_BACKOFF_FIRST = timedelta(minutes=10)
+    _AUTH_BACKOFF_MAX = timedelta(hours=2)
+    #: A message with no durable record this old is what "limited progress" means.
+    _PIN_ALERT_AFTER = timedelta(hours=1)
+
+    def authorization_backoff_active(self) -> bool:
+        """Whether polling this mailbox should be skipped for now."""
+        return self.auth_retry_at is not None and self._clock.now() < self.auth_retry_at
+
+    def note_authorization_failure(self) -> None:
+        """Back off after Google refused this mailbox's grant."""
+        self.auth_failures += 1
+        wait = min(
+            self._AUTH_BACKOFF_FIRST * (2 ** (self.auth_failures - 1)), self._AUTH_BACKOFF_MAX
+        )
+        self.auth_retry_at = self._clock.now() + wait
+
+    def clear_authorization_failure(self) -> None:
+        self.auth_failures = 0
+        self.auth_retry_at = None
+
+    @property
+    def mailbox_health(self) -> str:
+        """One word for the desk: healthy, auth_required, polling_failed, backlog
+        (reading on, catching up) or limited_progress (something unrecorded is
+        holding the checkpoint back)."""
+        if self.needs_reauthorization:
+            return "auth_required"
+        if self.last_poll_error is not None:
+            return "polling_failed"
+        if self._scan_incomplete:
+            return "backlog"
+        pinned = self._oldest_pinned_at
+        if pinned is not None and self._clock.now() - pinned > self._PIN_ALERT_AFTER:
+            return "limited_progress"
+        if self.unresolved_held_replies or self.held_ledger_degraded:
+            return "limited_progress"
+        return "healthy"
+
     def mark_reconnected(self) -> None:
         """A fresh credential was stored for this mailbox. Forget the refusals
         of the old one; the next poll or send proves the new one."""
@@ -2816,6 +3136,7 @@ class LiveSession:
             self._sink.authorization_revoked = False
         if self.last_poll_error == "GmailAuthorizationRevoked":
             self.last_poll_error = None
+        self.clear_authorization_failure()
 
     def _sent_provider_ids(self) -> Collection[str]:
         """Provider ids of everything this session has delivered.
@@ -2838,6 +3159,7 @@ class LiveSession:
             self.message_seen(message_id)
             or self._extra_seen(message_id)
             or self._reply_is_deferred(message_id)
+            or message_id in self._held
         )
 
     def message_seen(self, message_id: str) -> bool:
