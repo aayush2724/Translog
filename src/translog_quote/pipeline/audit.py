@@ -53,13 +53,6 @@ class AuditEventType(StrEnum):
     QUOTATION_SENT = "quotation_sent"
     CLIENT_RESPONDED = "client_responded"
     MANUAL_REVIEW_ESCALATED = "manual_review_escalated"
-    # A message whose headers place it in more than one known request: kept, never
-    # merged into a guess. Held when it is durably recorded; resolved or reopened
-    # only by a named person.
-    AMBIGUOUS_MESSAGE_HELD = "ambiguous_message_held"
-    AMBIGUOUS_MESSAGE_RESOLVED = "ambiguous_message_resolved"
-    AMBIGUOUS_MESSAGE_REOPENED = "ambiguous_message_reopened"
-    AMBIGUOUS_MESSAGE_ESCALATED = "ambiguous_message_escalated"
     MANUAL_EMAIL_SENT = "manual_email_sent"
     STATE_CHANGED = "state_changed"
     RATE_SEARCH_RERUN_AFTER_RESTART = "rate_search_rerun_after_restart"
