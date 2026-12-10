@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from translog_quote import bootstrap
 from translog_quote.config import resolve_gmail_accounts
-from translog_quote.errors import PermanentFailure
+from translog_quote.errors import GmailAuthorizationRevoked, PermanentFailure
 from translog_quote.interface.jobs import WORKER_UNKNOWN
 from translog_quote.interface.jobs.automation import build_automation_control
 from translog_quote.interface.web.live_session import LiveSequenceError, LiveSession
@@ -347,11 +347,30 @@ class MultiAccountSession:
         }
 
         def _poll_one(account_id: str, session: LiveSession) -> None:
+            if session.authorization_backoff_active():
+                # Google refused this grant and it only recovers by a new consent.
+                # Do not ask again at the normal cadence (it costs a token call
+                # per cycle and teaches nothing); the desk keeps saying it needs
+                # reconnecting, and the other mailboxes are unaffected.
+                session.last_poll_new = 0
+                return
             try:
                 session.poll()
+            except GmailAuthorizationRevoked as exc:
+                session.last_poll_error = type(exc).__name__
+                session.note_authorization_failure()
+                _log.warning(
+                    "Mailbox %s needs reconnecting (attempt %d; next check %s): %s",
+                    account_id,
+                    session.auth_failures,
+                    session.auth_retry_at,
+                    exc,
+                )
             except Exception as exc:  # noqa: BLE001 - one account must not stop the rest
                 session.last_poll_error = type(exc).__name__
                 _log.warning("Mailbox poll failed for account %s: %s", account_id, exc)
+            else:
+                session.clear_authorization_failure()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(eligible) or 1) as pool:
             futures = {}

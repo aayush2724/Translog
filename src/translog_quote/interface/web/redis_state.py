@@ -21,9 +21,11 @@ from typing import TYPE_CHECKING, Any
 
 from translog_quote.errors import ContractViolation
 from translog_quote.interface.web.demonstration import (
+    MAX_HELD_REPLY_RECORDS,
     MAX_TERMINAL_SKIP_RECORDS,
     TERMINAL_SKIP_TTL_SECONDS,
     Demonstration,
+    HeldReplyRecord,
     TerminalSkipRecord,
 )
 from translog_quote.observability import get_logger
@@ -64,9 +66,12 @@ class RedisDemonstrationStore:
         self._key = f"{STORE_NAMESPACE}:{account}:watermark"
         self._quarantine_key = f"{STORE_NAMESPACE}:{account}:quarantine"
         self._terminal_skips_key = f"{STORE_NAMESPACE}:{account}:terminal-skips"
+        self._held_replies_key = f"{STORE_NAMESPACE}:{account}:held-replies"
+        self.held_ledger_usable = True
         self.current = self._load()
         self.quarantine_records = self._load_quarantine()
         self.terminal_skips = self._load_terminal_skips()
+        self.held_replies = self._load_held_replies()
 
     @property
     def path(self) -> str:
@@ -178,6 +183,67 @@ class RedisDemonstrationStore:
             ex=TERMINAL_SKIP_TTL_SECONDS,
         )
         self.terminal_skips = {record.gmail_id: record for record in typed}
+
+    def _load_held_replies(self) -> dict[str, HeldReplyRecord]:
+        """One HGETALL at startup. A hash, one field per Gmail id, so two writers
+        (an overlapping deploy) each change only their own records instead of one
+        replacing the other's whole list."""
+        from redis.exceptions import NoPermissionError
+
+        try:
+            raw = self._client.hgetall(self._held_replies_key)
+        except NoPermissionError:
+            # This Redis user may not touch the new key (a per-key ACL granted before
+            # the ledger existed). The mailbox must still start: it runs on the
+            # previous pinning behaviour, and is reported as degraded.
+            _log.warning(
+                "No permission for %s; the held-reply ledger is off for this mailbox",
+                self._held_replies_key,
+            )
+            self.held_ledger_usable = False
+            return {}
+        if len(raw) > MAX_HELD_REPLY_RECORDS:
+            raise ContractViolation("Held reply record limit exceeded")
+        try:
+            records = (HeldReplyRecord.model_validate_json(_text(v)) for v in raw.values())
+            return {record.gmail_id: record for record in records}
+        except (TypeError, ValueError) as exc:
+            # Unreadable is unknown, not empty: see the file store.
+            raise ContractViolation(
+                f"Could not load held reply records at {self._held_replies_key}"
+            ) from exc
+
+    def record_held_replies(self, records: tuple[HeldReplyRecord, ...]) -> None:
+        """Make the ledger equal ``records`` before the checkpoint moves.
+
+        Writes only the difference (``HSET`` changed fields, ``HDEL`` removed ones,
+        one non-transactional round trip), so it is idempotent, costs nothing when
+        nothing changed, and a retry after a crash repeats the same commands. No
+        expiry: dropping a record would lose customer mail."""
+        if len(records) > MAX_HELD_REPLY_RECORDS:
+            raise ContractViolation("Held reply record limit exceeded; mailbox checkpoint held")
+        wanted = {record.gmail_id: record for record in records}
+        changed = {gid: r for gid, r in wanted.items() if self.held_replies.get(gid) != r}
+        removed = [gid for gid in self.held_replies if gid not in wanted]
+        if (changed or removed) and not self.held_ledger_usable:
+            raise ContractViolation("Held-reply ledger is not permitted for this mailbox")
+        if changed or removed:
+            from redis.exceptions import NoPermissionError
+
+            try:
+                self._write_held_replies(changed, removed)
+            except NoPermissionError as exc:
+                self.held_ledger_usable = False
+                raise ContractViolation("Held-reply ledger write is not permitted") from exc
+        self.held_replies = wanted
+
+    def _write_held_replies(self, changed: dict[str, HeldReplyRecord], removed: list[str]) -> None:
+        pipe = self._client.pipeline(transaction=False)
+        for gid, record in changed.items():
+            pipe.hset(self._held_replies_key, gid, record.model_dump_json())
+        for gid in removed:
+            pipe.hdel(self._held_replies_key, gid)
+        pipe.execute()
 
     def record_watermark(self, at: datetime) -> Demonstration:
         """Persist the mail cutoff after a successful poll, so a restart resumes
