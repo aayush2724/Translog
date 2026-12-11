@@ -287,7 +287,9 @@ def login(
     body = json.dumps({"username": username, "password": password}).encode("utf-8")
     try:
         connection.request(
-            "POST", "/login", body=body,
+            "POST",
+            "/login",
+            body=body,
             headers={"Content-Type": "application/json", "Host": "127.0.0.1"},
         )
         response = connection.getresponse()
@@ -303,7 +305,9 @@ def logout(server: DemoServer) -> tuple[int, dict[str, str]]:
     connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
     try:
         connection.request(
-            "POST", "/logout", body=b"{}",
+            "POST",
+            "/logout",
+            body=b"{}",
             headers={"Content-Type": "application/json", "Host": "127.0.0.1"},
         )
         response = connection.getresponse()
@@ -581,3 +585,98 @@ def test_loopback_addresses_are_not_treated_as_public(loopback: str) -> None:
 @pytest.mark.parametrize("public", ["0.0.0.0", "::", "10.0.0.5", "translog.onrender.com"])  # noqa: S104
 def test_off_box_addresses_are_treated_as_public(public: str) -> None:
     assert _binds_publicly(public) is True
+
+
+# --- the read-only healthcheck route -----------------------------------------
+
+OPS_TOKEN = "h" * 40
+
+
+def ops_get(
+    server: DemoServer, *, path: str = "/api/ops/summary", bearer: str | None = None, method="GET"
+) -> tuple[int, bytes]:
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+    headers = {"Host": "127.0.0.1"}
+    if bearer is not None:
+        headers["Authorization"] = f"Bearer {bearer}"
+    try:
+        body = b"{}" if method == "POST" else None
+        if body:
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_login_limiter() -> None:
+    from translog_quote.interface.web import server as web
+
+    web._LOGIN_LIMITER._failures.clear()
+
+
+def test_the_ops_route_is_off_unless_a_long_distinct_token_is_set(
+    live_server: DemoServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(DASHBOARD_TOKEN_VAR, "s3cret")
+    monkeypatch.delenv("TRANSLOG_HEALTHCHECK_TOKEN", raising=False)
+    assert ops_get(live_server, bearer=OPS_TOKEN)[0] == 404
+    monkeypatch.setenv("TRANSLOG_HEALTHCHECK_TOKEN", "short")
+    assert ops_get(live_server, bearer="short")[0] == 404
+    same = "d" * 40
+    monkeypatch.setenv(DASHBOARD_TOKEN_VAR, same)
+    monkeypatch.setenv("TRANSLOG_HEALTHCHECK_TOKEN", same)
+    assert ops_get(live_server, bearer=same)[0] == 404, "must differ from the desk secret"
+
+
+@pytest.mark.parametrize("bearer", [None, "wrong", "s3cret", "h" * 39, "h" * 41])
+def test_the_ops_route_refuses_a_missing_or_wrong_token(
+    live_server: DemoServer, monkeypatch: pytest.MonkeyPatch, bearer: str | None
+) -> None:
+    monkeypatch.setenv(DASHBOARD_TOKEN_VAR, "s3cret")
+    monkeypatch.setenv("TRANSLOG_HEALTHCHECK_TOKEN", OPS_TOKEN)
+    status, body = ops_get(live_server, bearer=bearer)
+    assert status == 401
+    assert b"requests" not in body
+
+
+def test_the_ops_token_opens_nothing_else_and_mints_no_session(
+    live_server: DemoServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(DASHBOARD_TOKEN_VAR, "s3cret")
+    monkeypatch.setenv("TRANSLOG_HEALTHCHECK_TOKEN", OPS_TOKEN)
+    for path in ("/api/live/state", "/api/state", "/api/live/archive", "/admin/state"):
+        assert ops_get(live_server, path=path, bearer=OPS_TOKEN)[0] in (401, 403, 404), path
+    assert ops_get(live_server, path="/api/live/poll", bearer=OPS_TOKEN, method="POST")[0] in (
+        401,
+        403,
+        404,
+    )
+    status, headers = login(live_server, password=OPS_TOKEN)
+    assert status == 401 and "set-cookie" not in headers, "not a way to sign in"
+
+
+def test_the_ops_summary_is_content_free_and_works_with_the_shared_login_off(
+    live_server: DemoServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(DASHBOARD_TOKEN_VAR, "s3cret")
+    monkeypatch.setenv("TRANSLOG_HEALTHCHECK_TOKEN", OPS_TOKEN)
+    monkeypatch.setenv("TRANSLOG_DISABLE_SHARED_LOGIN", "true")
+    status, body = ops_get(live_server, bearer=OPS_TOKEN)
+    assert status == 200
+    data = json.loads(body)
+    assert set(data) == {"requests", "demonstration", "poll"}
+    assert "@" not in body.decode()
+    assert login(live_server, password="s3cret")[0] == 401
+
+
+def test_repeated_wrong_tokens_are_rate_limited(
+    live_server: DemoServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(DASHBOARD_TOKEN_VAR, "s3cret")
+    monkeypatch.setenv("TRANSLOG_HEALTHCHECK_TOKEN", OPS_TOKEN)
+    codes = [ops_get(live_server, bearer="x" * 40)[0] for _ in range(30)]
+    assert 429 in codes
+    assert ops_get(live_server, bearer=OPS_TOKEN)[0] == 429
