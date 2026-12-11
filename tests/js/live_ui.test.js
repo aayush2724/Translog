@@ -1172,6 +1172,30 @@ check("AMB: an ambiguous message shows inside the request's review area, content
   eq(/Review it before relying/.test(disputed) && /Clear the flag/.test(disputed), true, "a disputed one asks for review");
 });
 
+check("AMB: every action waits for a name, then posts the name, the reference and the target", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ requests: [] }) });
+  });
+  const section = t.sectionAmbiguous({
+    request_id: "f:R1",
+    ambiguous_messages: [{ ref: "39aa81f63a03", state: "open", candidates: ["f:R1", "f:R2"], attached_to: null }],
+  });
+  const buttons = section.findAll((n) => isButton(n));
+  eq(buttons.length >= 4, true, "the four choices are offered");
+  eq(buttons.every((b) => b.disabled), true, "all disabled until a name is typed");
+  section.find(isInput).fire("input", { target: { value: "Sam" } });
+  eq(buttons.every((b) => !b.disabled), true, "a name in the card enables them all");
+  buttons.find((b) => /Belongs to R2/.test(b.textContent)).fire("click");
+  eq(calls.length, 1, "one request");
+  eq(calls[0].url, "/api/live/ambiguous/resolve", "endpoint");
+  eq(calls[0].body.by, "Sam", "the decider's name is sent");
+  eq(calls[0].body.ref, "39aa81f63a03", "the reference");
+  eq(calls[0].body.action, "attach", "the action");
+  eq(calls[0].body.request_id, "f:R2", "the chosen request, not the open one");
+});
+
 check("B3: the detail hand-over card lists the notes and drops the old assumption", () => {
   const t = load();
   const withNotes = t.sectionManualReview({

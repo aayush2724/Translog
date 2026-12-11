@@ -366,3 +366,55 @@ def test_no_new_audit_event_type_so_an_older_release_can_still_read_every_entry(
         AuditEventType.MANUAL_REVIEW_ESCALATED,
         AuditEventType.MANUAL_REVIEW_RESOLVED,
     }
+
+
+def test_every_step_stays_traceable_after_a_restart_without_content(tmp_path) -> None:
+    inbox = inbox_with_ambiguous_reply()
+    session = reach_ambiguous(inbox, tmp_path)
+    ref, record = resolve_target(session)
+    target = record.candidates[0]
+    session.resolve_ambiguous(ref, by="Sam", action="attach", request_id=target, note="same PO")
+    session.escalate_ambiguous(ref, by="Alex", note="wrong shipment")
+
+    restarted = make_session(inbox, tmp_path)
+    trail = [
+        e for e in restarted.audit.events if str(e.detail.get("kind", "")).startswith("ambiguous")
+    ]
+    by_kind = {e.detail["kind"]: e for e in trail}
+    assert set(by_kind) == {
+        "ambiguous_message_held",
+        "ambiguous_message_resolved",
+        "ambiguous_message_escalated",
+    }
+    resolved = by_kind["ambiguous_message_resolved"]
+    assert resolved.detail["by"] == "Sam" and resolved.detail["action"] == "attach"
+    assert resolved.request_id == target and set(resolved.detail["candidates"]) == set(
+        record.candidates
+    )
+    assert by_kind["ambiguous_message_escalated"].detail["by"] == "Alex"
+    assert all(e.detail["ref"] == ref for e in trail)
+    assert "example.test" not in str([e.detail for e in trail])
+
+
+def test_a_decision_that_was_applied_but_not_recorded_still_sets_the_rollback_floor(
+    tmp_path, monkeypatch
+) -> None:
+    from translog_quote.ops.rollback_floor import ambiguous_floor_stamps
+
+    session = reach_ambiguous(inbox_with_ambiguous_reply(), tmp_path)
+    ref, record = resolve_target(session)
+
+    def boom(_records):
+        raise RuntimeError("redis unavailable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(session._demonstration, "record_held_replies", boom)
+        with pytest.raises(LiveSequenceError):
+            session.resolve_ambiguous(
+                ref, by="Sam", action="attach", request_id=record.candidates[0]
+            )
+    durable = session._demonstration.held_replies[record.gmail_id]
+    assert durable.resolution is None  # the crash window: applied, decision unrecorded
+    assert ambiguous_floor_stamps([(durable.internal_ts, durable.resolution)]) == [
+        durable.internal_ts
+    ]
