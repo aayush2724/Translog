@@ -1160,6 +1160,7 @@ check("AMB: an ambiguous message shows inside the request's review area, content
   eq(/Belongs to R1/.test(open) && /Belongs to R2/.test(open), true, "one button per candidate");
   eq(/Start a new enquiry/.test(open) && /Not a shipment message/.test(open), true, "the other two choices");
   eq(/nothing was merged automatically/i.test(open), true, "says nothing was guessed");
+  eq(/your own sign-in/.test(open), true, "says individual sign-in is required");
   const decided = t.sectionAmbiguous({
     request_id: "f:R1",
     ambiguous_messages: [{ ref: "x", state: "decided", candidates: ["f:R1", "f:R2"], attached_to: "f:R1" }],

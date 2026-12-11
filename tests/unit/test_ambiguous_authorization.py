@@ -20,13 +20,14 @@ class StubLive:
         return self.owner[ref]
 
 
-def handler(username: str | None):
+def handler(username: str | None, *, bind: str = "0.0.0.0"):
     sent: list[tuple[dict[str, object], int]] = []
     cookie = None
     if username is not None:
         cookie = f"{server._SESSION_COOKIE}={server._mint_user_session(KEY, username)}"
     stub = SimpleNamespace(
         headers={"Cookie": cookie} if cookie else {},
+        _demo=SimpleNamespace(server_address=(bind, 8080)),
         _dashboard_credential=lambda: SimpleNamespace(key=KEY),
         _send_json=lambda payload, status=200: sent.append((payload, status)),
     )
@@ -70,7 +71,7 @@ def test_the_shared_dashboard_token_session_cannot_decide_even_with_a_typed_name
     stub, sent = handler(None)  # credential configured, but no per-user session
     body: dict[str, object] = {"ref": "r1", "by": "Sam"}
     assert not authorize(stub, StubLive({"r1": "g"}), None, body)
-    assert sent == [({"error": "unauthorized"}, 403)]
+    assert sent[0][1] == 403 and "own account" in str(sent[0][0]["error"])  # says what to do
     assert body["by"] == "Sam"  # nothing was rewritten on refusal
 
 
@@ -81,8 +82,23 @@ def test_a_forged_or_expired_session_cannot_decide() -> None:
     assert sent[0][1] == 403
 
 
-def test_with_authentication_off_the_typed_name_is_used_as_for_every_other_action() -> None:
+def test_an_expired_session_cannot_decide() -> None:
     stub, sent = handler(None)
+    stale = server._mint_user_session(KEY, "sam@example.test", now=1_000)  # long expired
+    stub.headers = {"Cookie": f"{server._SESSION_COOKIE}={stale}"}
+    assert not authorize(stub, StubLive({"r1": "f"}), "f", {"ref": "r1"})
+    assert sent[0][1] == 403
+
+
+def test_authentication_off_never_means_anonymous_on_a_public_bind() -> None:
+    stub, sent = handler(None, bind="0.0.0.0")
+    stub._dashboard_credential = lambda: None
+    assert not authorize(stub, StubLive({"r1": "g"}), None, {"ref": "r1", "by": "Sam"})
+    assert sent == [({"error": "unauthorized"}, 403)]
+
+
+def test_with_authentication_off_on_loopback_the_typed_name_is_used() -> None:
+    stub, sent = handler(None, bind="127.0.0.1")
     stub._dashboard_credential = lambda: None
     body: dict[str, object] = {"ref": "r1", "by": "Sam"}
     assert authorize(stub, StubLive({"r1": "g"}), None, body)

@@ -2307,6 +2307,12 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         act only on messages of their own mailbox, and may attach only to a request
         of that mailbox. Returns False after sending the refusal."""
         credential = self._dashboard_credential()
+        if credential is None and _binds_publicly(str(self._demo.server_address[0])):
+            # Authentication off is only ever meant for loopback development (startup
+            # refuses a public bind without a password). If a public bind somehow has
+            # none, an anonymous caller still must not decide customer correspondence.
+            self._send_json({"error": "unauthorized"}, status=403)
+            return False
         if credential is not None:
             cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
             username = _session_username(cookie, credential.key)
@@ -2314,7 +2320,13 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 # The shared dashboard token (or no valid per-user session) proves no
                 # individual and no mailbox. A decision about customer correspondence
                 # needs both, so it is refused rather than accepted under a typed name.
-                self._send_json({"error": "unauthorized"}, status=403)
+                self._send_json(
+                    {
+                        "error": "Sign in with your own account to decide on this message. "
+                        "The shared password is not enough."
+                    },
+                    status=403,
+                )
                 return False
             body["by"] = username
         if slot is None:
