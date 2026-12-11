@@ -2299,16 +2299,24 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
     ) -> bool:
         """Individual and mailbox-level authorization for deciding on an ambiguous message.
 
-        A signed-in person is recorded under their own username, whatever the body
-        claims, so the audit names who really decided. A mailbox-scoped operator may
+        Only a signed-in individual may decide (a per-user session; never the shared
+        dashboard token, which proves neither a person nor a mailbox). They are
+        recorded under their own username, whatever the body claims, so the audit names
+        who really decided. With authentication switched off (local development) the
+        typed name is used, as for every other action. A mailbox-scoped operator may
         act only on messages of their own mailbox, and may attach only to a request
         of that mailbox. Returns False after sending the refusal."""
         credential = self._dashboard_credential()
         if credential is not None:
             cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
             username = _session_username(cookie, credential.key)
-            if username is not None:
-                body["by"] = username
+            if username is None:
+                # The shared dashboard token (or no valid per-user session) proves no
+                # individual and no mailbox. A decision about customer correspondence
+                # needs both, so it is refused rather than accepted under a typed name.
+                self._send_json({"error": "unauthorized"}, status=403)
+                return False
+            body["by"] = username
         if slot is None:
             return True
         ref = _str_or_none(body.get("ref"))
