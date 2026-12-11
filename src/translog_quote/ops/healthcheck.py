@@ -363,6 +363,17 @@ def _authed_state(url: str, token: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _ops_state(url: str, token: str) -> dict[str, Any]:
+    """GET the content-free ``/api/ops/summary`` with a bearer token that opens
+    nothing else: no dashboard session, no mailbox data, no state change."""
+    req = urllib.request.Request(  # noqa: S310 - fixed https dashboard URL
+        f"{url}/api/ops/summary", headers={"Authorization": f"Bearer {token}"}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
+        data: Any = json.loads(resp.read() or b"{}")
+    return data if isinstance(data, dict) else {}
+
+
 def _dashboard_findings(
     snapshot: dict[str, Any],
     *,
@@ -471,9 +482,11 @@ def _stale_finding(
     )
 
 
-def check_dashboard(url: str, token: str, *, settings: Any = None) -> list[Finding]:
+def check_dashboard(
+    url: str, token: str, *, settings: Any = None, ops: bool = False
+) -> list[Finding]:
     try:
-        snapshot = _authed_state(url, token)
+        snapshot = _ops_state(url, token) if ops else _authed_state(url, token)
     except Exception as exc:  # noqa: BLE001
         return [Finding("8-9 dashboard", FAIL, f"authenticated API call failed: {exc}")]
     if settings is None:
@@ -492,7 +505,9 @@ def _needs_approval() -> list[Finding]:
     ]
 
 
-def collect(*, url: str, env_file: str | None, token: str | None = None) -> list[Finding]:
+def collect(
+    *, url: str, env_file: str | None, token: str | None = None, ops: bool = False
+) -> list[Finding]:
     settings = bootstrap.load_settings(env_file) if env_file else bootstrap.load_settings()
     findings = check_render(url)
     try:
@@ -513,7 +528,9 @@ def collect(*, url: str, env_file: str | None, token: str | None = None) -> list
         findings.append(Finding("3-5 redis", FAIL, f"could not reach Redis: {exc}"))
     findings += check_worker_process()
     findings += check_clock()
-    findings += check_dashboard(url, token, settings=settings) if token else _needs_approval()
+    findings += (
+        check_dashboard(url, token, settings=settings, ops=ops) if token else _needs_approval()
+    )
     return findings
 
 
@@ -528,11 +545,19 @@ def main(argv: list[str] | None = None) -> int:
         "$TRANSLOG_DASHBOARD_TOKEN (never from the command line, never printed)",
     )
     parser.add_argument("--token-env", default="TRANSLOG_DASHBOARD_TOKEN")
+    parser.add_argument(
+        "--ops-token",
+        action="store_true",
+        help="run checks 8-9 via GET /api/ops/summary with the read-only bearer token in "
+        "$TRANSLOG_HEALTHCHECK_TOKEN; opens no dashboard session and needs no shared login",
+    )
     args = parser.parse_args(argv)
-    token = os.environ.get(args.token_env) if args.token else None
-    if args.token and not token:
-        print(f"--token given but ${args.token_env} is not set; skipping checks 8-9.")
-    findings = collect(url=args.url, env_file=args.env_file, token=token)
+    ops = bool(args.ops_token)
+    name = "TRANSLOG_HEALTHCHECK_TOKEN" if ops else args.token_env
+    token = os.environ.get(name) if (args.token or ops) else None
+    if (args.token or ops) and not token:
+        print(f"--token/--ops-token given but ${name} is not set; skipping checks 8-9.")
+    findings = collect(url=args.url, env_file=args.env_file, token=token, ops=ops)
     print(render(findings))
     return exit_code(findings)
 
