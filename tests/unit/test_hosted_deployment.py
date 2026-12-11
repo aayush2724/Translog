@@ -611,10 +611,12 @@ def ops_get(
 
 
 @pytest.fixture(autouse=True)
-def _fresh_login_limiter() -> None:
+def _fresh_login_limiter() -> Iterator[None]:
     from translog_quote.interface.web import server as web
 
     web._LOGIN_LIMITER._failures.clear()
+    yield
+    web._LOGIN_LIMITER._failures.clear()  # never leave the shared limiter tripped
 
 
 def test_the_ops_route_is_off_unless_a_long_distinct_token_is_set(
