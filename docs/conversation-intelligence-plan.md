@@ -2427,6 +2427,18 @@ Acceptance, line by line:
 | Regression tests | Production verification per AGENTS.md (business logic): health and readiness, sending still disabled on both services, Redis command rate versus baseline, no change to `RequestState` attributable to the analyzer (audit check: zero `state_changed` entries with a `decision_id` in shadow mode) |
 | Acceptance | At least 2 weeks and the per-category sample sizes of §18.3 met on human-verified shadow decisions. Any category below its bound stays at `suggest`. Zero false completions observed in the final 2 weeks (A5). Drift monitors are stable. A written promotion proposal for each category goes to the owner. |
 
+#### M5 as implemented (local; branch `m5/shadow-mode`, not merged or deployed)
+
+The analyzer already had the shadow path (M2/M3). M5 adds the gate around it. Synthetic tests only; nothing was run on real mail.
+
+- **Settings.** `conversation.mode` is `off | shadow` (suggest and auto stay unsettable until M6). `shadow_accounts` lists the mailbox slots that run shadow, and shadow needs a `registry_path`. `ConversationSettings.shadow_missing()` names what is absent. A mailbox whose prerequisites are missing, or whose slot is not listed, stays `off` and logs an error once. The desk still starts.
+- **Per mailbox.** `LiveSession._conversation_mode` applies shadow only to an allowed slot. `visibility_writes` is not passed, so shadow can never write `ci:status`.
+- **Nothing shown, nothing applied.** In shadow, `_engine_surfaces` is false: the desk shows no engine rows, decisions or business status, the §12.2 action endpoints stay 409 (`conversation_enabled` is false), and a legacy reconcile is not mirrored into `ci:decisions`. The guard keys on the *configured* mode, so it cannot fail open if the effective mode differs.
+- **Audit invariant.** `pipeline/conversation/invariants.shadow_state_changes(events, decisions)` returns audit events (`state_changed`, `manual_review_resolved`) that applied a level-`shadow` decision. The production check is that it is empty. `LiveSession.shadow_invariant_violations()` runs it on demand (one ledger read, never in a poll).
+- **Traceability.** A shadow record's evidence refs name messages of the analysed conversation and spans that occur in them (tested).
+- **Tests.** `test_conversation_shadow.py`: only `ci:shadow` and level-shadow `ci:decisions` are written; no request, thread, `ci:status` or `ci:messages` change; evidence resolves; the invariant is clean and catches an injected violation; configuration fails closed; per-slot scoping; the desk surface and actions stay off; the poll sends and moves nothing.
+- **Still open (cannot be verified by code).** M1-B (D1, D2) accepted; at least one named reviewer; M4 deployed through the security gate with the owner's approval; baselines for the Redis command rate and the drift monitors. **Reviewer path:** shadow decisions are not shown on the desk (the mode table's "nothing new"). How reviewers confirm or reject them (§18.4), and whether M5 should surface them as suggestions, is an owner decision.
+
 ### M6: Controlled automatic activation and historical reconciliation
 
 | Item | Content |
