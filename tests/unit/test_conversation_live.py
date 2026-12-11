@@ -349,3 +349,156 @@ def test_counted_gmail_spend_stops_the_pass_inside_the_sub_budget() -> None:
         session._working.save_thread(thread.model_copy(update={"request_id": rid}))
     session._analyse_conversations()
     assert len(engine.calls) == 1  # 7 spent; another worst case (7) would pass 10
+
+
+# --- M4: the business projection on the snapshot --------------------------------
+
+
+def test_mode_off_snapshot_is_unchanged_and_issues_no_ci_command() -> None:
+    from translog_quote.interface.web.live_serialize import _snapshot, snapshot
+
+    redis = WatchingRedis()
+    session = _session(
+        _settings(WebCargoMode.MOCK), RedisStore(redis, account_id="a"), CollectingEmailSink()
+    )
+    session.poll()
+    before = len(redis.commands)
+    payload = snapshot(session)
+    assert "business" not in payload
+    assert payload == _snapshot(session)  # byte-for-byte the pre-M4 desk
+    assert not [c for c in redis.commands[before:] if ":ci:" in c]
+    assert session.conversation_rows() is None
+    assert session.conversation_decisions() == ()
+    assert all(r.conversation is None for r in session.requests.values())
+
+
+def _engine_with(store: Any, session: LiveSession, status: BusinessStatus, owner: str) -> Any:
+    request = _only(session)
+    engine = _StubEngine(store)
+    engine.rows = {
+        request.request_id: ConversationStatus(
+            request_id=request.request_id,
+            status=status,
+            owner=owner,  # type: ignore[arg-type]
+        )
+    }
+    session._engine = engine
+    return request
+
+
+@pytest.mark.parametrize(
+    ("status", "owner", "counted", "bucket", "outcome"),
+    [
+        # A delivered quotation and a commercially completed one stay distinct.
+        (BusinessStatus.QUOTED, "customer", 1, "quoted", "quotation_sent"),
+        (BusinessStatus.ACCEPTED, "none", 1, "quoted", "accepted"),
+        (BusinessStatus.CLOSED_WITHOUT_QUOTATION, "none", 1, "closed", None),
+        # Excluded correspondence and linked duplicates are not enquiries.
+        (BusinessStatus.EXCLUDED, "none", 0, None, None),
+        (BusinessStatus.LINKED, "none", 0, None, None),
+        # Ours to act on: back on Pending.
+        (BusinessStatus.NEW, "us", 1, "pending", None),
+    ],
+)
+def test_with_the_engine_on_the_existing_tiles_count_the_validated_outcome(
+    status: BusinessStatus, owner: str, counted: int, bucket: str | None, outcome: str | None
+) -> None:
+    from translog_quote.interface.web.live_serialize import snapshot
+
+    store = InMemoryStore()
+    session = _session(_engine_on(_settings(WebCargoMode.MOCK)), store, CollectingEmailSink())
+    session.poll()
+    _engine_with(store, session, status, owner)
+    payload = snapshot(session)
+    counts = payload["counts"]
+    assert set(payload["business"]) == {"statuses", "selected_decisions"}  # no new tiles
+    assert counts["received"] == counted
+    assert counts["received"] == counts["pending"] + counts["quoted"] + counts["closed"]
+    if bucket is not None:
+        assert counts[bucket] == 1
+    if outcome is not None:
+        assert counts["outcome"][outcome] == 1
+
+
+def test_decision_history_is_read_once_and_only_for_the_open_request() -> None:
+    from translog_quote.interface.web.live_serialize import snapshot
+
+    store = InMemoryStore()
+    session = _session(_engine_on(_settings(WebCargoMode.MOCK)), store, CollectingEmailSink())
+    session.poll()
+    request = _engine_with(store, session, BusinessStatus.QUOTED, "customer")
+    reads = 0
+    real = store.ci_decisions
+
+    def counting() -> Any:
+        nonlocal reads
+        reads += 1
+        return real()
+
+    store.ci_decisions = counting  # type: ignore[method-assign]
+
+    session._decisions_cache = None
+    for _ in range(3):
+        listed = snapshot(session)
+    assert reads == 1  # cached until a decision is committed
+    assert listed["business"]["selected_decisions"] == []
+    opened = snapshot(session, selected=request.request_id)
+    assert "decisions" not in opened["business"]["statuses"][request.request_id]
+    assert reads == 1
+
+
+def test_mode_off_conversation_actions_issue_no_redis_command() -> None:
+    redis = WatchingRedis()
+    session = _session(
+        _settings(WebCargoMode.MOCK), RedisStore(redis, account_id="a"), CollectingEmailSink()
+    )
+    session.poll()
+    request = _only(session)
+    before = list(redis.commands)
+    for kind in sorted(session.CONVERSATION_ACTIONS):
+        with pytest.raises(LiveSequenceError, match="engine is off"):
+            session.conversation_action(
+                kind,
+                {"request_id": request.request_id, "note": "x", "expected_version": 0},
+                actor="opa@example.com",
+                attribution={},
+            )
+    assert session.conversation_request_of({"suggestion_id": "s"}) is None
+    assert redis.commands == before  # not one command, ci:* or otherwise
+
+
+def _reconcile_non_quotation(session: LiveSession) -> str:
+    from translog_quote.domain.conversation.reconciliation import Reconciliation
+
+    request = _only(session)
+    session.reconcile_request(
+        request.request_id,
+        expected_revision=session.reconciliation_revision(request.request_id) or "",
+        decision=Reconciliation(
+            kind="non_quotation",
+            by="Ana",
+            at=session._clock.now(),
+            note="A newsletter.",
+            evidence_ids=(next(iter(request.messages)),),
+        ),
+    )
+    return request.request_id
+
+
+def test_the_legacy_reconcile_is_mirrored_only_while_the_engine_is_on() -> None:
+    redis = WatchingRedis()
+    off = _session(
+        _settings(WebCargoMode.MOCK), RedisStore(redis, account_id="a"), CollectingEmailSink()
+    )
+    off.poll()
+    _reconcile_non_quotation(off)
+    assert not [c for c in redis.commands if ":ci:" in c]
+
+    store = RedisStore(WatchingRedis(), account_id="b")
+    on = _session(_engine_on(_settings(WebCargoMode.MOCK)), store, CollectingEmailSink())
+    on.poll()
+    on._engine = _StubEngine(store)
+    rid = _reconcile_non_quotation(on)
+    (mirrored,) = store.ci_decisions()
+    assert mirrored.category == "legacy:reconcile:non_quotation" and mirrored.by == "Ana"
+    assert on._engine.rows[rid].status is BusinessStatus.EXCLUDED

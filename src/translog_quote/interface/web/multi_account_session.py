@@ -20,7 +20,7 @@ from __future__ import annotations
 import concurrent.futures
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from translog_quote import bootstrap
 from translog_quote.config import resolve_gmail_accounts
@@ -475,6 +475,35 @@ class MultiAccountSession:
     ) -> None:
         self._owner(request_id).reconcile_request(
             request_id, expected_revision=expected_revision, decision=decision
+        )
+
+    @property
+    def conversation_enabled(self) -> bool:
+        return any(s.conversation_enabled for s in self.sessions.values())
+
+    def conversation_request_of(self, body: dict[str, object]) -> str | None:
+        for session in self.sessions.values():
+            if not session.conversation_enabled:
+                continue
+            found = session.conversation_request_of(body)
+            if found is not None and found in session.requests:
+                return found
+        rid = body.get("request_id")
+        return rid if isinstance(rid, str) and rid else None
+
+    def conversation_action(
+        self,
+        kind: str,
+        body: dict[str, object],
+        *,
+        actor: str,
+        attribution: dict[str, str | bool | int],
+    ) -> Any:
+        request_id = self.conversation_request_of(body)
+        if request_id is None:
+            raise LiveSequenceError("Unknown request or decision.")
+        return self._owner(request_id).conversation_action(
+            kind, body, actor=actor, attribution=attribution
         )
 
     def mark_unresolved(self, request_id: str, *, by: str, reason: str) -> LiveRequest:

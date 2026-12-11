@@ -789,6 +789,14 @@ class ConversationSettings(BaseModel):
     intake. One analysis costs at most ``4 + sent_budget`` (a probe, then a
     full read); an analysis starts only if that worst case still fits, and
     actual spend is counted. Unused while off."""
+    pdf_quote_text: bool = False
+    """Read the text of a quotation PDF attached to a conversation message, as
+    evidence text only (M4 stretch, §8). Off by default; needs the ``eval``
+    extra (``pypdf``), without which every PDF is simply unreadable."""
+    registry_path: Path | None = None
+    """The identity and alias registry file (§7.1, Q6; JSON, see
+    ``deploy/conversation-registry.example.json``). Read only while the engine
+    is on; unset, the gmail employee addresses and company domains are used."""
     sent_check_interval_minutes: int = Field(default=10, ge=1)
     """Minimum gap between Sent-side checks of one open enquiry (§14.2)."""
 

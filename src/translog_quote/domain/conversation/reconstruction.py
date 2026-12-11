@@ -173,6 +173,9 @@ class MailboxMessage(BaseModel):
     attachment_names: tuple[str, ...] = ()
     attachment_kinds: tuple[str, ...] = ()
     attachment_unreadable: bool = False
+    #: Text of an attached quotation PDF, only with the off-by-default
+    #: ``pdf_quote_text`` flag (M4). Evidence text, never a decision.
+    attachment_text: str = ""
 
 
 class MailboxConversation(BaseModel):

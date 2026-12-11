@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from translog_quote import bootstrap
@@ -811,6 +811,147 @@ _QUOTED = frozenset({RequestState.QUOTATION_SENT, RequestState.ACCEPTED, Request
 _airport_code = bootstrap.build_airport_code_lookup()
 
 
+def freight_by_request(events: Iterable[AuditEvent]) -> dict[str, str]:
+    """request_id -> "sea" or "domestic" for the enquiries the desk handed to a
+    person for that reason (audit, never notes: K-5). Everything else is air."""
+    found: dict[str, str] = {}
+    for event in events:
+        if event.event is AuditEventType.MANUAL_REVIEW_ESCALATED:
+            reason = event.detail.get("reason")
+            if reason == _SEA_REASON:
+                found[event.request_id] = "sea"
+            elif reason == "domestic_lane":
+                found[event.request_id] = "domestic"
+    return found
+
+
+def request_facts(request: LiveRequest, *, account_id: str, freight: str) -> Any:
+    """The business projection's input for one desk request (§15.1)."""
+    from translog_quote.domain.conversation.business_view import RequestFacts
+
+    return RequestFacts(
+        request_id=request.request_id,
+        account_id=account_id,
+        state=request.state,
+        legacy_reconciliation=request.reconciliation.kind if request.reconciliation else None,
+        notes=tuple(request.manual_review_notes),
+        received_at=request.enquiry.received_at if request.enquiry else None,
+        freight=freight,  # type: ignore[arg-type]
+    )
+
+
+def _engine_sessions(session: Any, account_filter: str | None = None) -> list[Any]:
+    owners = getattr(session, "sessions", None)
+    sessions = (
+        [s for a, s in owners.items() if account_filter is None or a == account_filter]
+        if isinstance(owners, dict)
+        else [session]
+    )
+    return [s for s in sessions if callable(getattr(s, "conversation_rows", None))]
+
+
+def sync_conversation(session: Any) -> bool:
+    """Give each request its engine status row, in memory, so the desk's own
+    rules (counts, Pending/Completed, outcome, archive) use the validated
+    outcome. Returns whether any engine is on. With every engine off nothing
+    is read or changed, and every rule stays the legacy one."""
+    on = False
+    for owner in _engine_sessions(session):
+        rows = owner.conversation_rows()
+        if rows is None:
+            continue
+        on = True
+        for rid, request in owner.requests.items():
+            request.conversation = rows.get(rid)
+    return on
+
+
+def business_block(
+    session: Any, *, selected: str | None = None, account_filter: str | None = None
+) -> Json | None:
+    """What the request details need about conversation outcomes, or ``None``
+    when no session's engine is on (nothing read; the snapshot gains no key).
+
+    Deliberately small (revised M4 direction, 2026-12-09): no extra tiles or
+    lists (the existing desk counts already use the engine's status). Per
+    request only the status, the row version and what Mark as unresolved and
+    a pending suggestion need; the full decision timeline only for the
+    request that is open. Decisions come from each session's cached read."""
+    from translog_quote.domain.conversation.status import CLOSED_STATUSES
+
+    statuses: dict[str, Json] = {}
+    timeline: list[Json] = []
+    on = False
+    for owner in _engine_sessions(session, account_filter):
+        rows = owner.conversation_rows()
+        if rows is None:
+            continue
+        on = True
+        decisions = owner.conversation_decisions()
+        by_id = {d.decision_id: d for d in decisions}
+        superseded = {d.supersedes for d in decisions if d.supersedes}
+        open_suggestion: dict[str, Any] = {}
+        for d in decisions:
+            if d.level == "suggest" and d.decision_id not in superseded:
+                open_suggestion[d.request_id] = d
+        for rid, row in rows.items():
+            last = by_id.get(row.last_decision_id) if row.last_decision_id else None
+            suggestion = open_suggestion.get(rid)
+            if suggestion is not None and suggestion.decision_id == row.last_decision_id:
+                suggestion = None
+            statuses[rid] = {
+                "status": row.status.value,
+                "owner": row.owner,
+                "version": row.version,
+                "last_decision_id": row.last_decision_id,
+                # A closing decision Mark as unresolved reverses (§12.3).
+                "closure": (
+                    row.last_decision_id
+                    if last is not None
+                    and row.status in CLOSED_STATUSES
+                    and last.category != "reverse"
+                    else None
+                ),
+                "suggestion": _decision_json(suggestion) if suggestion is not None else None,
+            }
+        if selected is not None and selected in rows:
+            timeline = [
+                _decision_json(d)
+                for d in sorted(
+                    (d for d in decisions if d.request_id == selected),
+                    key=lambda d: (d.at.isoformat() if d.at else "", d.decision_id),
+                )
+            ]
+    if not on:
+        return None
+    return {"statuses": statuses, "selected_decisions": timeline}
+
+
+def _decision_json(decision: Any) -> Json:
+    """One decision on the timeline. Evidence spans are text for ``textContent``
+    only (§15.5); the facts shown are attribution, never message text."""
+    facts = decision.facts or {}
+    return {
+        "decision_id": decision.decision_id,
+        "level": decision.level,
+        "from": decision.from_status.value if decision.from_status else None,
+        "to": decision.to_status.value,
+        "owner": decision.owner,
+        "category": decision.category,
+        "by": decision.by,
+        "at": decision.at.isoformat() if decision.at else None,
+        "note": decision.note,
+        "supersedes": decision.supersedes,
+        "workflow_effect": decision.workflow_effect.value if decision.workflow_effect else None,
+        "actor_role": facts.get("actor_role"),
+        "cross_mailbox": bool(facts.get("cross_mailbox", False)),
+        "evidence": [
+            {"message_id": ref.message_id, "kind": ref.kind, "span": ref.span}
+            for ref in decision.evidence
+        ],
+    }
+
+
 def sea_markers_by_request(events: Iterable[AuditEvent]) -> dict[str, tuple[str, ...]]:
     """request_id -> the sea terms the desk recorded when it handed that enquiry
     over, in one pass over the audit. A request with no such event is air."""
@@ -858,7 +999,33 @@ def empty_desk_counts() -> Json:
     }
 
 
+#: Engine statuses that are never a counted enquiry: excluded correspondence
+#: and a follow-up linked to its canonical enquiry (automatic duplicates).
+_ENGINE_NOT_COUNTED = frozenset({"EXCLUDED", "LINKED"})
+#: Engine statuses that mean a quotation was delivered. ACCEPTED is the
+#: commercial outcome after delivery and stays distinct (its own outcome).
+_ENGINE_QUOTED = frozenset({"QUOTED", "AWAITING_CUSTOMER", "ACCEPTED"})
+_ENGINE_OUTCOME = {
+    "QUOTED": "quotation_sent",
+    "AWAITING_CUSTOMER": "quotation_sent",
+    "ACCEPTED": "accepted",
+    "DECLINED": "client_declined",
+    "EXCLUDED": "non_quotation",
+    "LINKED": "followup",
+}
+
+
+def _engine_status(request: LiveRequest) -> tuple[str, str] | None:
+    row = getattr(request, "conversation", None)
+    return None if row is None else (row.status.value, row.owner)
+
+
 def counts_as_enquiry(request: LiveRequest) -> bool:
+    engine = _engine_status(request)
+    if engine is not None:
+        # Evidence-validated classification (engine on only). A restored
+        # request counts again; a legacy review is superseded by its decision.
+        return engine[0] not in _ENGINE_NOT_COUNTED and not is_reopen_successor(request.request_id)
     if is_reopen_successor(request.request_id):
         # A reopened conversation is the same business as its original, which
         # already counts (M2-A, G5). Listed for a person, never counted twice.
@@ -1042,6 +1209,16 @@ def stage_of(request: LiveRequest) -> str:
     is on the Pending band — not settled, not restored already terminal — so
     a request in manual review is pending (a person owes it a decision) and
     the same request never shows in both bands."""
+    engine = _engine_status(request)
+    if engine is not None:
+        from translog_quote.domain.conversation.business_view import tile_of
+        from translog_quote.domain.conversation.status import BusinessStatus
+
+        # Ours to act on is Pending (R-VIS-3); everything else, a delivered
+        # quotation awaiting the customer included, is Completed, as the desk
+        # already files a sent quotation.
+        tile = tile_of(BusinessStatus(engine[0]), engine[1])  # type: ignore[arg-type]
+        return "pending" if tile == "needs_action" else "completed"
     return "completed" if request.is_settled or request.history else "pending"
 
 
@@ -1053,6 +1230,11 @@ def bucket_of(request: LiveRequest) -> str:
     pending even if its state is otherwise a quoted one."""
     if stage_of(request) == "pending":
         return "pending"
+    engine = _engine_status(request)
+    if engine is not None and engine[0] in _ENGINE_QUOTED:
+        return "quoted"
+    if engine is not None and engine[0] == "CLOSED_WITHOUT_QUOTATION":
+        return "closed"
     if request.reconciliation is not None and (
         request.reconciliation.kind == "manual_quotation" or request.reconciliation.manually_quoted
     ):
@@ -1125,6 +1307,10 @@ ARCHIVE_PAGE = 25
 
 
 def outcome_of(request: LiveRequest) -> tuple[str, str]:
+    engine = _engine_status(request)
+    if engine is not None and engine[0] in _ENGINE_OUTCOME:
+        key = _ENGINE_OUTCOME[engine[0]]
+        return key, OUTCOME_LABELS[key]
     if request.reconciliation is not None:
         kind = request.reconciliation.kind
         return kind, OUTCOME_LABELS[kind]
@@ -1226,6 +1412,7 @@ def archive(
         ]
     else:
         owners = [(None, session)]
+    sync_conversation(session)
     text = query.text.casefold().strip()
     first_seen_of = {account: first_seen_by_request(sess.audit.events) for account, sess in owners}
     markers = {account: sea_markers_by_request(sess.audit.events) for account, sess in owners}
@@ -1984,6 +2171,35 @@ def _rate_mode(mode: WebCargoMode | None) -> tuple[str | None, str]:
 
 
 def snapshot(
+    session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
+    *,
+    selected: str | None = None,
+    now: datetime | None = None,
+    include_archived: bool = False,
+    show_handler: bool = True,
+    account_filter: str | None = None,
+) -> Json:
+    """Everything the browser may know, in one shape (see :func:`_snapshot`).
+    With the conversation engine on, a ``business`` block is added (§15.2);
+    with it off the payload is exactly what it was before M4."""
+    on = sync_conversation(session)
+    payload = _snapshot(
+        session,
+        selected=selected,
+        now=now,
+        include_archived=include_archived,
+        show_handler=show_handler,
+        account_filter=account_filter,
+    )
+    business = (
+        business_block(session, selected=selected, account_filter=account_filter) if on else None
+    )
+    if business is not None:
+        payload["business"] = business
+    return payload
+
+
+def _snapshot(
     session: LiveSession | HistoricalMailbox | MultiAccountSession | HistoricalView,
     *,
     selected: str | None = None,

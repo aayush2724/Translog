@@ -1932,7 +1932,8 @@ function resolveButton(requestId) {
 /* Offered by the server only on a completed request that is the latest link of
    its conversation, with nothing of it still open, on a writable mailbox. */
 function canMarkUnresolved(request) {
-  return Boolean(request.can_mark_unresolved) && !historicalReadOnly()
+  return Boolean(request.can_mark_unresolved || conversationClosure(request.request_id))
+    && !historicalReadOnly()
     && document.body.dataset.maintenance !== "true";
 }
 
@@ -1940,8 +1941,13 @@ function canMarkUnresolved(request) {
    sent until Confirm, which needs a name and a reason. */
 function unresolvePanel(request) {
   const id = `unresolve-${request.request_id.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+  /* Closed by the conversation engine: marking it unresolved reverses that
+     decision (owner us, back on Pending), recorded under the operator's own
+     sign-in, so no typed name. */
+  const closure = conversationClosure(request.request_id);
   let confirmBtn;
-  const ready = () => ui.approver.trim().length > 0 && ui.unresolveReason.trim().length > 0 && !ui.busy;
+  const ready = () => (closure || ui.approver.trim().length > 0)
+    && ui.unresolveReason.trim().length > 0 && !ui.busy;
   const sync = () => { if (confirmBtn) confirmBtn.disabled = !ready(); };
   const name = el("input", {
     id: `${id}-by`, class: "approver-input", type: "text", autocomplete: "name",
@@ -1957,9 +1963,15 @@ function unresolvePanel(request) {
   reason.value = ui.unresolveReason;
   confirmBtn = button("Confirm: mark unresolved", "approve", async () => {
     if (!ready()) return;
-    await post("request/mark-unresolved",
-      { by: ui.approver.trim(), reason: ui.unresolveReason.trim(), confirm: true },
-      "Marking as unresolved…", request.request_id);
+    if (closure) {
+      await post("conversation/reverse",
+        { decision_id: closure.closure, note: ui.unresolveReason.trim(), expected_version: closure.version },
+        "Marking as unresolved…", request.request_id);
+    } else {
+      await post("request/mark-unresolved",
+        { by: ui.approver.trim(), reason: ui.unresolveReason.trim(), confirm: true },
+        "Marking as unresolved…", request.request_id);
+    }
     if (!ui.error) {
       ui.unresolving = null;
       ui.unresolveReason = "";
@@ -1970,11 +1982,14 @@ function unresolvePanel(request) {
     class: "unresolve-panel", role: "group", "aria-labelledby": `${id}-title`,
   },
   el("h3", { id: `${id}-title` }, "Mark as unresolved?"),
-  el("p", { class: "muted small" },
-    `${request.request_id} reopens for a person as a new linked request on Pending. `
-    + "The original, its quotation and its history stay exactly as they are. "
-    + "Nothing is priced or emailed automatically."),
-  el("label", { class: "note-label", for: `${id}-by` }, "Your name", name),
+  el("p", { class: "muted small" }, closure
+    ? `${request.request_id} was closed automatically. Marking it unresolved reverses that `
+      + "decision and puts it back on Pending, recorded under your sign-in. "
+      + "Nothing is priced or emailed automatically."
+    : `${request.request_id} reopens for a person as a new linked request on Pending. `
+      + "The original, its quotation and its history stay exactly as they are. "
+      + "Nothing is priced or emailed automatically."),
+  closure ? null : el("label", { class: "note-label", for: `${id}-by` }, "Your name", name),
   el("label", { class: "note-label", for: `${id}-why` }, "Why is it unresolved?", reason),
   el("div", { class: "decision-actions" },
     confirmBtn,
@@ -2792,6 +2807,7 @@ function renderDetail() {
     sectionMerged(detail),
     ...(sectionLateMessages(detail) || []),
     sectionManualReview(detail),
+    sectionConversation(detail),
     sectionAmbiguous(detail),
     sectionRates(detail),
     sectionApproval(detail),
@@ -2799,6 +2815,116 @@ function renderDetail() {
   ].filter(Boolean);
 
   document.getElementById("sections").replaceChildren(...sections);
+}
+
+/* ------------------------------------------- conversation outcomes (M4) */
+
+/* The engine works behind the existing desk (revised M4 direction,
+   2026-12-09): with it on, the server already counts, groups and labels
+   requests by the validated outcome, so the four tiles, Pending, Completed and
+   search need nothing new here. What a person can add is confined to the
+   request details: confirm or reject a pending suggestion, read the decision
+   history, and — folded away as advanced — correct a decision. Reversing an
+   automatic closure is what "Mark as unresolved" does. With the engine off
+   the snapshot has no `business` key and none of this renders. Evidence and
+   notes are text through el()/textContent, never innerHTML (§15.5). */
+
+const LEVEL_LABELS = { auto: "Automatic", suggest: "Suggested", human: "By a person", shadow: "Shadow" };
+const LEVEL_TONES = { auto: "amber", suggest: "blue", human: "green", shadow: "gray" };
+
+function conversationStatus(requestId) {
+  const business = ui.snap && ui.snap.business;
+  return business && business.statuses ? business.statuses[requestId] || null : null;
+}
+
+/* The automatic closing decision Mark as unresolved reverses, if any. */
+function conversationClosure(requestId) {
+  const status = conversationStatus(requestId);
+  return status && status.closure ? status : null;
+}
+
+function conversationNoteField(requestId) {
+  ui.conversationNote = ui.conversationNote || {};
+  return el("input", {
+    type: "text",
+    class: "conversation-note",
+    "aria-label": "Why (recorded with your sign-in)",
+    placeholder: "Why (recorded with your sign-in)",
+    value: ui.conversationNote[requestId] || "",
+    onFocus: () => { ui.editing = true; },
+    onBlur: () => { ui.editing = false; },
+    onInput: (event) => { ui.conversationNote[requestId] = event.target.value; },
+  });
+}
+
+function conversationPost(route, requestId, body) {
+  ui.conversationNote = ui.conversationNote || {};
+  const note = (ui.conversationNote[requestId] || "").trim();
+  if (!note) {
+    ui.error = "Say why. The note is recorded with the decision.";
+    render();
+    return Promise.resolve();
+  }
+  const status = conversationStatus(requestId);
+  ui.conversationNote[requestId] = "";
+  return post(route, { ...body, note, expected_version: status ? status.version : 0 },
+    "Recording the decision…", requestId);
+}
+
+function evidenceQuotes(decision) {
+  return (decision.evidence || []).filter((ev) => ev.span).map((ev) =>
+    el("blockquote", { class: "evidence" }, ev.span));
+}
+
+function decisionEntry(decision) {
+  return el("li", { class: `decision decision-${decision.level}` },
+    pill(LEVEL_LABELS[decision.level] || decision.level, LEVEL_TONES[decision.level] || "gray"),
+    el("span", { class: "decision-move" }, `${decision.from || "—"} → ${decision.to}`),
+    el("span", { class: "muted small" },
+      [decision.by, decision.actor_role, decision.cross_mailbox ? "other mailbox" : null,
+        decision.at ? fmtStamp(decision.at) : null].filter(Boolean).join(" · ")),
+    decision.note ? el("p", { class: "small decision-note" }, decision.note) : null,
+    ...evidenceQuotes(decision));
+}
+
+function sectionConversation(detail) {
+  const status = conversationStatus(detail.request_id);
+  if (!status) return null;
+  const requestId = detail.request_id;
+  const suggestion = status.suggestion;
+  const review = suggestion ? [
+    el("div", { class: "banner banner-blue suggestion" },
+      el("strong", null, `Suggested: ${suggestion.to}`), ...evidenceQuotes(suggestion)),
+    conversationNoteField(requestId),
+    el("div", { class: "actions" },
+      button(`Confirm ${suggestion.to}`, "primary",
+        () => conversationPost("conversation/confirm", requestId, { suggestion_id: suggestion.decision_id })),
+      button("Reject", "ghost",
+        () => conversationPost("conversation/reject", requestId, { suggestion_id: suggestion.decision_id }))),
+  ] : [];
+  const corrections = [];
+  if (status.status === "EXCLUDED") {
+    corrections.push(button("Restore as enquiry", "secondary",
+      () => conversationPost("excluded/restore", requestId, {})));
+  }
+  if (status.status === "LINKED") {
+    corrections.push(button("Unlink", "secondary", () => conversationPost("conversation/unlink", requestId, {})));
+  }
+  if (status.last_decision_id && !status.closure) {
+    corrections.push(button("Reverse last decision", "secondary",
+      () => conversationPost("conversation/reverse", requestId, { decision_id: status.last_decision_id })));
+  }
+  const history = (ui.snap.business.selected_decisions || []);
+  return card(
+    [el("h2", null, "Conversation"), pill(status.status, status.owner === "us" ? "amber" : "gray")],
+    ...review,
+    history.length ? el("details", { class: "decision-history" },
+      el("summary", null, `Decision history (${history.length})`),
+      el("ol", { class: "decision-timeline" }, ...history.map(decisionEntry))) : null,
+    corrections.length && !suggestion ? el("details", { class: "advanced-corrections" },
+      el("summary", null, "Advanced corrections"),
+      conversationNoteField(requestId),
+      el("div", { class: "actions" }, ...corrections)) : null);
 }
 
 /* ----------------------------------------------------------------- render */
