@@ -1705,6 +1705,9 @@ def request_summary(
         # back to the earliest audit event, so a restored request still has an
         # age the operations healthcheck can measure staleness against.
         "first_seen_at": _first_seen_at(session, request, first_seen),
+        # When it was completed (UTC), or null while it is pending or when no
+        # completion time was recorded. Never inferred from another field.
+        "completed_at": (done.isoformat() if (done := _settled_at(request)) else None),
         "status": status_json(request),
         "has_final_reply": request.is_settled and request.final_reply_text is not None,
         "stage": stage_of(request),
@@ -1942,6 +1945,30 @@ def _activity_at(request: LiveRequest) -> datetime:
     return _OLDEST_ACTIVITY
 
 
+def _received_key(
+    session: LiveSession | HistoricalMailbox,
+    request: LiveRequest,
+    first_seen: Mapping[str, datetime] | None,
+) -> tuple[datetime, str]:
+    """The Pending order: when the enquiry arrived (UTC), newest first. A request
+    with no known time sorts last; no date is invented. The id breaks ties so the
+    order is stable across refreshes."""
+    return (_first_seen(session, request, first_seen) or _OLDEST_ACTIVITY, request.request_id)
+
+
+def _completed_key(
+    session: LiveSession | HistoricalMailbox,
+    request: LiveRequest,
+    first_seen: Mapping[str, datetime] | None,
+) -> tuple[datetime, str]:
+    """The Completed order: when it was completed (UTC), newest first; the
+    received time stands in only when no completion time was recorded."""
+    return (
+        _settled_at(request) or _first_seen(session, request, first_seen) or _OLDEST_ACTIVITY,
+        request.request_id,
+    )
+
+
 #: How long a settled request stays under History before it leaves the desk.
 #: Measured from the instant it settled (`LiveRequest.settled_at`, persisted),
 #: not from when the page last drew it, so a restart neither resets the window
@@ -2051,12 +2078,17 @@ def snapshot(
     # with the newest activity and has no age cutoff. History has one: a settled
     # request is shown for HISTORY_RETENTION after it settled, then leaves the
     # desk (the store keeps it) so the fold stops growing without bound.
+    first_seen = first_seen_by_request(session.audit.events)
     active = sorted(
         (r for r in followed if not r.is_settled and not r.history),
-        key=_activity_at,
+        key=lambda r: _received_key(session, r, first_seen),
         reverse=True,
     )
-    history = [r for r in followed if (r.is_settled or r.history) and _in_history_window(r, at)]
+    history = sorted(
+        (r for r in followed if (r.is_settled or r.history) and _in_history_window(r, at)),
+        key=lambda r: _completed_key(session, r, first_seen),
+        reverse=True,
+    )
     chosen = session.requests.get(selected) if selected else None
     if chosen is not None and (chosen.is_settled or chosen.history) and not include_archived:
         # Off the desk means off the detail pane too, so the page cannot keep
@@ -2064,7 +2096,6 @@ def snapshot(
         chosen = chosen if _in_history_window(chosen, at) else None
     demonstration = session.demonstration
     sea_markers = sea_markers_by_request(session.audit.events)
-    first_seen = first_seen_by_request(session.audit.events)
     handled = handled_by_request(session.audit.events)
     counts = empty_desk_counts()
     chains = desk_chains(session.requests.values())
@@ -2211,8 +2242,8 @@ def _multi_snapshot(
     accounts; the audit is the merged, time-ordered trail. The History window
     is measured against each owning session's clock (or `now`), the same clock
     that stamped the settle."""
-    active_pairs: list[tuple[datetime, Json]] = []
-    history_rows: list[Json] = []
+    active_pairs: list[tuple[tuple[datetime, str], Json]] = []
+    history_pairs: list[tuple[tuple[datetime, str], Json]] = []
     counts = empty_desk_counts()
     # The same client email delivered to several mailboxes is ONE enquiry for the
     # totals, though every slot keeps its own card below. Count each base id once,
@@ -2266,7 +2297,7 @@ def _multi_snapshot(
                 )
                 row["account"] = account_id
                 row["duplicate_of"] = duplicate_of
-                history_rows.append(row)
+                history_pairs.append((_completed_key(sess, request, first_seen), row))
             else:
                 row = request_summary(
                     sess,
@@ -2279,9 +2310,11 @@ def _multi_snapshot(
                 )
                 row["account"] = account_id
                 row["duplicate_of"] = duplicate_of
-                active_pairs.append((_activity_at(request), row))
-    # Newest activity first, across all accounts.
+                active_pairs.append((_received_key(sess, request, first_seen), row))
+    # Newest received first (Pending) and newest completed first (Completed),
+    # across all accounts.
     active_rows = [row for _, row in sorted(active_pairs, key=lambda pair: pair[0], reverse=True)]
+    history_rows = [row for _, row in sorted(history_pairs, key=lambda pair: pair[0], reverse=True)]
     if not show_handler:
         counts["handler"] = {}
 
