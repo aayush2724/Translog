@@ -496,6 +496,49 @@ def _live_close_clarification(
     )
 
 
+def _live_resolve_ambiguous(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """A named person decides where an ambiguous message goes (attach to one of its
+    candidate requests, start a new enquiry, or dismiss). Names the message by its
+    content-free `ref`. Never decided by the system."""
+    ref = _str_or_none(body.get("ref"))
+    if ref is None:
+        raise LiveSequenceError("Name the ambiguous message by its reference.")
+    session.resolve_ambiguous(
+        ref,
+        by=str(body.get("by", "")),
+        action=str(body.get("action", "")),
+        request_id=_str_or_none(body.get("request_id")),
+        note=str(body.get("note", "") or ""),
+    )
+
+
+def _live_reopen_ambiguous(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Reverse a dismissal, by a named person."""
+    ref = _str_or_none(body.get("ref"))
+    if ref is None:
+        raise LiveSequenceError("Name the ambiguous message by its reference.")
+    session.reopen_ambiguous(ref, by=str(body.get("by", "")), note=str(body.get("note", "") or ""))
+
+
+def _live_escalate_ambiguous(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Flag a decided ambiguous message as wrongly placed (or clear the flag)."""
+    ref = _str_or_none(body.get("ref"))
+    if ref is None:
+        raise LiveSequenceError("Name the ambiguous message by its reference.")
+    session.escalate_ambiguous(
+        ref,
+        by=str(body.get("by", "")),
+        note=str(body.get("note", "") or ""),
+        clear=body.get("clear") is True,
+    )
+
+
 def _live_pause_automation(
     session: LiveSession | MultiAccountSession, body: dict[str, object]
 ) -> None:
@@ -529,6 +572,9 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
     "request/reconcile": _live_reconcile_request,
     "request/mark-unresolved": _live_mark_unresolved,
     "manual-review/send-email": _live_send_manual_email,
+    "ambiguous/resolve": _live_resolve_ambiguous,
+    "ambiguous/reopen": _live_reopen_ambiguous,
+    "ambiguous/escalate": _live_escalate_ambiguous,
     # The desk-wide override: stop and restart ALL automated processing.
     "automation/pause": _live_pause_automation,
     "automation/resume": _live_resume_automation,
@@ -2212,6 +2258,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "unauthorized"}, status=403)
             return
 
+        if name.startswith("ambiguous/") and not self._authorize_ambiguous(live, slot, body):
+            return
+
         poller = self._demo.poller
         try:
             with self._demo.lock:
@@ -2360,6 +2409,55 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         except TranslogError as exc:
             _log.warning("Conversation action %s failed: %s", name, exc, exc_info=True)
             self._send_json({"error": type(exc).__name__}, status=500)
+
+    def _authorize_ambiguous(
+        self, live: LiveSession | MultiAccountSession, slot: str | None, body: dict[str, object]
+    ) -> bool:
+        """Individual and mailbox-level authorization for deciding on an ambiguous message.
+
+        Only a signed-in individual may decide (a per-user session; never the shared
+        dashboard token, which proves neither a person nor a mailbox). They are
+        recorded under their own username, whatever the body claims, so the audit names
+        who really decided. With authentication switched off (local development) the
+        typed name is used, as for every other action. A mailbox-scoped operator may
+        act only on messages of their own mailbox, and may attach only to a request
+        of that mailbox. Returns False after sending the refusal."""
+        credential = self._dashboard_credential()
+        if credential is None and _binds_publicly(str(self._demo.server_address[0])):
+            # Authentication off is only ever meant for loopback development (startup
+            # refuses a public bind without a password). If a public bind somehow has
+            # none, an anonymous caller still must not decide customer correspondence.
+            self._send_json({"error": "unauthorized"}, status=403)
+            return False
+        if credential is not None:
+            cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+            username = _session_username(cookie, credential.key)
+            if username is None:
+                # The shared dashboard token (or no valid per-user session) proves no
+                # individual and no mailbox. A decision about customer correspondence
+                # needs both, so it is refused rather than accepted under a typed name.
+                self._send_json(
+                    {
+                        "error": "Sign in with your own account to decide on this message. "
+                        "The shared password is not enough."
+                    },
+                    status=403,
+                )
+                return False
+            body["by"] = username
+        if slot is None:
+            return True
+        ref = _str_or_none(body.get("ref"))
+        owner = getattr(live, "ambiguous_account", None)
+        try:
+            account = owner(ref) if callable(owner) and ref is not None else None
+        except LiveSequenceError:
+            account = None
+        target = _str_or_none(body.get("request_id"))
+        if account != slot or (target is not None and not target.startswith(slot + ":")):
+            self._send_json({"error": "unauthorized"}, status=403)
+            return False
+        return True
 
     def _do_live_preview(self) -> None:
         """The client email APPROVE would send for the given choice and note.

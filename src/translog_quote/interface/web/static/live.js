@@ -2008,6 +2008,81 @@ function canMarkResolved(request) {
   ].includes(request.status.state);
 }
 
+function sectionAmbiguous(detail) {
+  /* A message whose headers point at this request AND another. The system kept it
+     and decided nothing; a named person chooses. Shown inside the request's own
+     manual-review area, never as a new request and never counted in the totals. */
+  const items = detail.ambiguous_messages || [];
+  if (!items.length) return null;
+  const short = (id) => (id || "").split(":").pop();
+  const controls = [];
+  const act = (label, run) => {
+    const control = button(label, "secondary", run, !canDecide());
+    controls.push(control);
+    return control;
+  };
+  const rows = items.map((item) => {
+    const when = item.received_at ? ` received ${fmtStamp(item.received_at)}` : "";
+    const ref = el("code", null, item.ref);
+    if (item.state === "decided") {
+      const why = el("input", {
+        class: "approver-input", type: "text", "aria-label": "What is wrong with this placement",
+        placeholder: "What is wrong?",
+        onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+      });
+      return el("div", { class: "ambiguous-item" },
+        el("p", null, ref, ` — a person attached this message to ${short(item.attached_to)}.`),
+        why,
+        el("div", { class: "decision-actions" },
+          act("Flag as wrongly placed", () => post("ambiguous/escalate", { by: ui.approver, ref: item.ref, note: why.value || "" },
+              "Flagging…", detail.request_id))));
+    }
+    if (item.state === "disputed") {
+      return el("div", { class: "ambiguous-item" },
+        el("p", null, ref, ` — placed${item.attached_to ? " in " + short(item.attached_to) : ""}; ` +
+          "flagged as wrongly placed. Review it before relying on this request."),
+        el("div", { class: "decision-actions" },
+          act("Clear the flag", () => post("ambiguous/escalate", { by: ui.approver, ref: item.ref, clear: true },
+              "Clearing…", detail.request_id))));
+    }
+    const note = el("input", {
+      class: "approver-input", type: "text", "aria-label": "Note (optional)",
+      placeholder: "Note (optional)",
+      onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+    });
+    const attach = (target) => act(`Belongs to ${short(target)}`, () => post("ambiguous/resolve",
+        { by: ui.approver, ref: item.ref, action: "attach", note: note.value || "" },
+        "Attaching…", target));
+    return el("div", { class: "ambiguous-item" },
+      el("p", null, ref, `${when}. Its headers match ${item.candidates.length} requests.`),
+      note,
+      el("div", { class: "decision-actions" },
+        ...item.candidates.map(attach),
+        act("Start a new enquiry", () => post("ambiguous/resolve",
+            { by: ui.approver, ref: item.ref, action: "new_enquiry", note: note.value || "" },
+            "Starting…", detail.request_id)),
+        act("Not a shipment message", () => post("ambiguous/resolve",
+            { by: ui.approver, ref: item.ref, action: "dismiss", note: note.value || "" },
+            "Dismissing…", detail.request_id))));
+  });
+  const who = approverField(...controls);
+  const anyOpen = items.some((item) => item.state === "open");
+  const anyDisputed = items.some((item) => item.state === "disputed");
+  const title = anyOpen ? "Message awaiting a decision"
+    : anyDisputed ? "Placement under review" : "Message placed by a person";
+  const tag = anyOpen ? pill("NEEDS A PERSON", "amber")
+    : anyDisputed ? pill("DISPUTED", "amber") : pill("DECIDED", "gray");
+  return card([el("h2", null, title), tag],
+    el("p", null,
+      "A client message could belong to more than one request, so nothing was merged " +
+      "automatically. Nothing is sent."),
+    el("p", { class: "muted small" },
+      "Deciding needs your own sign-in, and only for your own mailbox; the shared " +
+      "password is not enough. Your name is recorded from your sign-in."),
+    el("div", { class: "decision-actions" }, who),
+    ...rows);
+}
+
 function sectionManualReview(detail) {
   /* Why a person has to take over, in the model's own words. Rendered only
      for a request that was actually escalated; an empty card would imply a
@@ -2733,6 +2808,7 @@ function renderDetail() {
     ...(sectionLateMessages(detail) || []),
     sectionManualReview(detail),
     sectionConversation(detail),
+    sectionAmbiguous(detail),
     sectionRates(detail),
     sectionApproval(detail),
     sectionQuotation(detail),
