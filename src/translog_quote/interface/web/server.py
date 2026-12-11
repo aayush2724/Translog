@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, unquote
 
 from translog_quote.domain.quotation import NotADecision
 from translog_quote.errors import AutomationStateUnavailable, TranslogError
-from translog_quote.interface.web import live_serialize, serialize
+from translog_quote.interface.web import live_serialize, ops_summary, serialize
 from translog_quote.interface.web.admin import AdminConsole, AdminRefused, Credential
 from translog_quote.interface.web.admin_store import checked_operator, hash_secret, verify_secret
 from translog_quote.interface.web.historical import (
@@ -1193,6 +1193,41 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return False
         return self._demo.full_roster().get(username, {}).get("role") == "admin"
 
+    def _do_ops_summary(self) -> None:
+        """Content-free health summary for the operational healthcheck. Own bearer
+        token only; no session is minted; off (404) unless the token is configured."""
+        token = ops_summary.configured_token()
+        if token is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        client = self.client_address[0]
+        wait = _LOGIN_LIMITER.retry_after(client)
+        if wait:
+            self._send_json({"error": "too many attempts"}, status=429)
+            return
+        if not ops_summary.bearer_matches(self.headers.get("Authorization"), token):
+            _LOGIN_LIMITER.failed(client)
+            self._send_json({"error": "unauthorized"}, status=401)
+            return
+        live = self._demo.read_view()
+        if live is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        poller = self._demo.poller
+        frozen = (
+            live
+            if isinstance(live, HistoricalView)
+            else poller.frozen_session
+            if poller is not None
+            else None
+        )
+        if frozen is not None:
+            snap = live_serialize.snapshot(frozen, show_handler=False)
+        else:
+            with self._demo.lock:
+                snap = live_serialize.snapshot(live, show_handler=False)
+        self._send_json(ops_summary.project(snap))
+
     def _readiness(self) -> tuple[dict[str, object], int]:
         """Readiness: the dependencies this process needs are reachable.
 
@@ -1261,6 +1296,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if path == "/health/ready":
             payload, status = self._readiness()
             self._send_json(payload, status=status)
+            return
+        if path == ops_summary.OPS_SUMMARY_PATH:
+            self._do_ops_summary()
             return
 
         # The sign-in surface is served WITHOUT auth — it is how a session is
