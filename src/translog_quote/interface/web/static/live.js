@@ -2060,7 +2060,10 @@ function sectionAmbiguous(detail) {
   return card([el("h2", null, title), tag],
     el("p", null,
       "A client message could belong to more than one request, so nothing was merged " +
-      "automatically. Nothing is sent. A name is required."),
+      "automatically. Nothing is sent."),
+    el("p", { class: "muted small" },
+      "Deciding needs your own sign-in, and only for your own mailbox; the shared " +
+      "password is not enough. Your name is recorded from your sign-in."),
     el("div", { class: "decision-actions" }, who),
     ...rows);
 }
