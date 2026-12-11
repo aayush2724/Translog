@@ -588,14 +588,21 @@ def test_dashboard_reads_restored_requests_while_first_poll_is_blocked(
     settings: Settings, sink: CollectingEmailSink
 ) -> None:
     settings = settings.model_copy(
-        update={"demo": settings.demo.model_copy(update={
-            "startup_mode": "operations",
-            "operations_since": NOW - timedelta(minutes=1),
-        })}
+        update={
+            "demo": settings.demo.model_copy(
+                update={
+                    "startup_mode": "operations",
+                    "operations_since": NOW - timedelta(minutes=1),
+                }
+            )
+        }
     )
     first = LiveSession(
-        settings, source=StubSource(ENQUIRY), sink=sink,
-        extractor=ScriptedExtractor(ENQUIRY_EXTRACTION), clock=FixedClock(NOW),
+        settings,
+        source=StubSource(ENQUIRY),
+        sink=sink,
+        extractor=ScriptedExtractor(ENQUIRY_EXTRACTION),
+        clock=FixedClock(NOW),
     )
     first.poll()
     first.approve_clarification(by=APPROVER)
@@ -610,8 +617,11 @@ def test_dashboard_reads_restored_requests_while_first_poll_is_blocked(
             return ()
 
     restarted = LiveSession(
-        settings, source=SlowMailbox(), sink=sink,
-        extractor=ScriptedExtractor(), clock=FixedClock(NOW),
+        settings,
+        source=SlowMailbox(),
+        sink=sink,
+        extractor=ScriptedExtractor(),
+        clock=FixedClock(NOW),
     )
     with DemoServer(
         ("127.0.0.1", 0), settings, live_session=restarted, poll_interval_seconds=60
@@ -662,12 +672,15 @@ def test_the_dashboard_state_changes_without_any_action_being_posted(
     read the mailbox by itself, which is the entire requirement."""
     session = polling_server.live
     assert session is not None
-    waited, deadline = 0.0, 5.0
-    while not session.requests and waited < deadline:
+    # Wait for what the browser reads: the *published* state. ``session.requests``
+    # fills mid-poll, and the published snapshot is taken only when the poll ends, so
+    # reading the state the instant the session has a request raced the end of the poll.
+    waited, deadline = 0.0, 10.0
+    status, snap = call(polling_server, "GET", "/api/live/state")
+    while not snap["requests"] and waited < deadline:  # type: ignore[index]
         threading.Event().wait(0.05)
         waited += 0.05
-
-    status, snap = call(polling_server, "GET", "/api/live/state")
+        status, snap = call(polling_server, "GET", "/api/live/state")
 
     assert status == 200
     assert len(snap["requests"]) == 1, json.dumps(snap["requests"])  # type: ignore[arg-type]
