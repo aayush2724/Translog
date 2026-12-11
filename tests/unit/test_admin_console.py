@@ -325,3 +325,33 @@ def test_state_reports_each_secrets_source_and_the_audit_without_values(
     ]
     rendered = json.dumps(state)
     assert LONG not in rendered and ENV_ADMIN not in rendered and "scrypt$" not in rendered
+
+
+def test_sessions_issued_before_a_rotation_are_all_refused_afterwards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Both session shapes (all-accounts and per-user) signed with the old key die."""
+    from translog_quote.interface.web.server import (
+        _mint_session,
+        _mint_user_session,
+        _session_is_valid,
+        _session_username,
+    )
+
+    monkeypatch.setenv(DASHBOARD_TOKEN_VAR, ENV_DESK)
+    monkeypatch.setenv(ADMIN_TOKEN_VAR, ENV_ADMIN)
+    console = _console(tmp_path)
+    old = console.dashboard_credential()
+    assert old is not None
+    shared = _mint_session(old.key)
+    person = _mint_user_session(old.key, "op@example.test")
+    assert _session_is_valid(shared, old.key) and _session_username(person, old.key)
+
+    new = console.rotate(kind="dashboard", current=ENV_ADMIN, new=LONG, by="Dana")
+
+    assert not _session_is_valid(shared, new.key)
+    assert not _session_is_valid(person, new.key)
+    assert _session_username(person, new.key) is None
+    # a session minted under the new key works, and the old password no longer verifies
+    assert _session_is_valid(_mint_session(new.key), new.key)
+    assert not new.verify(ENV_DESK)
