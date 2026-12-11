@@ -66,6 +66,24 @@ def test_a_scoped_operator_cannot_attach_to_a_request_of_another_mailbox() -> No
     assert authorize(stub, live, "f", {"ref": "r1", "action": "attach", "request_id": "f:R-1"})
 
 
-def test_the_all_accounts_session_may_act_on_any_mailbox() -> None:
-    stub, _ = handler(None)
-    assert authorize(stub, StubLive({"r1": "g"}), None, {"ref": "r1"})
+def test_the_shared_dashboard_token_session_cannot_decide_even_with_a_typed_name() -> None:
+    stub, sent = handler(None)  # credential configured, but no per-user session
+    body: dict[str, object] = {"ref": "r1", "by": "Sam"}
+    assert not authorize(stub, StubLive({"r1": "g"}), None, body)
+    assert sent == [({"error": "unauthorized"}, 403)]
+    assert body["by"] == "Sam"  # nothing was rewritten on refusal
+
+
+def test_a_forged_or_expired_session_cannot_decide() -> None:
+    stub, sent = handler("sam@example.test")
+    stub.headers = {"Cookie": f"{server._SESSION_COOKIE}=1.sam@example.test.deadbeef"}
+    assert not authorize(stub, StubLive({"r1": "f"}), "f", {"ref": "r1"})
+    assert sent[0][1] == 403
+
+
+def test_with_authentication_off_the_typed_name_is_used_as_for_every_other_action() -> None:
+    stub, sent = handler(None)
+    stub._dashboard_credential = lambda: None
+    body: dict[str, object] = {"ref": "r1", "by": "Sam"}
+    assert authorize(stub, StubLive({"r1": "g"}), None, body)
+    assert body["by"] == "Sam" and not sent
