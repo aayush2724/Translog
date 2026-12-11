@@ -413,6 +413,27 @@ def test_valid_login_sets_a_signed_session_cookie(
     assert "www-authenticate" not in headers
 
 
+def test_switching_the_shared_login_off_refuses_it_but_keeps_signing_cookies(
+    live_server: DemoServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(DASHBOARD_TOKEN_VAR, "s3cret")
+    monkeypatch.setenv("TRANSLOG_DISABLE_SHARED_LOGIN", "true")
+
+    status, headers = login(live_server, password="s3cret")
+
+    assert status == 401
+    assert "set-cookie" not in headers  # no session of any kind is minted
+
+
+def test_the_shared_login_still_works_when_the_switch_is_not_set(
+    live_server: DemoServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(DASHBOARD_TOKEN_VAR, "s3cret")
+    monkeypatch.delenv("TRANSLOG_DISABLE_SHARED_LOGIN", raising=False)
+
+    assert login(live_server, password="s3cret")[0] == 200
+
+
 def test_an_access_key_with_stray_whitespace_still_authenticates(
     live_server: DemoServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

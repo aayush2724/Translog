@@ -826,6 +826,18 @@ _ADMIN_SESSION_TTL_SECONDS = 2 * 3600
 _UNRESOLVED_SLOT = "\x00unresolved-slot"
 
 
+SHARED_LOGIN_OFF_VAR = "TRANSLOG_DISABLE_SHARED_LOGIN"
+
+
+def _shared_login_disabled() -> bool:
+    """Whether the shared dashboard password may no longer sign anyone in.
+
+    Off by default, so deploying this changes nothing. When set (``1``/``true``/``yes``),
+    only a named operator's own email and password open the desk; the shared value stays
+    only the key that signs session cookies."""
+    return os.environ.get(SHARED_LOGIN_OFF_VAR, "").strip().lower() in {"1", "true", "yes"}
+
+
 def _dashboard_token() -> str | None:
     """The configured dashboard password, or None when auth is disabled."""
     return os.environ.get(DASHBOARD_TOKEN_VAR, "").strip() or None
@@ -1634,7 +1646,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 return
         # Recovery: the dashboard token, if still set, as an all-accounts
         # password. Not offered on the login page; here for an administrator.
-        if credential.verify(password):
+        # Switched off once every operator has an account of their own.
+        if not _shared_login_disabled() and credential.verify(password):
             _LOGIN_LIMITER.succeeded(client)
             self._send_json(
                 {"ok": True}, set_cookie=_set_session_header(_mint_session(credential.key))
