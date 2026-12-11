@@ -43,3 +43,21 @@ def rollback_watermark(
     if current is None:
         return None
     return min(current if current.tzinfo else current.replace(tzinfo=UTC), floor)
+
+
+def ambiguous_floor_stamps(
+    records: Iterable[tuple[datetime | None, str | None]],
+) -> list[datetime | None]:
+    """Timestamps of ambiguous-message records an older release could overlook.
+
+    ``records`` is ``(internal_ts, resolution)`` per record of the ``ambiguous-messages``
+    hash. An older release never reads that hash, so it relies on the watermark alone.
+    A message still waiting for a person (``None``), dismissed, or in any state this
+    release cannot prove was applied is re-read by the older release from the floor.
+    One attached or started as a new enquiry is applied before it is recorded, so its
+    durable thread already tells the older release it was handled. A crash between
+    applying and recording leaves ``None``, which is included: conservative, never lost.
+    """
+    return [
+        stamp for stamp, resolution in records if resolution is None or resolution == "dismissed"
+    ]

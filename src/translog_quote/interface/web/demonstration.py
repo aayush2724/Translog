@@ -147,6 +147,25 @@ class HeldReplyRecord(BaseModel):
     """Set after repeated misses. The record is never dropped: it stays in the
     ledger as customer correspondence a person must look at, retried slowly."""
     next_attempt_at: datetime | None = None
+    reason: str = "awaiting_request"
+    """Why the message is held: ``awaiting_request`` (behind a draft) or
+    ``ambiguous_correlation`` (its headers place it in several requests)."""
+    candidates: tuple[str, ...] = ()
+    """For an ambiguous message: the requests it may belong to, for a person."""
+    resolution: str | None = None
+    """None while open; ``attached:<request_id>``, ``new_enquiry`` or ``dismissed``
+    once a named person decided. The record is kept either way."""
+    resolved_by: str | None = None
+    resolved_at: datetime | None = None
+    resolution_note: str = ""
+    escalated: bool = False
+    """A person said the decision was wrong. An attachment cannot be silently
+    undone (the reply went through the normal pipeline), so it is flagged for the
+    request's reviewer instead of being hidden."""
+    escalation_note: str = ""
+
+
+AMBIGUOUS_CORRELATION = "ambiguous_correlation"
 
 
 class Demonstration(BaseModel):
@@ -249,11 +268,7 @@ class DemonstrationFile:
                 raise ValueError("terminal skip record limit exceeded")
             expiry = datetime.now(UTC) - timedelta(days=30)
             records = (TerminalSkipRecord.model_validate(item) for item in raw)
-            return {
-                record.gmail_id: record
-                for record in records
-                if record.first_seen >= expiry
-            }
+            return {record.gmail_id: record for record in records if record.first_seen >= expiry}
         except (OSError, TypeError, ValueError) as exc:
             raise ContractViolation(
                 f"Could not load terminal skip records at {self._terminal_skips_path}"

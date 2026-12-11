@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from translog_quote.errors import ContractViolation
 from translog_quote.interface.web.demonstration import (
+    AMBIGUOUS_CORRELATION,
     MAX_HELD_REPLY_RECORDS,
     MAX_TERMINAL_SKIP_RECORDS,
     TERMINAL_SKIP_TTL_SECONDS,
@@ -67,6 +68,10 @@ class RedisDemonstrationStore:
         self._quarantine_key = f"{STORE_NAMESPACE}:{account}:quarantine"
         self._terminal_skips_key = f"{STORE_NAMESPACE}:{account}:terminal-skips"
         self._held_replies_key = f"{STORE_NAMESPACE}:{account}:held-replies"
+        # Ambiguous-correlation records live in their own hash. The previous release
+        # validates every field of ``held-replies`` strictly, so new fields there
+        # would make a rollback read it as corrupt; a separate key is simply ignored.
+        self._ambiguous_key = f"{STORE_NAMESPACE}:{account}:ambiguous-messages"
         self.held_ledger_usable = True
         self.current = self._load()
         self.quarantine_records = self._load_quarantine()
@@ -108,11 +113,7 @@ class RedisDemonstrationStore:
 
             expiry = datetime.now(UTC) - timedelta(days=30)
             records = (TerminalSkipRecord.model_validate(item) for item in data)
-            return {
-                record.gmail_id: record
-                for record in records
-                if record.first_seen >= expiry
-            }
+            return {record.gmail_id: record for record in records if record.first_seen >= expiry}
         except (ValueError, TypeError) as exc:
             raise ContractViolation("Could not load bounded Gmail terminal-skip state") from exc
 
@@ -191,7 +192,10 @@ class RedisDemonstrationStore:
         from redis.exceptions import NoPermissionError
 
         try:
-            raw = self._client.hgetall(self._held_replies_key)
+            raw = {
+                **self._client.hgetall(self._held_replies_key),
+                **self._client.hgetall(self._ambiguous_key),
+            }
         except NoPermissionError:
             # This Redis user may not touch the new key (a per-key ACL granted before
             # the ledger existed). The mailbox must still start: it runs on the
@@ -237,12 +241,23 @@ class RedisDemonstrationStore:
                 raise ContractViolation("Held-reply ledger write is not permitted") from exc
         self.held_replies = wanted
 
+    def _key_for(self, reason: str) -> str:
+        return self._ambiguous_key if reason == AMBIGUOUS_CORRELATION else self._held_replies_key
+
+    def _other_key_for(self, reason: str) -> str:
+        return self._held_replies_key if reason == AMBIGUOUS_CORRELATION else self._ambiguous_key
+
     def _write_held_replies(self, changed: dict[str, HeldReplyRecord], removed: list[str]) -> None:
         pipe = self._client.pipeline(transaction=False)
         for gid, record in changed.items():
-            pipe.hset(self._held_replies_key, gid, record.model_dump_json())
+            pipe.hset(self._key_for(record.reason), gid, record.model_dump_json())
+            # A message can move between the two hashes (held behind a draft, later
+            # found ambiguous); never leave a stale copy in the other one.
+            pipe.hdel(self._other_key_for(record.reason), gid)
         for gid in removed:
+            # Which hash held it is unknown here; deleting a missing field is a no-op.
             pipe.hdel(self._held_replies_key, gid)
+            pipe.hdel(self._ambiguous_key, gid)
         pipe.execute()
 
     def record_watermark(self, at: datetime) -> Demonstration:

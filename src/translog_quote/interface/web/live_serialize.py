@@ -1438,6 +1438,16 @@ def automation_json(status: AutomationStatus) -> Json:
     }
 
 
+def _ambiguous_messages(session: object, request: LiveRequest) -> list[Json]:
+    """Messages whose headers place them in this request *and* another, waiting for
+    a person. Content-free (a short reference, a time, the candidate ids). They are
+    shown beside the request in manual review and are never counted as requests."""
+    lookup = getattr(session, "ambiguous_for", None)
+    if not callable(lookup):
+        return []
+    return [dict(item) for item in lookup(request.request_id)]
+
+
 def _worker_notice(session: LiveSession | HistoricalMailbox, request: LiveRequest) -> str | None:
     """A note for a *pending* browser search when the worker is not running.
 
@@ -1720,6 +1730,7 @@ def request_summary(
         # Held for an operator to pick a WebCargo Goods Type. None unless it applies.
         "goods_type_hold": _goods_type_hold(session, request),
         "manual_review_notes": list(request.manual_review_notes),
+        "ambiguous_messages": _ambiguous_messages(session, request),
         # Weight/size combinations a person should check against the client's
         # email before quoting. Warnings only: they never block the request.
         "cargo_warnings": cargo_warnings(request),
@@ -1805,6 +1816,7 @@ def request_detail(session: LiveSession | HistoricalMailbox, request: LiveReques
         "goods_type_hold": _goods_type_hold(session, request),
         "manual_email": _manual_email(session, request),
         "manual_review_notes": list(request.manual_review_notes),
+        "ambiguous_messages": _ambiguous_messages(session, request),
         "resolution": None
         if request.state is not RequestState.RESOLVED
         else {

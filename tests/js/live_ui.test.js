@@ -130,7 +130,7 @@ function load(fetchStub, options) {
     fs.readFileSync(SOURCE, "utf8") +
     "\n;globalThis.__t = { ui, canDecide, sectionClarification, sectionApproval," +
     " renderDashboard, renderTimeline, render, post, sectionRates, refresh, document," +
-    " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview," +
+    " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview, sectionAmbiguous," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
     " automationPanel, renderLiveIndicator, loadArchive, requestCard," +
     " syncApprover: () => syncApprover && syncApprover()," +
@@ -1145,6 +1145,56 @@ check("B3: a hand-over with no recorded note shows the next step once, and inven
     "no second line repeating what the next step already says");
   eq(/Handle manually/.test(holder.textContent), true, "the hand-over is still stated");
   eq(/answer could not be used/.test(holder.textContent), false, "no assumed cause");
+});
+
+check("AMB: an ambiguous message shows inside the request's review area, content-free, with choices", () => {
+  const t = load();
+  eq(t.sectionAmbiguous({ request_id: "f:R1", ambiguous_messages: [] }), null, "nothing to show, no card");
+  const open = t.sectionAmbiguous({
+    request_id: "f:R1",
+    ambiguous_messages: [{ ref: "39aa81f63a03", state: "open", received_at: null,
+      candidates: ["f:R1", "f:R2"], attached_to: null }],
+  }).textContent;
+  eq(/Message awaiting a decision/.test(open), true, "titled for what it is");
+  eq(/39aa81f63a03/.test(open), true, "the reference, not the content");
+  eq(/Belongs to R1/.test(open) && /Belongs to R2/.test(open), true, "one button per candidate");
+  eq(/Start a new enquiry/.test(open) && /Not a shipment message/.test(open), true, "the other two choices");
+  eq(/nothing was merged automatically/i.test(open), true, "says nothing was guessed");
+  eq(/your own sign-in/.test(open), true, "says individual sign-in is required");
+  const decided = t.sectionAmbiguous({
+    request_id: "f:R1",
+    ambiguous_messages: [{ ref: "x", state: "decided", candidates: ["f:R1", "f:R2"], attached_to: "f:R1" }],
+  }).textContent;
+  eq(/Flag as wrongly placed/.test(decided), true, "an attachment can be disputed");
+  const disputed = t.sectionAmbiguous({
+    request_id: "f:R1",
+    ambiguous_messages: [{ ref: "x", state: "disputed", candidates: ["f:R1", "f:R2"], attached_to: "f:R1" }],
+  }).textContent;
+  eq(/Review it before relying/.test(disputed) && /Clear the flag/.test(disputed), true, "a disputed one asks for review");
+});
+
+check("AMB: every action waits for a name, then posts the name, the reference and the target", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ requests: [] }) });
+  });
+  const section = t.sectionAmbiguous({
+    request_id: "f:R1",
+    ambiguous_messages: [{ ref: "39aa81f63a03", state: "open", candidates: ["f:R1", "f:R2"], attached_to: null }],
+  });
+  const buttons = section.findAll((n) => isButton(n));
+  eq(buttons.length >= 4, true, "the four choices are offered");
+  eq(buttons.every((b) => b.disabled), true, "all disabled until a name is typed");
+  section.find(isInput).fire("input", { target: { value: "Sam" } });
+  eq(buttons.every((b) => !b.disabled), true, "a name in the card enables them all");
+  buttons.find((b) => /Belongs to R2/.test(b.textContent)).fire("click");
+  eq(calls.length, 1, "one request");
+  eq(calls[0].url, "/api/live/ambiguous/resolve", "endpoint");
+  eq(calls[0].body.by, "Sam", "the decider's name is sent");
+  eq(calls[0].body.ref, "39aa81f63a03", "the reference");
+  eq(calls[0].body.action, "attach", "the action");
+  eq(calls[0].body.request_id, "f:R2", "the chosen request, not the open one");
 });
 
 check("B3: the detail hand-over card lists the notes and drops the old assumption", () => {

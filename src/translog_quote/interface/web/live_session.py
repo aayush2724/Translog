@@ -32,6 +32,7 @@ request and its thread to the regular durable store.
 from __future__ import annotations
 
 import re
+import threading
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, timedelta
@@ -106,6 +107,7 @@ from translog_quote.interface.jobs.automation import (
 )
 from translog_quote.interface.web.audit_log import JsonFileAuditLog, build_audit_log
 from translog_quote.interface.web.demonstration import (
+    AMBIGUOUS_CORRELATION,
     HeldReplyRecord,
     QuarantineRecord,
     build_demonstration,
@@ -113,6 +115,7 @@ from translog_quote.interface.web.demonstration import (
 from translog_quote.interface.web.worker_alert import WorkerAlert
 from translog_quote.observability import get_logger
 from translog_quote.pipeline import RateSearchOutcome, RateSearchStage
+from translog_quote.pipeline.inbound import NEW_ENQUIRY
 
 if TYPE_CHECKING:
     import datetime
@@ -617,6 +620,9 @@ class LiveSession:
         # ledger holds one, the discovery checkpoint may pass it: waiting for a
         # person is workflow state, not a reason to keep re-scanning the mailbox.
         self._held: dict[str, HeldReplyRecord] = {}
+        # Serialises person-driven decisions on ambiguous messages: two reviewers must
+        # not apply or record the same message twice.
+        self._ambiguous_lock = threading.RLock()
         self._persisted_held: dict[str, HeldReplyRecord] = {}
         self._released: dict[str, HeldReplyRecord] = {}
         self._released_fetched: set[str] = set()
@@ -631,6 +637,14 @@ class LiveSession:
         # record (what is actually holding the checkpoint) and whether the last
         # read stopped early on its budget.
         self._oldest_pinned_at: datetime.datetime | None = None
+        #: Messages the router refused to record (ambiguous correlation and similar):
+        #: id -> (checkpoint time, reason code). Kept only to *explain* a held
+        #: checkpoint; it never changes what is held or released.
+        self._unrecorded: dict[str, tuple[datetime.datetime, str]] = {}
+        #: What the checkpoint is held behind now (content-free), for logs and tests.
+        self.pin_blocker: dict[str, str] | None = None
+        self._pin_logged: tuple[str, str] | None = None
+        self._pin_logged_at: datetime.datetime | None = None
         self._scan_incomplete = False
         self._intake_writes: dict[str, Callable[[], None]] = {}
         self._polls_without_progress = 0
@@ -954,7 +968,9 @@ class LiveSession:
                 self.blocked_messages += 1
         # Held replies whose blocker is unknown are still waiting on a person.
         self.blocked_messages += sum(
-            1 for record in self._held.values() if record.request_id is None
+            1
+            for record in self._held.values()
+            if record.request_id is None and record.reason != AMBIGUOUS_CORRELATION
         )
 
         routed_count = 0
@@ -1241,7 +1257,25 @@ class LiveSession:
 
     @property
     def unresolved_held_replies(self) -> int:
-        return sum(1 for record in self._held.values() if record.unresolved)
+        return sum(
+            1
+            for record in self._held.values()
+            if record.unresolved or self._ambiguous_open(record) or self._escalated(record)
+        )
+
+    @staticmethod
+    def _escalated(record: HeldReplyRecord) -> bool:
+        return record.reason == AMBIGUOUS_CORRELATION and record.escalated
+
+    def _ambiguous_open(self, record: HeldReplyRecord) -> bool:
+        """An ambiguous message still waiting for a person. One already applied
+        (a crash between applying it and recording the decision) is not open: the
+        durable thread is the truth."""
+        return (
+            record.reason == AMBIGUOUS_CORRELATION
+            and record.resolution is None
+            and not self._router.already_processed(record.message_id)
+        )
 
     def _release_held_replies(self) -> tuple[RawEmail, ...]:
         """Fetch held replies whose request has stopped waiting, by Gmail id.
@@ -1321,6 +1355,10 @@ class LiveSession:
     def _release_due(
         self, record: HeldReplyRecord, awaiting: frozenset[str], unblocked: bool
     ) -> bool:
+        if record.reason == AMBIGUOUS_CORRELATION or record.resolution is not None:
+            # Never released by a poll: only a named person decides where an
+            # ambiguous message goes, and a decided one is already accounted for.
+            return False
         if record.unresolved:
             # Slow retry, independent of drafts: Gmail may simply be back.
             due_at = record.next_attempt_at
@@ -1361,7 +1399,18 @@ class LiveSession:
         except Exception as exc:  # noqa: BLE001 - fail closed: the checkpoint holds
             _log.warning("Could not persist held replies (%s); watermark held", exc)
             return False
+        newly_held = [
+            record
+            for message_id, record in self._held.items()
+            if record.reason == AMBIGUOUS_CORRELATION
+            and record.resolution is None
+            and getattr(self._persisted_held.get(message_id), "reason", None)
+            != AMBIGUOUS_CORRELATION
+        ]
         self._persisted_held = dict(self._held)
+        # The audit trail follows the side effect: only a durable record is announced.
+        for record in newly_held:
+            self._audit_ambiguous("ambiguous_message_held", record, by=None)
         return True
 
     def _advance_watermark(self, in_scope: list[RawEmail]) -> None:
@@ -1409,6 +1458,8 @@ class LiveSession:
             and request.enquiry.message_id not in committed
         )
         self._oldest_pinned_at = min(uncommitted) if uncommitted else None
+        self._unrecorded = {m: v for m, v in self._unrecorded.items() if m not in committed}
+        self._explain_pin(in_scope, committed)
         if uncommitted:
             watermark = min(uncommitted)
         elif examined is not None or in_scope:
@@ -1424,6 +1475,306 @@ class LiveSession:
             watermark = min(watermark, previous)
         if watermark != previous:
             self._demonstration.record_watermark(watermark)
+
+    _PIN_LOG_EVERY = timedelta(hours=1)
+
+    def _explain_pin(self, in_scope: list[RawEmail], committed: set[str]) -> None:
+        """Name what the checkpoint is held behind: a hash, a time and a reason.
+
+        Diagnostic only: it reads state and logs; it changes no decision. Never
+        includes an address, subject, body or credential.
+        """
+        pinned = self._oldest_pinned_at
+        if pinned is None:
+            self.pin_blocker = None
+            self._pin_logged = None
+            return
+        kind, ident, reason = "unknown", "", "unaccounted"
+        match = next(
+            (mid for mid, at in self._intake_checkpoints.items() if at == pinned), None
+        ) or next(
+            (
+                e.message_id
+                for e in in_scope
+                if e.message_id not in committed and self._checkpoint_time(e) == pinned
+            ),
+            None,
+        )
+        if match is not None:
+            kind, ident = "message", match
+            if match in self._unrecorded:
+                reason = self._unrecorded[match][1]
+            elif self._extraction_held(match):
+                reason = "extraction_held"
+            elif self._outbound_held(match):
+                reason = "outbound_held"
+            elif match in self._deferred_replies or any(
+                r.message_id == match for r in self._held.values()
+            ):
+                reason = "deferred_reply"
+            elif match in self._routed:
+                reason = "routed_without_durable_thread"
+            else:
+                reason = "read_not_yet_recorded"
+        else:
+            for request_id, draft in self._draft_snapshots.items():
+                if draft.checkpoint_at == pinned:
+                    kind, ident, reason = "draft", request_id, "draft_snapshot_not_accounted"
+                    break
+            else:
+                for request in self.requests.values():
+                    if (
+                        request.state is RequestState.NEEDS_INFO
+                        and request.enquiry is not None
+                        and self._checkpoint_time(request.enquiry) == pinned
+                    ):
+                        kind, ident, reason = "needs_info", request.request_id, "needs_info_enquiry"
+                        break
+        digest = sha256(ident.encode()).hexdigest()[:12] if ident else ""
+        self.pin_blocker = {
+            "kind": kind,
+            "id_hash": digest,
+            "at": pinned.isoformat(),
+            "reason": reason,
+        }
+        now = self._clock.now()
+        key = (digest, reason)
+        if self._pin_logged != key or (
+            self._pin_logged_at is None or now - self._pin_logged_at >= self._PIN_LOG_EVERY
+        ):
+            self._pin_logged, self._pin_logged_at = key, now
+            _log.warning(
+                "Checkpoint held: account=%s kind=%s id_hash=%s checkpoint=%s reason=%s",
+                self.account.account_id if self.account else "default",
+                kind,
+                digest,
+                pinned.isoformat(),
+                reason,
+            )
+
+    # --- ambiguous correlation: kept, shown, resolved only by a person -----------
+
+    @staticmethod
+    def ambiguous_ref(message_id: str) -> str:
+        """A short, content-free reference a person can quote."""
+        return sha256(message_id.encode()).hexdigest()[:12]
+
+    def _hold_ambiguous(self, email: RawEmail, candidates: tuple[str, ...]) -> None:
+        """Record an ambiguous message durably instead of letting it pin the
+        checkpoint. Attached to nothing, counted as nothing: only its existence,
+        reason and candidate requests are kept."""
+        if not self._held_ledger_available:
+            return
+        provider_metadata = getattr(self._source, "provider_metadata", None)
+        meta = provider_metadata(email.message_id) if callable(provider_metadata) else None
+        gmail_id = getattr(meta, "gmail_id", None)
+        if not gmail_id or email.message_id in self._held:
+            return  # no Gmail id: stays unrecorded; a duplicate keeps its record
+        self._held[email.message_id] = HeldReplyRecord(
+            gmail_id=gmail_id,
+            message_id=email.message_id,
+            internal_ts=getattr(meta, "internal_at", None) or email.received_at,
+            first_seen=self._clock.now(),
+            reason=AMBIGUOUS_CORRELATION,
+            candidates=candidates,
+        )
+
+    def _audit_ambiguous(
+        self, event: str, record: HeldReplyRecord, *, by: str | None, **extra: object
+    ) -> None:
+        from translog_quote.pipeline.audit import AuditEvent, AuditEventType
+
+        resolution = record.resolution or ""
+        attached = (
+            resolution.removeprefix("attached:") if resolution.startswith("attached:") else None
+        )
+        target = attached or (record.candidates[0] if record.candidates else "ambiguous")
+        detail: dict[str, object] = {
+            # Existing event types only: an older release must still be able to read
+            # every audit entry after a rollback, so no new type is introduced.
+            "kind": event,
+            "ref": self.ambiguous_ref(record.message_id),
+            "reason": record.reason,
+            "candidates": list(record.candidates),
+            **extra,
+        }
+        if by is not None:
+            detail["by"] = by
+        self.audit.record(
+            AuditEvent(
+                request_id=target,
+                event=(
+                    AuditEventType.MANUAL_REVIEW_RESOLVED
+                    if event == "ambiguous_message_resolved"
+                    else AuditEventType.MANUAL_REVIEW_ESCALATED
+                ),
+                at=self._clock.now(),
+                detail=detail,
+            )
+        )
+
+    def ambiguous_for(self, request_id: str) -> list[dict[str, object]]:
+        """Ambiguous messages a reviewer of this request should see: open ones that
+        may belong to it, and decided ones a person disputed."""
+        shown: list[dict[str, object]] = []
+        for record in sorted(self._held.values(), key=lambda r: (r.first_seen, r.gmail_id)):
+            if record.reason != AMBIGUOUS_CORRELATION:
+                continue
+            attached = (record.resolution or "").removeprefix("attached:")
+            if self._ambiguous_open(record) and request_id in record.candidates:
+                state = "open"
+            elif record.escalated and request_id in (attached, *record.candidates):
+                state = "disputed"
+            elif attached and attached == request_id and record.resolution:
+                state = "decided"
+            else:
+                continue
+            shown.append(
+                {
+                    "ref": self.ambiguous_ref(record.message_id),
+                    "state": state,
+                    "received_at": record.internal_ts.isoformat() if record.internal_ts else None,
+                    "candidates": list(record.candidates),
+                    "attached_to": attached or None,
+                }
+            )
+        return shown
+
+    def ambiguous_exists(self, ref: str) -> bool:
+        try:
+            self._ambiguous_by_ref(ref)
+        except LiveSequenceError:
+            return False
+        return True
+
+    def _ambiguous_by_ref(self, ref: str) -> HeldReplyRecord:
+        for record in self._held.values():
+            if (
+                record.reason == AMBIGUOUS_CORRELATION
+                and self.ambiguous_ref(record.message_id) == ref
+            ):
+                return record
+        raise LiveSequenceError("There is no ambiguous message with that reference.")
+
+    def resolve_ambiguous(
+        self, ref: str, *, by: str, action: str, request_id: str | None = None, note: str = ""
+    ) -> HeldReplyRecord:
+        with self._ambiguous_lock:
+            return self._resolve_ambiguous(
+                ref, by=by, action=action, request_id=request_id, note=note
+            )
+
+    def _resolve_ambiguous(
+        self, ref: str, *, by: str, action: str, request_id: str | None = None, note: str = ""
+    ) -> HeldReplyRecord:
+        """A named person decides where an ambiguous message goes.
+
+        ``attach`` (one of its own candidates), ``new_enquiry`` or ``dismiss``
+        (kept, reversible). The router never chooses. The decision is applied
+        first and recorded second: if the process dies between, the durable
+        thread is the truth and a repeat only records who decided."""
+        who = by.strip()
+        if not who:
+            raise LiveSequenceError("An ambiguous message can only be resolved by a named person.")
+        if action not in ("attach", "new_enquiry", "dismiss"):
+            raise LiveSequenceError("Choose attach, new_enquiry or dismiss.")
+        record = self._ambiguous_by_ref(ref)
+        if record.resolution is not None:
+            raise LiveSequenceError("This message was already resolved.")
+        if action == "attach" and (request_id is None or request_id not in record.candidates):
+            raise LiveSequenceError("Attach it to one of the requests it may belong to.")
+        if action != "dismiss" and not self._router.already_processed(record.message_id):
+            fetch = getattr(self._source, "fetch_by_gmail_ids", None)
+            if not callable(fetch):
+                raise LiveSequenceError("This mailbox cannot re-read the message.")
+            emails, not_found = fetch([record.gmail_id])
+            if not emails or not_found:
+                raise LiveSequenceError("Gmail did not return the message; nothing was changed.")
+            with self._message_guard(record.message_id):
+                if not self._router.already_processed(record.message_id):
+                    self._flush_intake_writes()
+                    self._route(
+                        emails[0],
+                        resolved_to=NEW_ENQUIRY if action == "new_enquiry" else request_id,
+                    )
+                    self._routed.add(record.message_id)
+        resolution = {
+            "attach": f"attached:{request_id}",
+            "new_enquiry": "new_enquiry",
+            "dismiss": "dismissed",
+        }[action]
+        decided = record.model_copy(
+            update={
+                "resolution": resolution,
+                "resolved_by": who,
+                "resolved_at": self._clock.now(),
+                "resolution_note": note.strip()[:500],
+            }
+        )
+        self._held[record.message_id] = decided
+        if not self._persist_held_replies():
+            self._held[record.message_id] = record
+            raise LiveSequenceError("The decision could not be recorded; try again.")
+        self._audit_ambiguous("ambiguous_message_resolved", decided, by=who, action=action)
+        return decided
+
+    def reopen_ambiguous(self, ref: str, *, by: str, note: str = "") -> HeldReplyRecord:
+        with self._ambiguous_lock:
+            return self._reopen_ambiguous(ref, by=by, note=note)
+
+    def _reopen_ambiguous(self, ref: str, *, by: str, note: str = "") -> HeldReplyRecord:
+        """Undo a dismissal. An attach or new-enquiry went through the normal reply
+        path and is undone with that request's own controls."""
+        who = by.strip()
+        if not who:
+            raise LiveSequenceError("An ambiguous message can only be reopened by a named person.")
+        record = self._ambiguous_by_ref(ref)
+        if record.resolution != "dismissed":
+            raise LiveSequenceError("Only a dismissed message can be reopened here.")
+        reopened = record.model_copy(
+            update={"resolution": None, "resolved_by": None, "resolved_at": None}
+        )
+        self._held[record.message_id] = reopened
+        if not self._persist_held_replies():
+            self._held[record.message_id] = record
+            raise LiveSequenceError("The change could not be recorded; try again.")
+        self._audit_ambiguous(
+            "ambiguous_message_reopened", reopened, by=who, note=note.strip()[:500]
+        )
+        return reopened
+
+    def escalate_ambiguous(
+        self, ref: str, *, by: str, note: str, clear: bool = False
+    ) -> HeldReplyRecord:
+        """Flag a decided message as wrongly placed, or clear that flag.
+
+        An attachment went through the normal reply path, so it is never silently
+        undone: the message is shown to the request's reviewer as disputed, with who
+        raised it and why, until a person clears it. Nothing is sent or merged."""
+        who = by.strip()
+        why = " ".join(note.split())[:500]
+        if not who:
+            raise LiveSequenceError("Only a named person can escalate a decision.")
+        with self._ambiguous_lock:
+            record = self._ambiguous_by_ref(ref)
+            decided = record.resolution not in (None, "dismissed")
+            if not clear and not decided:
+                raise LiveSequenceError("Only an attached or new-enquiry decision is escalated.")
+            if not clear and not why:
+                raise LiveSequenceError("Say what is wrong with the decision.")
+            if record.escalated == (not clear):
+                raise LiveSequenceError("Nothing to change: it is already in that state.")
+            updated = record.model_copy(
+                update={"escalated": not clear, "escalation_note": "" if clear else why}
+            )
+            self._held[record.message_id] = updated
+            if not self._persist_held_replies():
+                self._held[record.message_id] = record
+                raise LiveSequenceError("The change could not be recorded; try again.")
+            self._audit_ambiguous(
+                "ambiguous_message_escalated", updated, by=who, cleared=clear, note=why
+            )
+            return updated
 
     def _persist_new_quarantines(self) -> bool:
         """Merge parse failures from this poll into the durable quarantine store.
@@ -3065,10 +3416,18 @@ class LiveSession:
             and not self._durable.draft_claimed(request_id)
         )
 
-    def _route(self, email: RawEmail, *, unsent_reply_to: str | None = None) -> None:
+    def _route(
+        self,
+        email: RawEmail,
+        *,
+        unsent_reply_to: str | None = None,
+        resolved_to: str | None = None,
+    ) -> None:
         facts_for = getattr(self._source, "facts_for", None)
         facts = facts_for(email.message_id) if callable(facts_for) else NO_FACTS
-        routed = self._router.route(email, unsent_reply_to=unsent_reply_to, facts=facts)
+        routed = self._router.route(
+            email, unsent_reply_to=unsent_reply_to, facts=facts, resolved_to=resolved_to
+        )
         preference_changed = False
         if routed.reopened_from is not None and routed.reopened_from in self.requests:
             # The settled original shows that its customer wrote again; the
@@ -3110,6 +3469,16 @@ class LiveSession:
             )
             return
         if routed.was_refused or routed.outcome is None or routed.request_id is None:
+            # Nothing is recorded for this message, so it keeps the checkpoint where
+            # it is. Remember why, without its content, so the hold can be explained.
+            reason = (
+                "ambiguous_correlation"
+                if routed.needs_manual_review and routed.request_id is None
+                else "refused_unrecorded"
+            )
+            self._unrecorded[email.message_id] = (self._checkpoint_time(email), reason)
+            if reason == AMBIGUOUS_CORRELATION:
+                self._hold_ambiguous(email, routed.candidates)
             return
 
         outcome = routed.outcome

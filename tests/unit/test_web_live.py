@@ -618,6 +618,11 @@ def test_the_live_surfaces_are_closed_whitelists() -> None:
         # A named, confirmed person reopens a completed enquiry; prices and sends nothing.
         "request/mark-unresolved",
         "manual-review/send-email",
+        # A named person decides where a message that fits several requests goes (or
+        # disputes that decision); the system itself never does.
+        "ambiguous/resolve",
+        "ambiguous/reopen",
+        "ambiguous/escalate",
         # The desk-wide override, two actions: both named-operator, both audited.
         "automation/pause",
         "automation/resume",
