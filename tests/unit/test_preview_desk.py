@@ -7,14 +7,17 @@ import pytest
 from translog_quote.ops import preview_desk
 
 
-def test_lifecycle_counts_each_enquiry_once_and_sends_nothing() -> None:
+def test_lifecycle_counts_each_enquiry_once_claims_no_quote_and_sends_nothing() -> None:
     out = preview_desk.check()
-    assert out["arrival"]["received"] == 1, "the held, ambiguous enquiry is not counted"
-    states = sorted(out["arrival"]["rows"].values())
-    assert states == ["manual_review", "needs_info"], "irrelevant mail creates no request"
+    held = {"received": 1, "pending": 1, "quoted": 0, "closed": 0}
+    assert {k: out["arrival"][k] for k in held} == held, "the held enquiry is not counted"
+    assert out["arrival"]["open_rows"] == ["manual_review", "needs_info"], "irrelevant mail: no row"
     assert out["after_redelivery"] == out["arrival"], "a redelivered email changes nothing"
-    assert out["after_confirmation"]["received"] == 2, "confirmation counts it"
+    confirmed = {"received": 2, "pending": 2, "quoted": 0, "closed": 0}
+    assert {k: out["after_confirmation"][k] for k in confirmed} == confirmed
     assert out["after_confirmation_and_redelivery"] == out["after_confirmation"]
+    resolved = {"received": 2, "pending": 1, "quoted": 0, "closed": 1}
+    assert {k: out["after_resolution"][k] for k in resolved} == resolved, "resolving stays counted"
     assert out["emails_sent"] == 0
 
 
