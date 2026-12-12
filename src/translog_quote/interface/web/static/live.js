@@ -2108,6 +2108,23 @@ function sectionManualReview(detail) {
       || el("p", { class: "muted small" },
           "The reason was recorded when it was handed over and is not available in this view."),
   ];
+  /* A message held for intent review: a signed-in person may confirm it is a genuine enquiry. That
+     counts it as received and claims no outcome; it stays open. Only offered while it is unconfirmed. */
+  if (detail.intent_confirmation) {
+    const c = detail.intent_confirmation;
+    body.push(el("p", { class: "muted small" },
+      `Confirmed as a genuine enquiry by ${c.by} at ${fmtStamp(c.at)}. It is counted as received and still open.`));
+  }
+  if (detail.intent_review_required && !detail.counted && !detail.reconciliation) {
+    body.push(el("div", { class: "decision-actions" },
+      button("Confirm as enquiry", "approve",
+        () => post("request/confirm-enquiry", { by: ui.approver, expected_revision: detail.review_revision },
+          "Confirming…"),
+        ui.busy || !detail.review_revision),
+      el("p", { class: "muted small" },
+        "Counts this message as a received enquiry. Nothing is sent and no quotation is claimed. " +
+        "Your name is recorded from your own sign-in.")));
+  }
   if (handedOver) {
     /* Manual review is a pause, not an abandonment: the operator can email the
        customer directly, in their own thread from the account's mailbox. Sending

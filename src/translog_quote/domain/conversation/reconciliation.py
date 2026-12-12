@@ -42,6 +42,20 @@ class Reconciliation(BaseModel):
         return self
 
 
+class IntentConfirmation(BaseModel):
+    """A named person's confirmation that a held message is a genuine quotation enquiry.
+
+    It claims no commercial outcome: the request stays open, now counted as received, and can
+    still be resolved or quoted. Kept in its own ledger, apart from :class:`Reconciliation`, so a
+    release that does not know it never reads it."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    by: str = Field(min_length=1, max_length=200)
+    at: datetime
+    note: str = Field(default="", max_length=4000)
+    evidence_ids: tuple[str, ...] = Field(min_length=1, max_length=20)
+
+
 def normalized_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     result = {}
     for name, model in (
