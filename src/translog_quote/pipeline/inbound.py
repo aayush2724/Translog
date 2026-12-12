@@ -35,6 +35,7 @@ from translog_quote.domain.conversation.successor import (
     successor_id,
 )
 from translog_quote.domain.email.facts import NO_FACTS, InboundFacts, safe_header_text
+from translog_quote.domain.extraction import ExtractionResult, FieldStatus
 from translog_quote.errors import IllegalTransition
 from translog_quote.pipeline.intent_decider import IntentDecider, LegacyIntentDecider
 
@@ -425,7 +426,7 @@ class InboundRouter:
         # carries an attachment or replies to a conversation we cannot find,
         # in which case a person must see it (M2-A, G7 and G16).
         if outcome.is_non_enquiry:
-            kept = self._keep_if_actionable(request_id, email, facts)
+            kept = self._keep_if_actionable(request_id, email, facts, outcome.extraction)
             if kept is not None:
                 return kept
             self._record(request_id, email.message_id)
@@ -447,18 +448,27 @@ class InboundRouter:
         )
 
     def _keep_if_actionable(
-        self, request_id: str, email: RawEmail, facts: InboundFacts
+        self,
+        request_id: str,
+        email: RawEmail,
+        facts: InboundFacts,
+        extraction: ExtractionResult | None = None,
     ) -> RoutedMessage | None:
         """A first contact that stated no shipment detail is still kept for a
-        person when it carries an attachment, or when it replies to a message
-        this mailbox does not have (incomplete history, G16). It is never matched
-        to another enquiry by subject. Robot replies stay excluded."""
+        person when it carries an attachment, when it replies to a message
+        this mailbox does not have (incomplete history, G16), or when every
+        detail it gave was ambiguous (it may be a real enquiry the model could
+        not read with confidence). It is never matched to another enquiry by
+        subject, and never counted until a person confirms it. Robot replies
+        stay excluded."""
         if facts.auto_submitted or _is_automated_sender(email):
             return None
         if facts.has_attachments:
             note, reason = _attachment_note(facts), "attachment_not_read"
         elif (email.in_reply_to or email.references) and not self._knows_a_parent(email):
             note, reason = _missing_original_note(email), "original_not_found"
+        elif extraction is not None and extraction.fields_by_status(FieldStatus.AMBIGUOUS):
+            note, reason = _ambiguous_note(), "details_ambiguous"
         else:
             return None
         # hold_for_intent_review/handle already recorded EMAIL_RECEIVED.
@@ -702,6 +712,13 @@ def _attachment_note(facts: InboundFacts) -> str:
     return (
         f"{INTENT_REVIEW_PHRASE}: the message carries attachments that were not used "
         f"automatically ({listed}). Open it in Gmail. Nothing was extracted, priced or sent."
+    )
+
+
+def _ambiguous_note() -> str:
+    return (
+        f"{INTENT_REVIEW_PHRASE}: the message gave shipment details that could not be read "
+        "unambiguously. Open it in Gmail. Nothing was priced or sent."
     )
 
 

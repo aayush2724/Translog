@@ -1558,6 +1558,37 @@ checkAsync("manual email: Send posts the live subject and body with the operator
   eq(t.ui.manualEmail["R-1"], undefined, "draft cleared after a successful send");
 });
 
+const held = (extra) => manualReviewDetail(Object.assign({
+  intent_review_required: true, counted: false, review_revision: "rev-1",
+}, extra || {}));
+const confirmButton = (section) => section.find((n) => isButton(n) && /Confirm as enquiry/.test(n.textContent));
+
+check("confirm enquiry: offered only on a held message awaiting intent review", () => {
+  const t = load();
+  eq(confirmButton(t.sectionManualReview(held())) !== null, true, "held and unconfirmed: offered");
+  eq(confirmButton(t.sectionManualReview(manualReviewDetail())), null, "an ordinary manual review: not offered");
+  eq(confirmButton(t.sectionManualReview(held({ counted: true }))), null, "already counted: not offered");
+  eq(confirmButton(t.sectionManualReview(held({ reconciliation: { kind: "non_quotation" } }))), null, "already reviewed: not offered");
+  eq(/no quotation is claimed/.test(t.sectionManualReview(held()).textContent), true, "says it claims no outcome");
+  const done = held({ counted: true, intent_confirmation: { by: "sam@example.test", at: "2026-12-12T10:00:00Z" } });
+  eq(/Confirmed as a genuine enquiry by sam@example\.test/.test(t.sectionManualReview(done).textContent), true, "says who confirmed");
+});
+
+checkAsync("confirm enquiry: posts the revision it was shown, and nothing else about the outcome", async () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshotWith([], {})) });
+  });
+  t.ui.snap = snapshotWith([], {});
+  t.ui.selected = "R-1";
+  await confirmButton(t.sectionManualReview(held())).listeners.click[0]();
+  eq(calls[0].url, "/api/live/request/confirm-enquiry", "endpoint");
+  eq(calls[0].body.expected_revision, "rev-1", "the revision the page was showing");
+  eq(calls[0].body.request_id, "R-1", "the request");
+  eq("kind" in calls[0].body || "employee_response" in calls[0].body, false, "no commercial outcome is sent");
+});
+
 checkAsync("manual email: a failed send keeps the draft so nothing is retyped", async () => {
   const t = load(() => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: "SMTP down" }) }));
   t.ui.snap = snapshotWith([], {});
