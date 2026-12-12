@@ -111,3 +111,26 @@ def test_the_snapshot_history_is_newest_completed_first_and_refresh_is_stable() 
     assert _ids(first["history"]) == _ids(again["history"])
     assert _ids(first["requests"]) == ["P"]
     assert first["requests"][0]["completed_at"] is None, "pending carries no completion time"
+
+
+def test_completed_at_is_the_completion_instant_not_later_email_activity() -> None:
+    session = _desk({}, {"A": (10, 50), "B": (20, 40)})
+    before = {
+        i["request_id"]: i["completed_at"]
+        for i in live_serialize.archive(session, live_serialize.ArchiveQuery(stage="completed"))[
+            "items"
+        ]
+    }
+    # A client writes again on A long after both were completed.
+    session.audit.record(
+        AuditEvent(
+            request_id="A",
+            at=BASE + timedelta(minutes=500),
+            event=AuditEventType.EMAIL_RECEIVED,
+            detail={},
+        )
+    )
+    after = live_serialize.archive(session, live_serialize.ArchiveQuery(stage="completed"))["items"]
+    assert {i["request_id"]: i["completed_at"] for i in after} == before
+    assert _ids(after) == ["A", "B"], "ordered by completion (50 > 40), unmoved by the late email"
+    assert before["A"] == (BASE + timedelta(minutes=50)).isoformat()
