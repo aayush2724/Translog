@@ -807,12 +807,13 @@ class LiveSession:
             key=lambda r: r.message_id,
         )
         reviews = review.parse_reviews(self._ci_store.ci_reviews())
+        approved = drift.current_baseline(self._ci_store.ci_intent_baselines())
         current = drift.metrics(
             records,
             reviews,
             previous={str(k): str(v) for k, v in previous.items()}
             if isinstance(previous, dict)
-            else None,
+            else (dict(approved.classes) if approved is not None else None),
         )
         rows = [
             {
@@ -848,11 +849,72 @@ class LiveSession:
             "coverage": review.coverage(records, reviews).as_json(),
             "drift": {
                 "metrics": current,
-                "alerts": drift.alerts(current, baseline if isinstance(baseline, dict) else {}),
+                "alerts": drift.alerts(
+                    current,
+                    baseline
+                    if isinstance(baseline, dict)
+                    else (dict(approved.metrics) if approved is not None else {}),
+                ),
+                "baseline": drift.baseline_summary(approved),
                 "classes": drift.classes(records),
+                "retention": drift.retention_plan(records, reviews, now=self._clock.now()),
             },
             "readings": rows,
         }
+
+    def intent_shadow_set_baseline(self, body: Mapping[str, object], *, actor: str) -> str:
+        """Approve the current window's figures as a new drift baseline version.
+        An explicit action (the server allows it to an admin with a reason); it
+        names the version it replaces, and a stale or repeated one is refused."""
+        from translog_quote.domain.conversation.intent_shadow import IntentShadowRecord
+        from translog_quote.pipeline.conversation import intent_drift as drift
+        from translog_quote.pipeline.conversation import intent_review as review
+
+        if not self.intent_shadow_active:
+            raise LiveSequenceError(LiveSession.ENGINE_OFF)
+        if "expected_current" not in body:
+            raise LiveSequenceError("Name the baseline you are replacing (or none).")
+        expected = body.get("expected_current")
+        reason = " ".join(str(body.get("reason") or "").split())
+        if not reason:
+            raise LiveSequenceError("A baseline needs a reason.")
+        try:
+            since, until = (
+                _datetime.fromisoformat(str(body[k])) if body.get(k) else None
+                for k in ("since", "until")
+            )
+        except ValueError as exc:
+            raise LiveSequenceError("Dates must be ISO 8601.") from exc
+        stored = self._ci_store.ci_intent_baselines()
+        records = drift.in_window(
+            (
+                IntentShadowRecord.model_validate_json(raw)
+                for raw in self._ci_store.ci_intent_shadow().values()
+            ),
+            since,
+            until,
+        )
+        if not records:
+            raise LiveSequenceError("There are no readings in that window to baseline.")
+        version = drift.next_version(stored)
+        made = drift.build_baseline(
+            records,
+            review.parse_reviews(self._ci_store.ci_reviews()),
+            version=version,
+            supersedes=str(expected) if expected else None,
+            since=since,
+            until=until,
+            approved_by=actor,
+            reason=reason[:500],
+            now=self._clock.now(),
+        )
+        try:
+            self._ci_store.add_ci_intent_baseline(
+                version, made.model_dump_json(), str(expected) if expected else None
+            )
+        except IllegalTransition as exc:
+            raise LiveSequenceError(str(exc)) from exc
+        return version
 
     def intent_shadow_assess(
         self,

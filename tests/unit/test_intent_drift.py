@@ -119,7 +119,7 @@ def test_metrics_on_a_known_synthetic_set() -> None:
     assert m["timeout_rate"] == round(2 / 11, 6)
     assert (m["prompt_tokens"], m["completion_tokens"], m["model_calls"]) == (1620, 190, 2)
     assert (m["latency_ms_mean"], m["latency_ms_p95"]) == (2000, 3000)
-    assert m["redis_commands"] == {"hset_intent_shadow": 11, "hgetall_per_reviewer_view": 2}
+    assert m["redis_commands"] == {"hset_intent_shadow": 11, "hgetall_per_reviewer_view": 3}
     assert m["terminal_coverage"] == 0.0 and m["outstanding_reviews"] == 5
     assert m["flip_rate"] is None, "no earlier period, no flip rate"
 
@@ -194,7 +194,9 @@ def test_the_review_page_is_separate_and_gated(armed: DemoServer) -> None:
     status, body, _ = call(armed, "GET", "/shadow", cookie=opa)
     assert status == 200 and "/shadow.js" in body["raw"] and "/live.js" not in body["raw"]
     status, body, _ = call(armed, "GET", "/", cookie=opa)
-    assert "shadow" not in body["raw"].lower(), "the desk page is unchanged"
+    desk_page = body["raw"]
+    assert 'href="/shadow" hidden>' in desk_page, "the desk carries only a hidden link"
+    assert "shadow.js" not in desk_page and "shadow-list" not in desk_page
 
 
 def test_http_the_reviewers_own_mailbox_is_the_default(armed: DemoServer) -> None:

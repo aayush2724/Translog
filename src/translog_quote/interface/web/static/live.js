@@ -3000,6 +3000,8 @@ function sectionShadow(detail) {
 function render() {
   if (!ui.snap) return;
   document.getElementById("loading-msg").hidden = true;
+  const shadowLink = document.getElementById("shadow-link");
+  if (shadowLink) shadowLink.hidden = ui.snap.shadow_review !== true;
   const dashboard = document.getElementById("view-dashboard");
   const detail = document.getElementById("view-detail");
   dashboard.hidden = ui.view !== "dashboard";

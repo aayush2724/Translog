@@ -269,6 +269,12 @@ class JsonFileStore:
     def set_ci_intent_shadow(self, field: str, raw: str) -> None:
         self._ci.set_ci_intent_shadow(field, raw)
 
+    def ci_intent_baselines(self) -> dict[str, str]:
+        return self._ci.ci_intent_baselines()
+
+    def add_ci_intent_baseline(self, version: str, raw: str, expected_current: str | None) -> None:
+        self._ci.add_ci_intent_baseline(version, raw, expected_current)
+
     def ci_dump(self) -> dict[str, dict[str, str]]:
         return self._ci.ci_dump()
 

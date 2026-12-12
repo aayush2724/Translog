@@ -47,7 +47,8 @@ function view(readings, over) {
     drift: { metrics: { readings: 4, disagreement_rate: 0.5, defer_rate: 0.25, needs_review_rate: 0,
       failure_rate: 0.25, timeout_rate: 0.25, flip_rate: null, prompt_tokens: 812, completion_tokens: 96,
       latency_ms_mean: 900, latency_ms_p95: 1200, redis_commands: { hset_intent_shadow: 4 } },
-    alerts: { disagreement_rate: "alert", defer_rate: "ok" }, classes: {} },
+    alerts: { disagreement_rate: "alert", defer_rate: "ok" }, classes: {}, baseline: null,
+    retention: { retention_days: 90, eligible: ["m9"], held_unreviewed: [] } },
     readings,
   }, over);
 }
@@ -92,6 +93,19 @@ check("it asks for outstanding readings first and shows coverage and drift", asy
   eq(/Outstanding reviews2/.test(text), true, "outstanding count");
   eq(/Above twice the baseline: disagreement_rate/.test(text), true, "the alert is shown");
   eq(/812 \/ 96/.test(text), true, "tokens");
+});
+
+check("a missing baseline says so; an approved one names its version and approver", async () => {
+  const p = page([[200, view([row()])]]);
+  await p.t.load();
+  eq(/No baseline: drift alerts need a baseline/.test(p.summary().textContent), true, "none");
+  eq(/evidence of 1 reading\(s\) would be removed/.test(p.summary().textContent), true, "retention dry run");
+  const approved = view([row()]);
+  approved.drift.baseline = { version: "v2", approved_by: "boss@x", created_at: "2026-12-13T00:00:00+00:00",
+    readings: 40, model_id: "m", prompt_version: "p" };
+  const q = page([[200, approved]]);
+  await q.t.load();
+  eq(/Baseline v2, approved by boss@x on 2026-12-13/.test(q.summary().textContent), true, "approved");
 });
 
 check("each state is labelled distinctly", async () => {

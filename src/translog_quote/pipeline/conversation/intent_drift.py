@@ -12,10 +12,13 @@ with no baseline (or a baseline of zero) raises no alert; it is reported as
 from __future__ import annotations
 
 import math
-from datetime import datetime  # noqa: TC003 - used at runtime in comparisons
+from collections import Counter
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
+from translog_quote.domain.conversation.intent_baseline import CURRENT_FIELD, DriftBaseline
 from translog_quote.domain.conversation.intent_shadow import IntentShadowRecord, implied_intent
+from translog_quote.domain.conversation.observation import OBSERVATION_PROMPT_VERSION
 from translog_quote.domain.conversation.rules import IntentKind
 from translog_quote.pipeline.conversation import intent_review as review
 
@@ -35,7 +38,9 @@ WATCHED = (
 )
 #: Redis commands the intent shadow adds, from its code (asserted in tests).
 HSET_PER_READING = 1
-HGETALL_PER_REVIEWER_VIEW = 2
+HGETALL_PER_REVIEWER_VIEW = 3  # readings, reviews, baselines
+#: Proposed, subject to company approval; nothing deletes or redacts yet.
+RETENTION_DAYS_PROPOSED = 90
 
 
 def _rate(part: int, whole: int) -> float | None:
@@ -134,3 +139,115 @@ def alerts(current: Mapping[str, object], baseline: Mapping[str, object]) -> dic
         else:
             out[name] = "alert" if now > 2 * then else "ok"
     return out
+
+
+# ------------------------------------------------------------------ baselines
+
+
+def current_baseline(raw: Mapping[str, str]) -> DriftBaseline | None:
+    version = raw.get(CURRENT_FIELD)
+    return (
+        DriftBaseline.model_validate_json(raw[version])
+        if version is not None and version in raw
+        else None
+    )
+
+
+def next_version(raw: Mapping[str, str]) -> str:
+    return f"v{sum(1 for k in raw if k != CURRENT_FIELD) + 1}"
+
+
+def build_baseline(
+    records: Iterable[IntentShadowRecord],
+    reviews: Mapping[str, ShadowReview],
+    *,
+    version: str,
+    supersedes: str | None,
+    since: datetime | None,
+    until: datetime | None,
+    approved_by: str,
+    reason: str,
+    now: datetime,
+) -> DriftBaseline:
+    rows = list(records)
+    m = metrics(rows, reviews)
+    models = Counter(r.model_id for r in rows if r.model_id)
+    return DriftBaseline(
+        version=version,
+        supersedes=supersedes,
+        window_since=since,
+        window_until=until,
+        model_id=models.most_common(1)[0][0] if models else None,
+        prompt_version=OBSERVATION_PROMPT_VERSION,
+        created_at=now,
+        approved_by=approved_by,
+        reason=reason,
+        readings=len(rows),
+        metrics={
+            k: float(v) if isinstance(v, int | float) else None
+            for k, v in m.items()
+            if k in WATCHED
+        },
+        classes=classes(rows),
+    )
+
+
+def baseline_summary(baseline: DriftBaseline | None) -> dict[str, object] | None:
+    if baseline is None:
+        return None
+    return {
+        "version": baseline.version,
+        "supersedes": baseline.supersedes,
+        "window_since": baseline.window_since.isoformat() if baseline.window_since else None,
+        "window_until": baseline.window_until.isoformat() if baseline.window_until else None,
+        "model_id": baseline.model_id,
+        "prompt_version": baseline.prompt_version,
+        "created_at": baseline.created_at.isoformat(),
+        "approved_by": baseline.approved_by,
+        "readings": baseline.readings,
+        "metrics": dict(baseline.metrics),
+    }
+
+
+# ------------------------------------------------------------------ retention
+
+
+def redacted(record: IntentShadowRecord) -> IntentShadowRecord:
+    """What retention would keep: the reading without its quoted evidence. Every
+    metric and the review link (``decision_id``) depend only on what remains."""
+    return record.model_copy(update={"evidence": ()})
+
+
+def retention_plan(
+    records: Iterable[IntentShadowRecord],
+    reviews: Mapping[str, ShadowReview],
+    *,
+    now: datetime,
+    days: int = RETENTION_DAYS_PROPOSED,
+) -> dict[str, object]:
+    """A dry run: which readings' quoted evidence would be removed. Nothing is
+    changed. A reading that still needs a review is held, because removing its
+    evidence would leave the reviewer nothing to judge. Reviews, audit and the
+    content-free reading itself are kept, so no review is orphaned and coverage
+    and drift are unchanged."""
+    cutoff = now - timedelta(days=days)
+    rows = list(records)
+    old = [r for r in rows if r.at is not None and r.at < cutoff]
+    with_evidence = [r for r in old if r.evidence]
+    held = [
+        r for r in with_evidence if review.needs_review(r) and not review.reviews_of(r, reviews)
+    ]
+    eligible = [r for r in with_evidence if r not in held]
+    return {
+        "dry_run": True,
+        "policy": "Remove quoted evidence from intent-shadow readings older than the "
+        "retention period; keep the content-free reading and every review.",
+        "retention_days": days,
+        "approved": False,
+        "cutoff": cutoff.isoformat(),
+        "eligible": sorted(r.message_id for r in eligible),
+        "held_unreviewed": sorted(r.message_id for r in held),
+        "already_redacted": sum(1 for r in old if not r.evidence),
+        "undated": sum(1 for r in rows if r.at is None),
+        "reviews_kept": sum(len(review.reviews_of(r, reviews)) for r in eligible),
+    }

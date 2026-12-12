@@ -17,6 +17,7 @@ from tests.unit.test_admin_all_accounts_view import _signup_cookie
 from tests.unit.test_admin_routes import call, desk_cookie, offline, server  # noqa: F401
 from tests.unit.test_conversation_endpoints import desk  # noqa: F401
 
+from translog_quote.adapters.clock import FixedClock
 from translog_quote.adapters.extraction.metering import MeteredTransport, UsageMeter
 from translog_quote.adapters.extraction.transport import ModelTimeout, _Throttled
 from translog_quote.adapters.store import InMemoryStore
@@ -170,6 +171,7 @@ def test_the_view_separates_predictions_from_unavailable_and_deferred() -> None:
         def __init__(self) -> None:  # the view needs only the store and the mode
             self._durable = _store(*ALL)
             self.account = None
+            self._clock = FixedClock()
 
         @property
         def _conversation_mode(self) -> str:

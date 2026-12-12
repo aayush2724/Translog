@@ -49,6 +49,17 @@ class ConversationStorePort(Protocol):
         """Write one intent-shadow record; touches no other key (one HSET)."""
         ...
 
+    def ci_intent_baselines(self) -> dict[str, str]:
+        """Every baseline version (``DriftBaseline`` JSON by version) and the
+        ``current`` pointer."""
+        ...
+
+    def add_ci_intent_baseline(self, version: str, raw: str, expected_current: str | None) -> None:
+        """Append ``version`` and make it current, atomically, only if the
+        current pointer is ``expected_current`` and ``version`` is new. Raises
+        ``IllegalTransition`` otherwise; nothing is ever overwritten."""
+        ...
+
     def ci_archive(self, decision_id: str) -> dict[str, Any] | None: ...
 
     def ci_messages(self, message_ids: tuple[str, ...]) -> dict[str, str]:

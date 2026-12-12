@@ -128,10 +128,29 @@ function summary(data) {
       fact("Tokens (prompt / completion)", `${m.prompt_tokens} / ${m.completion_tokens}`),
       fact("Latency (mean / p95)", m.latency_ms_mean == null ? "—" : `${m.latency_ms_mean} / ${m.latency_ms_p95} ms`),
       fact("Redis writes", m.redis_commands.hset_intent_shadow)),
+    baselineLine(data.drift.baseline),
     alerts.length
       ? el("p", { class: "pill pill-red", role: "status" },
         `Above twice the baseline: ${alerts.map(([k]) => k).join(", ")}`)
-      : null);
+      : null,
+    retentionLine(data.drift.retention));
+}
+
+function baselineLine(baseline) {
+  if (!baseline) {
+    return el("p", { class: "muted small", "data-baseline": "none" },
+      "No baseline: drift alerts need a baseline approved by an administrator.");
+  }
+  return el("p", { class: "muted small", "data-baseline": baseline.version },
+    `Baseline ${baseline.version}, approved by ${baseline.approved_by} on ${baseline.created_at.slice(0, 10)}`
+    + ` (${baseline.readings} readings, model ${baseline.model_id || "none"}, prompt ${baseline.prompt_version}).`);
+}
+
+function retentionLine(plan) {
+  if (!plan) return null;
+  return el("p", { class: "muted small" },
+    `Retention (proposed ${plan.retention_days} days, dry run, nothing removed): evidence of `
+    + `${plan.eligible.length} reading(s) would be removed; ${plan.held_unreviewed.length} held until reviewed.`);
 }
 
 function reviewForm(row) {

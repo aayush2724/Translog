@@ -608,6 +608,8 @@ _SHADOW_ASSESS = "shadow/assess"
 #: mailbox rules as ``_SHADOW_ASSESS``; the mailbox is named by ``account``.
 _INTENT_VIEW = "shadow/intent-view"
 _INTENT_ASSESS = "shadow/assess-intent"
+#: Approving a drift baseline: an admin, with a reason, naming the version replaced.
+_INTENT_BASELINE = "shadow/baseline"
 
 
 #: Read-only live POST routes: they compose and return something and change
@@ -1426,6 +1428,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     if is_admin:
                         snap["admin_summary"] = live_serialize.admin_mailboxes_summary(live)
             snap["is_admin"] = is_admin
+            snap["shadow_review"] = self._shadow_review_open(live, slot, is_admin)
             self._annotate_history(snap, live, slot)
             self._attach_shadow(snap, live, selected, slot, is_admin)
             self._send_json(snap)
@@ -1624,7 +1627,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/live/"):
             name = path.removeprefix("/api/live/")
-            if name in {_INTENT_VIEW, _INTENT_ASSESS}:
+            if name in {_INTENT_VIEW, _INTENT_ASSESS, _INTENT_BASELINE}:
                 self._do_intent_shadow(name)
             elif name in _CONVERSATION_ACTIONS or name == _SHADOW_ASSESS:
                 self._do_conversation_post(name)
@@ -2416,6 +2419,20 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             if block is not None:
                 snap["shadow"] = block
 
+    def _shadow_review_open(self, live: Any, slot: str | None, is_admin: bool) -> bool:
+        """Whether to show the Shadow review link: an individual sign-in whose
+        mailbox (any mailbox, for an admin) runs the intent shadow. A hint only;
+        every shadow request is authorised again on its own."""
+        if self._conversation_actor() is None:
+            return False
+        if isinstance(live, MultiAccountSession):
+            sessions = [
+                s for a, s in live.sessions.items() if is_admin or (slot is not None and a == slot)
+            ]
+        else:
+            sessions = [live]
+        return any(getattr(s, "intent_shadow_active", False) for s in sessions)
+
     def _do_intent_shadow(self, name: str) -> None:
         """The intent shadow for a reviewer: individual sign-in (401), the mailbox
         (403), the engine mode (409). Reading changes nothing; a verdict writes
@@ -2452,6 +2469,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if name == _INTENT_ASSESS and not own and not reason:
             self._send_json({"error": "A review in another mailbox needs a reason."}, status=403)
             return
+        if name == _INTENT_BASELINE and not (is_admin and reason):
+            self._send_json(
+                {"error": "Approving a baseline needs an administrator and a reason."}, status=403
+            )
+            return
         attribution: dict[str, str | bool | int] = {
             "actor": username,
             "actor_slot": slot or "",
@@ -2473,7 +2495,20 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     return
                 if name == _INTENT_ASSESS:
                     session.intent_shadow_assess(body, actor=username, attribution=attribution)
-                self._send_json(session.intent_shadow_view(body))
+                elif name == _INTENT_BASELINE:
+                    session.intent_shadow_set_baseline(body, actor=username)
+                view = session.intent_shadow_view(body)
+            # Who looked at or changed review data, never what it says: no span,
+            # verdict note or message text reaches the log.
+            _log.info(
+                "shadow review %s by %s for mailbox %s (cross-mailbox: %s, %d readings shown)",
+                name.removeprefix("shadow/"),
+                username,
+                account,
+                not own,
+                len(view["readings"]),
+            )
+            self._send_json(view)
         except ReviewRefusedError as exc:
             self._send_json({"error": str(exc)}, status=exc.status)
         except LiveSequenceError as exc:
