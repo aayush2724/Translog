@@ -22,16 +22,29 @@ is not committed and is read again on the next poll.
 
 from __future__ import annotations
 
+import logging
+import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
-from translog_quote.domain.conversation.evidence import validate
+from translog_quote.domain.conversation.decision import (
+    EVIDENCE_SPAN_MAX,
+    RULES_VERSIONS,
+    EvidenceRef,
+)
+from translog_quote.domain.conversation.evidence import EvidenceReport, validate
 from translog_quote.domain.conversation.intent import (
     MailIntent,
     quotation_intent,
     requests_new_quotation,
 )
-from translog_quote.domain.conversation.observation import ConversationView, MessageView, Role
+from translog_quote.domain.conversation.intent_shadow import IntentShadowRecord, ModelOutcome
+from translog_quote.domain.conversation.observation import (
+    ConversationView,
+    MessageView,
+    Role,
+    normalise_message_id,
+)
 from translog_quote.domain.conversation.policy import AutomationLevel, automation_level
 from translog_quote.domain.conversation.roles import IdentityRegistry, MessageFacts, assign_role
 from translog_quote.domain.conversation.rules import (
@@ -46,10 +59,16 @@ from translog_quote.domain.conversation.rules import (
 from translog_quote.domain.conversation.text import current_text
 from translog_quote.errors import ContractViolation, TransientFailure
 
+_log = logging.getLogger("translog.pipeline.intent_decider")
+
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from datetime import date, datetime
+
     from translog_quote.domain.email import InboundFacts, RawEmail
     from translog_quote.domain.workflow import QuotationRequest
     from translog_quote.ports import ConversationObserver
+    from translog_quote.ports.usage import UsageSource
 
 _DOCUMENT_SUFFIXES = (".pdf", ".xlsx", ".xls", ".csv", ".doc", ".docx")
 
@@ -90,6 +109,13 @@ class LegacyIntentDecider:
             intent=quotation_intent(subject, email.body_text),
             new_quotation=requests_new_quotation(email.body_text),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class Inspection:
+    decision: IntentDecision
+    status: ModelStatus
+    report: EvidenceReport | None
 
 
 @dataclass
@@ -133,6 +159,20 @@ class CandidateIntentDecider:
         correlated: bool,
         facts: InboundFacts,
     ) -> IntentDecision:
+        return self.inspect(
+            email, subject=subject, linked=linked, correlated=correlated, facts=facts
+        ).decision
+
+    def inspect(
+        self,
+        email: RawEmail,
+        *,
+        subject: str,
+        linked: QuotationRequest | None,
+        correlated: bool,
+        facts: InboundFacts,
+    ) -> Inspection:
+        """The decision with what it rested on, for a shadow record."""
         from translog_quote.pipeline.inbound import _is_automated_sender, is_shipment_status
 
         role = assign_role(
@@ -174,7 +214,7 @@ class CandidateIntentDecider:
             except TransientFailure:
                 status = ModelStatus.UNAVAILABLE
         record = linked.record if linked is not None else None
-        return decide(
+        decision = decide(
             IntentInput(
                 correlation=Correlation.LINKED if correlated else Correlation.NONE,
                 focus_role=role,
@@ -197,6 +237,7 @@ class CandidateIntentDecider:
                 ),
             )
         )
+        return Inspection(decision, status, report)
 
 
 def _map(decision: IntentDecision, legacy: IntentReading, level: AutomationLevel) -> IntentReading:
@@ -217,3 +258,111 @@ def _map(decision: IntentDecision, legacy: IntentReading, level: AutomationLevel
     # Review, suggested links, review admissions and unactivated exclusions
     # are all held for a person.
     return IntentReading(MailIntent.UNCERTAIN, False, decision)
+
+
+@dataclass
+class ShadowIntentDecider:
+    """Regex decides; the candidate engine only watches (M5).
+
+    ``read`` returns the live decider's reading unchanged, whatever the
+    candidate does. The candidate runs only on what regex could not decide
+    (``scope="uncertain"``), so the model is not called for mail that regex
+    already settled. Every failure of the candidate, the meter or the record
+    sink is swallowed: shadow can slow a message down, never change or lose it.
+    """
+
+    live: IntentDecider
+    candidate: CandidateIntentDecider
+    sink: Callable[[IntentShadowRecord], None]
+    clock: Callable[[], datetime]
+    meter: UsageSource | None = None
+    max_model_calls_per_day: int = 0
+    scope: Literal["uncertain", "all"] = "uncertain"
+    _day: date | None = field(default=None, init=False, repr=False)
+    _calls: int = field(default=0, init=False, repr=False)
+
+    def read(
+        self,
+        email: RawEmail,
+        *,
+        subject: str,
+        linked: QuotationRequest | None,
+        correlated: bool,
+        facts: InboundFacts,
+    ) -> IntentReading:
+        reading = self.live.read(
+            email, subject=subject, linked=linked, correlated=correlated, facts=facts
+        )
+        if self.scope == "all" or reading.intent is MailIntent.UNCERTAIN:
+            try:
+                self._watch(email, reading, subject, linked, correlated, facts)
+            except Exception:
+                _log.warning("intent shadow failed; routing is unaffected", exc_info=False)
+        return reading
+
+    def _budget_left(self) -> bool:
+        today = self.clock().date()
+        if today != self._day:
+            self._day, self._calls = today, 0
+        return self._calls < self.max_model_calls_per_day
+
+    def _watch(
+        self,
+        email: RawEmail,
+        reading: IntentReading,
+        subject: str,
+        linked: QuotationRequest | None,
+        correlated: bool,
+        facts: InboundFacts,
+    ) -> None:
+        before = self.meter.snapshot() if self.meter is not None else None
+        started = time.monotonic()
+        outcome: ModelOutcome
+        kind = rule = reason = ""
+        evidence: tuple[EvidenceRef, ...] = ()
+        if not self._budget_left():
+            outcome = "budget_exhausted"
+        else:
+            self._calls += 1
+            try:
+                found = self.candidate.inspect(
+                    email, subject=subject, linked=linked, correlated=correlated, facts=facts
+                )
+            except Exception as exc:
+                outcome, reason = "error", type(exc).__name__
+            else:
+                outcome = found.status.value
+                kind, rule = found.decision.kind.value, found.decision.rule
+                reason = found.decision.reason or ""
+                if found.report is not None:
+                    evidence = tuple(
+                        EvidenceRef(
+                            message_id=normalise_message_id(c.observation.message_id),
+                            kind=c.observation.kind.value,
+                            span=c.observation.span[:EVIDENCE_SPAN_MAX],
+                            source="intent_shadow",
+                            reasons=c.reasons,
+                        )
+                        for c in found.report.valid
+                    )
+        used = self.meter.snapshot().since(before) if self.meter is not None and before else None
+        self.sink(
+            IntentShadowRecord(
+                message_id=normalise_message_id(email.message_id),
+                regex_intent=reading.intent.value,
+                candidate_kind=kind,
+                candidate_rule=rule,
+                candidate_reason=reason,
+                model_outcome=outcome,
+                evidence=evidence,
+                rules_version="+".join(RULES_VERSIONS),
+                model_id=str(getattr(self.candidate.observer, "model_id", "")) or None,
+                at=self.clock(),
+                model_calls=used.calls if used else 0,
+                prompt_tokens=used.prompt_tokens if used else 0,
+                completion_tokens=used.completion_tokens if used else 0,
+                latency_ms=used.latency_ms
+                if used and used.calls
+                else round((time.monotonic() - started) * 1000),
+            )
+        )

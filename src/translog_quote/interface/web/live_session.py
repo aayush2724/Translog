@@ -589,6 +589,15 @@ class LiveSession:
             extractor if extractor is not None else bootstrap.build_extractor(settings)
         )
 
+        # M5: in shadow, the candidate intent engine watches beside regex, which
+        # stays authoritative. Passed only then, so every other construction (and
+        # every test stub of the builder) is exactly as before.
+        shadow_intent: dict[str, Any] = {}
+        self._usage: Any = None
+        self._conversation_observer_cache: list[Any] = []
+        if self._conversation_mode == "shadow":
+            self._usage = bootstrap.build_usage_meter()
+            shadow_intent["intent_decider"] = self._build_intent_shadow()
         self._router = bootstrap.build_inbound_router(
             settings,
             new_request_id=(
@@ -604,6 +613,7 @@ class LiveSession:
             # A place the client must name more precisely is asked in the same
             # draft as anything else missing, not a round later.
             place_check=self._unresolved_places,
+            **shadow_intent,
         )
         self._gate = bootstrap.build_recorded_approval()
         self._quotation: QuotationStage = bootstrap.build_quotation_stage(
@@ -720,6 +730,53 @@ class LiveSession:
                 # Restored excluded requests route again (needs the rows).
                 self._restore_reconciliations()
 
+    def _conversation_observer(self) -> Any:
+        """One model client per mailbox, shared by the analyzer and the intent
+        shadow, so the usage meter sees every call."""
+        if not self._conversation_observer_cache:
+            self._conversation_observer_cache.append(
+                bootstrap.build_conversation_observer(self._settings, self._usage)
+            )
+        return self._conversation_observer_cache[0]
+
+    def _build_intent_shadow(self) -> Any:
+        conversation = self._settings.conversation
+        gmail = self._settings.gmail
+        return bootstrap.build_intent_shadow_decider(
+            observer=self._conversation_observer(),
+            sink=self._record_intent_shadow,
+            clock=self._clock,
+            meter=self._usage,
+            registry=(
+                bootstrap.load_conversation_registry(conversation.registry_path)
+                if conversation.registry_path is not None
+                else None
+            ),
+            employees=dict(gmail.employee_review_addresses),
+            company_domains=tuple(gmail.company_domains),
+            max_model_calls_per_day=conversation.max_model_calls_per_account_per_day,
+        )
+
+    def _record_intent_shadow(self, record: Any) -> None:
+        """The one write of intent shadow: its own ``ci:intent-shadow`` hash."""
+        write = getattr(self._durable, "set_ci_intent_shadow", None)
+        if callable(write):
+            write(record.message_id, record.model_dump_json())
+
+    def shadow_usage(self) -> dict[str, int]:
+        """Model calls, tokens and milliseconds spent by shadow so far (counts
+        only; this mailbox, this process)."""
+        if self._usage is None:
+            return {}
+        s = self._usage.snapshot()
+        return {
+            "calls": s.calls,
+            "failures": s.failures,
+            "prompt_tokens": s.prompt_tokens,
+            "completion_tokens": s.completion_tokens,
+            "latency_ms": s.latency_ms,
+        }
+
     @property
     def _ci_store(self) -> Any:
         """The durable store's conversation ledger (``ConversationStorePort``)."""
@@ -793,7 +850,7 @@ class LiveSession:
                 if self._settings.conversation.registry_path is not None
                 else None
             ),
-            observer=bootstrap.build_conversation_observer(self._settings),
+            observer=self._conversation_observer(),
             max_model_calls=self._settings.conversation.max_model_calls_per_account_per_day,
             gates=self._conversation_gates,
             desk_facts=self._conversation_desk_facts,

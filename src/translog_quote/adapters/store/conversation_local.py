@@ -74,6 +74,7 @@ class LocalConversationLedger:
         self.decisions: dict[str, str] = dict(data.get("decisions", {}))
         self.shadow: dict[str, str] = dict(data.get("shadow", {}))
         self.reviews: dict[str, str] = dict(data.get("reviews", {}))
+        self.intent_shadow: dict[str, str] = dict(data.get("intent_shadow", {}))
         self.archive: dict[str, str] = dict(data.get("archive", {}))
         self.meta: str | None = data.get("meta")
         self.messages: dict[str, str] = dict(data.get("messages", {}))
@@ -89,6 +90,7 @@ class LocalConversationLedger:
             "shadow": self.shadow,
             "archive": self.archive,
             "reviews": self.reviews,
+            "intent_shadow": self.intent_shadow,
             "meta": self.meta,
             "audit": self.audit,
             "messages": self.messages,
@@ -167,6 +169,15 @@ class LocalConversationLedger:
     def set_ci_review(self, field: str, raw: str) -> None:
         with self._lock:
             self.reviews[field] = raw
+        self._changed()
+
+    def ci_intent_shadow(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self.intent_shadow)
+
+    def set_ci_intent_shadow(self, field: str, raw: str) -> None:
+        with self._lock:
+            self.intent_shadow[field] = raw
         self._changed()
 
     def ci_all_shadow(self) -> dict[str, DecisionRecord]:

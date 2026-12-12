@@ -41,6 +41,14 @@ class ConversationStorePort(Protocol):
         """Write one review; touches no other key."""
         ...
 
+    def ci_intent_shadow(self) -> dict[str, str]:
+        """Every intent-shadow record (``IntentShadowRecord`` JSON by message id)."""
+        ...
+
+    def set_ci_intent_shadow(self, field: str, raw: str) -> None:
+        """Write one intent-shadow record; touches no other key (one HSET)."""
+        ...
+
     def ci_archive(self, decision_id: str) -> dict[str, Any] | None: ...
 
     def ci_messages(self, message_ids: tuple[str, ...]) -> dict[str, str]:

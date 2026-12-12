@@ -109,6 +109,12 @@ class InMemoryStore:
     def set_ci_review(self, field: str, raw: str) -> None:
         self._ci.set_ci_review(field, raw)
 
+    def ci_intent_shadow(self) -> dict[str, str]:
+        return self._ci.ci_intent_shadow()
+
+    def set_ci_intent_shadow(self, field: str, raw: str) -> None:
+        self._ci.set_ci_intent_shadow(field, raw)
+
     def ci_dump(self) -> dict[str, dict[str, str]]:
         return self._ci.ci_dump()
 
