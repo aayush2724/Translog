@@ -29,12 +29,18 @@ same queue.
 
 1. Run the [local checks](../CONTRIBUTING.md#verify-changes). Review which service
    the change affects and confirm its source revision in Railway.
-2. In the Railway production environment, confirm the affected services deploy
-   the intended commit. An automatic deployment may already be running.
-3. Check [deployment verification](#verification-checklist). In particular, a
+2. **Preview first (dashboard changes).** Preview the exact commit with the
+   [staging preview](staging-preview.md) and let CI pass on it. The owner approves that
+   exact SHA before any production deploy; a different SHA needs a new preview and
+   approval. Promotion deploys that SHA's code only: preview variables, the preview
+   token and its synthetic data never move to production, and production variables
+   are never edited by a promotion.
+3. In the Railway production environment, deploy that approved commit to the
+   affected service. Auto-deploy is disabled, so nothing deploys by itself.
+4. Check [deployment verification](#verification-checklist). In particular, a
    successful `/health` response confirms the web process is up. Use mailbox
    poll logs and the worker logs to check the two integrations separately.
-4. If the release fails, use the affected service's Railway deployment history
+5. If the release fails, use the affected service's Railway deployment history
    to restore a known working revision. Keep the Redis database and mounted
    volumes in place. If rolling back the worker, make sure the current worker
    stops before starting a replacement on the same queue.

@@ -101,6 +101,8 @@ Deeper references:
 
 ## Repo-specific rules
 
+- **Preview first.** Preview every dashboard change on the staging preview (`docs/staging-preview.md`) at its exact commit before asking the owner to approve a production deploy of that SHA. Starting the hosted preview needs the owner's approval, and a preview never holds production credentials or data.
+
 - **Handover notes.** `docs/ai/` is git-ignored. Read `docs/ai/HANDOVER.md` first. Keep `HANDOVER.md`, `DECISIONS.md` and `FLOW.md` current when behaviour changes. In-progress feature plans live in `docs/ai/features/`.
 - **Client data stays out of git.** This covers real client correspondence: `testcases.zip`, `evaluation/client_cases/`, `evaluation/reports/`, ground truth, and WebCargo quote PDFs. Test fixtures must be synthetic.
 - **WebCargo selectors come only from the inspected live UI, never guessed.** The browser code must never click Save, Search & Book, or anything that books.

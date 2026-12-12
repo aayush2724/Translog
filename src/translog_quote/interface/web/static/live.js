@@ -640,7 +640,7 @@ function renderDashboard() {
 
   /* Pending is the panel the page is for: boxed and headed as such, always
      there, its requests segregated by whose move it is. The backend sorts,
-     newest activity first, within each group. An empty desk shows the empty
+     newest received first, within each group. An empty desk shows the empty
      state inside the band, so the skeleton of the page never changes. */
   const attention = pendingShown.filter((r) => pendingGroup(r) === "you").length;
   let body;
@@ -1336,6 +1336,9 @@ function requestCard(request, archived) {
      time (the earliest audit entry) stands in; neither is ever invented. */
   const received = (fmtStamp(request.received_at || request.first_seen_at) || "")
     .replace(/ /g, "\u00A0") || null;
+  /* The completion time, where there is one (never inferred), on its own
+     line under the reference so a completed card reads received then done. */
+  const completed = (fmtStamp(request.completed_at) || "").replace(/ /g, "\u00A0") || null;
   const muted = !request.is_enquiry;
   return el("article", { class: `card request-card${muted ? " request-muted" : ""}` },
     el("div", { class: "card-body" },
@@ -1346,6 +1349,9 @@ function requestCard(request, archived) {
              to somebody quoting a shipment. */
           el("p", { class: "eyebrow" },
             [request.request_id, received].filter(Boolean).join("  ·  ")),
+          completed
+            ? el("p", { class: "muted small request-completed" }, `Completed ${completed}`)
+            : null,
           el("h2", { class: "request-title" }, request.headline),
           request.lane ? el("p", { class: "route" }, request.lane) : null,
           profileTags(request.profile),
