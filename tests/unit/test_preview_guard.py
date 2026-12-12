@@ -41,3 +41,17 @@ def test_live_mode_and_short_token_are_refused() -> None:
     short = {"TRANSLOG_PREVIEW": "1", "TRANSLOG_DASHBOARD_TOKEN": "short"}
     assert "16+" in (enforce(short, live=False, public_bind=True) or "")
     assert enforce(short, live=False, public_bind=False) is None
+
+
+def test_the_real_entry_point_rejects_live_and_production_credentials(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from translog_quote.interface.web.__main__ import main
+
+    for key, value in OK.items():
+        monkeypatch.setenv(key, value)
+    assert main(["--live"]) == 2
+    monkeypatch.setenv("TRANSLOG_QUEUE__REDIS_URL", "redis://never-printed")
+    assert main([]) == 2
+    out = capsys.readouterr().out
+    assert "Refusing to start the preview" in out and "never-printed" not in out

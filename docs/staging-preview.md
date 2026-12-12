@@ -24,6 +24,8 @@ is the recorded environment named `staging` in this project, and not a productio
 live mode, any other `TRANSLOG_*` setting, Redis/Google/OpenRouter/WebCargo variables, an environment not
 named `staging`, or a public bind without a 16+ character token.
 
+**Standard workflow.** Every dashboard change is previewed here before production.
+
 **Promotion.** Preview the exact commit, let CI pass on it, then deploy that same SHA to production only
 with the owner's explicit approval, through the existing web-only procedure. Staging never promotes itself.
 
