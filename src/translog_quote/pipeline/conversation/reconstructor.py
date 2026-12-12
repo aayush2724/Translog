@@ -40,6 +40,10 @@ DEFAULT_SENT_BUDGET = 10
 _EMPLOYEE_ROLES = frozenset({Role.VERIFIED_EMPLOYEE, Role.DESK_SYSTEM})
 
 
+#: Separates a quotation PDF's text from the mail text (M4, behind a flag).
+PDF_TEXT_MARKER = "[attached PDF text]"
+
+
 class ConversationReconstructor:
     def __init__(
         self,
@@ -217,7 +221,11 @@ class ConversationReconstructor:
             sent_at=message.sent_at,
             in_reply_to=message.in_reply_to,
             references=message.references,
-            current_text=split.current,
+            current_text=(
+                f"{split.current}\n\n{PDF_TEXT_MARKER}\n{message.attachment_text}"
+                if message.attachment_text
+                else split.current
+            ),
             attachment_names=message.attachment_names,
             attachment_kinds=message.attachment_kinds,
             attachment_unreadable=message.attachment_unreadable or message.body_unreadable,

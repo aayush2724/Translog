@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from translog_quote.config import Settings, load_settings
 from translog_quote.config.settings import is_valid_account_id
@@ -196,6 +196,7 @@ def build_gmail_email_source(
         # What this run has already sent, so a mailbox that both reads and
         # sends does not feed Translog its own words back as a client's.
         sent_by_us=sent_by_us,
+        pdf_quote_text=settings.conversation.pdf_quote_text,
         # What this run has already handled, so an old unresolved clarification
         # draft cannot keep spending the oldest-first fetch budget and starve
         # newer mail behind it. Operations path only; None elsewhere.
@@ -345,6 +346,7 @@ def build_conversation_analyzer(
     desk_facts: Any = None,
     fence_closed: Any = None,
     ceilings: Mapping[str, str] | None = None,
+    registry: Any = None,
 ) -> Any:
     """The conversation outcome engine (plan §9, §11) for one account.
 
@@ -352,7 +354,6 @@ def build_conversation_analyzer(
     in which the analyzer returns before any read or write. Other modes are for
     tests and the offline evaluation replay until the M5/M6 activation steps.
     """
-    from translog_quote.domain.conversation.roles import IdentityRegistry
     from translog_quote.pipeline.conversation.analyzer import ConversationAnalyzer
     from translog_quote.pipeline.conversation.reconstructor import (
         DEFAULT_SENT_BUDGET,
@@ -361,10 +362,7 @@ def build_conversation_analyzer(
 
     if mode not in ("off", "shadow", "suggest", "auto"):
         raise ValueError(f"unknown conversation mode {mode!r}")
-    registry = IdentityRegistry(
-        employees={k.casefold(): v.casefold() for k, v in (employees or {}).items()},
-        company_domains=frozenset(d.casefold() for d in company_domains),
-    )
+    registry = _merged_registry(registry, employees, company_domains)
     reconstructor = ConversationReconstructor(
         source,
         registry,
@@ -387,12 +385,89 @@ def build_conversation_analyzer(
     )
 
 
-def build_conversation_observer(settings: Settings) -> Any:
+def _merged_registry(
+    registry: Any, employees: Mapping[str, str] | None, company_domains: tuple[str, ...]
+) -> Any:
+    from translog_quote.domain.conversation.roles import IdentityRegistry
+
+    configured = registry or IdentityRegistry()
+    return IdentityRegistry(
+        employees={
+            **configured.employees,
+            **{k.casefold(): v.casefold() for k, v in (employees or {}).items()},
+        },
+        company_domains=configured.company_domains
+        | frozenset(d.casefold() for d in company_domains),
+        automated_senders=configured.automated_senders,
+        aliases=dict(configured.aliases),
+    )
+
+
+def build_conversation_observer(settings: Settings, meter: Any = None) -> Any:
     """The conversation observer for the engine, or ``None`` without a model
-    key. Only built when ``conversation.mode`` is not ``off``."""
+    key. Only built when ``conversation.mode`` is not ``off``. ``meter`` counts
+    tokens and latency (never text)."""
     from translog_quote.adapters.extraction.factory import build_openrouter_observer
 
-    return build_openrouter_observer(settings)
+    return build_openrouter_observer(settings, meter)
+
+
+def build_usage_meter() -> Any:
+    from translog_quote.adapters.extraction.metering import UsageMeter
+
+    return UsageMeter()
+
+
+def build_intent_shadow_decider(
+    *,
+    observer: Any,
+    sink: Callable[[Any], None],
+    clock: ClockPort,
+    meter: Any = None,
+    registry: Any = None,
+    employees: Mapping[str, str] | None = None,
+    company_domains: tuple[str, ...] = (),
+    max_model_calls_per_day: int = 0,
+    scope: Literal["uncertain", "all"] = "uncertain",
+) -> Any:
+    """M5: the candidate intent engine beside regex, which stays authoritative.
+
+    Without a model (no key) the candidate runs on deterministic readings and
+    records ``unavailable`` rather than guessing. Never reaches the router's
+    decision: see ``ShadowIntentDecider``."""
+    from translog_quote.errors import TransientFailure
+    from translog_quote.pipeline.intent_decider import (
+        CandidateIntentDecider,
+        LegacyIntentDecider,
+        ShadowIntentDecider,
+    )
+
+    class _NoModel:
+        model_id = ""
+
+        def observe_conversation(self, view: Any) -> Any:
+            raise TransientFailure("No conversation model is configured")
+
+    return ShadowIntentDecider(
+        live=LegacyIntentDecider(),
+        candidate=CandidateIntentDecider(
+            observer=observer or _NoModel(),
+            registry=_merged_registry(registry, employees, company_domains),
+        ),
+        sink=sink,
+        clock=lambda: clock.now(),
+        meter=meter,
+        max_model_calls_per_day=max_model_calls_per_day,
+        scope=scope,
+    )
+
+
+def load_conversation_registry(path: Path) -> Any:
+    """The identity and alias registry file (§7.1, Q6). Raises on a missing or
+    malformed file: a desk with a broken registry must not start the engine."""
+    from translog_quote.domain.conversation.registry import parse_registry
+
+    return parse_registry(Path(path).read_text(encoding="utf-8"))
 
 
 def build_memory_store() -> StorePort:
@@ -456,6 +531,34 @@ def build_persistent_store(settings: Settings, *, account_id: str | None = None)
 #: they use one connection pattern (see ``build_redis_client``).
 _REDIS_SOCKET_TIMEOUT_SECONDS = 5
 _REDIS_HEALTH_CHECK_INTERVAL_SECONDS = 30
+
+
+def build_readonly_redis(url: str, *, client: Any = None) -> Any:
+    """A read-only client over a LOCAL Redis holding a copy of a store, for
+    the historical replay (plan M4). Refuses any host but loopback or a unix
+    socket, so it can never be pointed at production. ``client`` lets a test
+    pass a disposable server or a fake."""
+    from urllib.parse import urlparse
+
+    from translog_quote.adapters.store.readonly_redis import ReadOnlyRedis
+
+    if client is None:
+        parsed = urlparse(url)
+        local = parsed.scheme == "unix" or parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        if parsed.scheme not in {"redis", "unix"} or not local:
+            raise ValueError("The replay reads only a local Redis copy (loopback or unix socket).")
+        from redis import Redis
+
+        client = Redis.from_url(url)
+    return ReadOnlyRedis(client)
+
+
+def build_store_over(client: Any, *, account_id: str) -> Any:
+    """A ``RedisStore`` over an already built client (the replay's read-only
+    copy). Its constructor only reads."""
+    from translog_quote.adapters.store.redis import RedisStore
+
+    return RedisStore(client, account_id=account_id)
 
 
 def build_redis_client(settings: Settings) -> Any:

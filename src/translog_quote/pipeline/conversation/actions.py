@@ -49,10 +49,20 @@ if TYPE_CHECKING:
 
 
 class ConversationActions:
-    def __init__(self, store: Any, clock: Clock, *, account_id: str = "") -> None:
+    def __init__(
+        self,
+        store: Any,
+        clock: Clock,
+        *,
+        account_id: str = "",
+        attribution: dict[str, str | bool | int] | None = None,
+    ) -> None:
         self._store = store
         self._clock = clock
         self._account = account_id
+        #: §12.5: who acted, from which slot, in which role. Recorded in every
+        #: decision this instance writes (``facts``), never trusted from mail.
+        self._attribution = dict(attribution or {})
 
     # -- helpers ---------------------------------------------------------------
 
@@ -130,7 +140,7 @@ class ConversationActions:
             category=category,
             owner=owner,
             evidence=evidence,
-            facts=extra or {},
+            facts={**self._attribution, **(extra or {})},
             input_revision=revision,
             by=by,
             at=now,
@@ -309,6 +319,183 @@ class ConversationActions:
             status = status.model_copy(update={"successor_request_id": successor.request_id})
         self._commit(record, status, expected_version, new_requests=new_requests)
         return record
+
+    def reject(
+        self, suggestion_id: str, *, by: str, note: str, expected_version: int
+    ) -> DecisionRecord:
+        """Turn a ``suggest`` decision down (§15.5). The status is unchanged; the
+        human decision supersedes the suggestion, so it is never offered again
+        for the same analysis, and it can itself be reversed."""
+        who, why = self._named(by, note)
+        suggestion = next(
+            (d for d in self._store.ci_decisions() if d.decision_id == suggestion_id), None
+        )
+        if suggestion is None or suggestion.level != "suggest":
+            raise IllegalTransition("There is no such suggestion.")
+        rid = suggestion.request_id
+        row = self._current(rid, expected_version)
+        if self._store.get_request(rid) is None:
+            raise IllegalTransition(f"There is no request {rid}.")
+        current = row.status if row else suggestion.from_status or BusinessStatus.OPEN
+        record = self._record(
+            rid,
+            by=who,
+            note=why,
+            to_status=current,
+            owner=row.owner if row else "us",
+            from_status=current,
+            category="reject",
+            expected_version=expected_version,
+            now=self._clock.now(),
+            supersedes=suggestion.decision_id,
+            evidence=suggestion.evidence,
+        )
+        self._commit(record, self._next(row, rid, record, record.at), expected_version)
+        return record
+
+    def link(
+        self,
+        request_id: str,
+        *,
+        canonical_request_id: str,
+        by: str,
+        note: str,
+        expected_version: int,
+    ) -> DecisionRecord:
+        """Mark a request as a follow-up of another (§12.2): LINKED, with the
+        same validations as the legacy follow-up reconciliation. Status only."""
+        who, why = self._named(by, note)
+        if canonical_request_id == request_id:
+            raise IllegalTransition("A request cannot follow up itself.")
+        if request_id.split(":", 1)[0] != canonical_request_id.split(":", 1)[0]:
+            raise IllegalTransition("Follow-up crosses mailbox ownership.")
+        own = self._store.get_request(request_id)
+        target = self._store.get_request(canonical_request_id)
+        if own is None or target is None:
+            raise IllegalTransition("Follow-up must name an existing original enquiry.")
+        if own.client_address.casefold() != target.client_address.casefold():
+            raise IllegalTransition("Follow-up must name the same customer's enquiry.")
+        target_row = self._store.ci_status(canonical_request_id)
+        if target_row is not None and target_row.status is BusinessStatus.LINKED:
+            raise IllegalTransition("Link to the original enquiry, not to another follow-up.")
+        row = self._current(request_id, expected_version)
+        record = self._record(
+            request_id,
+            by=who,
+            note=why,
+            to_status=BusinessStatus.LINKED,
+            owner="none",
+            from_status=row.status if row else None,
+            category="link",
+            expected_version=expected_version,
+            now=self._clock.now(),
+            extra={"canonical_request_id": canonical_request_id},
+        )
+        status = self._next(row, request_id, record, record.at).model_copy(
+            update={"canonical_request_id": canonical_request_id, "pinned_by_human": True}
+        )
+        self._commit(record, status, expected_version)
+        return record
+
+    def unlink(
+        self, request_id: str, *, by: str, note: str, expected_version: int
+    ) -> DecisionRecord:
+        """Undo LINKED: the request is its own enquiry again, re-derived from
+        its workflow state with owner us (visible at once)."""
+        from translog_quote.domain.conversation.status import derive_legacy_status
+
+        who, why = self._named(by, note)
+        row = self._current(request_id, expected_version)
+        if row is None or row.status is not BusinessStatus.LINKED:
+            raise IllegalTransition("This request is not linked.")
+        request: QuotationRequest | None = self._store.get_request(request_id)
+        if request is None:
+            raise IllegalTransition(f"There is no request {request_id}.")
+        status, _owner = derive_legacy_status(request.state, None, request.manual_review_notes)
+        record = self._record(
+            request_id,
+            by=who,
+            note=why,
+            to_status=status,
+            owner="us",
+            from_status=row.status,
+            category="unlink",
+            expected_version=expected_version,
+            now=self._clock.now(),
+            supersedes=row.last_decision_id,
+        )
+        updated = self._next(row, request_id, record, record.at).model_copy(
+            update={"canonical_request_id": None}
+        )
+        self._commit(record, updated, expected_version)
+        return record
+
+    def restore(
+        self, request_id: str, *, by: str, note: str, expected_version: int
+    ) -> DecisionRecord:
+        """Restore excluded correspondence as an enquiry (§12.2, §15.4):
+        EXCLUDED → NEW with owner us. Status only; reversible with
+        :meth:`reverse`, which returns it to EXCLUDED."""
+        who, why = self._named(by, note)
+        row = self._current(request_id, expected_version)
+        request: QuotationRequest | None = self._store.get_request(request_id)
+        if request is None:
+            raise IllegalTransition(f"There is no request {request_id}.")
+        excluded = (row is not None and row.status is BusinessStatus.EXCLUDED) or (
+            row is None and self._legacy_kind(request_id) == "non_quotation"
+        )
+        if not excluded:
+            raise IllegalTransition("Only excluded correspondence can be restored.")
+        record = self._record(
+            request_id,
+            by=who,
+            note=why,
+            to_status=BusinessStatus.NEW,
+            owner="us",
+            from_status=BusinessStatus.EXCLUDED,
+            category="restore",
+            expected_version=expected_version,
+            now=self._clock.now(),
+        )
+        updated = self._next(row, request_id, record, record.at).model_copy(
+            update={"pinned_by_human": True}
+        )
+        self._commit(record, updated, expected_version)
+        return record
+
+    def mirror_reconciliation(
+        self, request_id: str, *, kind: str, by: str, note: str
+    ) -> DecisionRecord | None:
+        """§12.2: the legacy ``request/reconcile`` is mirrored into
+        ``ci:decisions`` so the old and new views agree. Called only while the
+        engine is on. A request that already has a newer row keeps it."""
+        from translog_quote.domain.conversation.status import derive_legacy_status
+
+        row: ConversationStatus | None = self._store.ci_status(request_id)
+        request: QuotationRequest | None = self._store.get_request(request_id)
+        if request is None:
+            return None
+        status, owner = derive_legacy_status(request.state, kind, ())
+        record = self._record(
+            request_id,
+            by=by.strip() or "unknown",
+            note=" ".join(note.split()) or f"Legacy reconciliation: {kind}.",
+            to_status=status,
+            owner=owner,
+            from_status=row.status if row else None,
+            category=f"legacy:reconcile:{kind}",
+            expected_version=row.version if row else 0,
+            now=self._clock.now(),
+        )
+        self._commit(
+            record, self._next(row, request_id, record, record.at), row.version if row else 0
+        )
+        return record
+
+    def _legacy_kind(self, request_id: str) -> str | None:
+        reviews = getattr(self._store, "all_reconciliations", None)
+        decision = reviews().get(request_id) if callable(reviews) else None
+        return getattr(decision, "kind", None)
 
     def rederive(
         self, request_id: str, *, by: str, note: str, expected_version: int

@@ -73,6 +73,9 @@ class LocalConversationLedger:
         self.status: dict[str, str] = dict(data.get("status", {}))
         self.decisions: dict[str, str] = dict(data.get("decisions", {}))
         self.shadow: dict[str, str] = dict(data.get("shadow", {}))
+        self.reviews: dict[str, str] = dict(data.get("reviews", {}))
+        self.intent_shadow: dict[str, str] = dict(data.get("intent_shadow", {}))
+        self.intent_baselines: dict[str, str] = dict(data.get("intent_baselines", {}))
         self.archive: dict[str, str] = dict(data.get("archive", {}))
         self.meta: str | None = data.get("meta")
         self.messages: dict[str, str] = dict(data.get("messages", {}))
@@ -87,6 +90,9 @@ class LocalConversationLedger:
             "decisions": self.decisions,
             "shadow": self.shadow,
             "archive": self.archive,
+            "reviews": self.reviews,
+            "intent_shadow": self.intent_shadow,
+            "intent_baselines": self.intent_baselines,
             "meta": self.meta,
             "audit": self.audit,
             "messages": self.messages,
@@ -157,6 +163,41 @@ class LocalConversationLedger:
                 "shadow": dict(self.shadow),
                 "archive": dict(self.archive),
             }
+
+    def ci_reviews(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self.reviews)
+
+    def set_ci_review(self, field: str, raw: str) -> None:
+        with self._lock:
+            self.reviews[field] = raw
+        self._changed()
+
+    def ci_intent_shadow(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self.intent_shadow)
+
+    def set_ci_intent_shadow(self, field: str, raw: str) -> None:
+        with self._lock:
+            self.intent_shadow[field] = raw
+        self._changed()
+
+    def ci_intent_baselines(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self.intent_baselines)
+
+    def add_ci_intent_baseline(self, version: str, raw: str, expected_current: str | None) -> None:
+        from translog_quote.domain.conversation.intent_baseline import CURRENT_FIELD
+        from translog_quote.errors import IllegalTransition
+
+        with self._lock:
+            if self.intent_baselines.get(CURRENT_FIELD) != expected_current:
+                raise IllegalTransition("The baseline changed; reload it.")
+            if version in self.intent_baselines or version == CURRENT_FIELD:
+                raise IllegalTransition("That baseline version already exists.")
+            self.intent_baselines[version] = raw
+            self.intent_baselines[CURRENT_FIELD] = version
+        self._changed()
 
     def ci_all_shadow(self) -> dict[str, DecisionRecord]:
         with self._lock:

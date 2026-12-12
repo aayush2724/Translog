@@ -32,6 +32,34 @@ class ConversationStorePort(Protocol):
         """One read of every latest shadow record (shadow-mode restart, §11.7)."""
         ...
 
+    def ci_reviews(self) -> dict[str, str]:
+        """Every shadow review (``ShadowReview`` JSON by ``decision|reviewer``),
+        one read at startup. Apart from every business record."""
+        ...
+
+    def set_ci_review(self, field: str, raw: str) -> None:
+        """Write one review; touches no other key."""
+        ...
+
+    def ci_intent_shadow(self) -> dict[str, str]:
+        """Every intent-shadow record (``IntentShadowRecord`` JSON by message id)."""
+        ...
+
+    def set_ci_intent_shadow(self, field: str, raw: str) -> None:
+        """Write one intent-shadow record; touches no other key (one HSET)."""
+        ...
+
+    def ci_intent_baselines(self) -> dict[str, str]:
+        """Every baseline version (``DriftBaseline`` JSON by version) and the
+        ``current`` pointer."""
+        ...
+
+    def add_ci_intent_baseline(self, version: str, raw: str, expected_current: str | None) -> None:
+        """Append ``version`` and make it current, atomically, only if the
+        current pointer is ``expected_current`` and ``version`` is new. Raises
+        ``IllegalTransition`` otherwise; nothing is ever overwritten."""
+        ...
+
     def ci_archive(self, decision_id: str) -> dict[str, Any] | None: ...
 
     def ci_messages(self, message_ids: tuple[str, ...]) -> dict[str, str]:

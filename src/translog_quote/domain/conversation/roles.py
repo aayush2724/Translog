@@ -34,8 +34,15 @@ class IdentityRegistry:
     #: Registered colleague address -> the DKIM signer domain for it.
     employees: dict[str, str] = field(default_factory=dict)
     company_domains: frozenset[str] = frozenset()
-    #: Reviewed automated senders (configured data).
+    #: Reviewed automated senders (configured data): addresses or ``@domain``.
     automated_senders: frozenset[str] = frozenset()
+    #: Counterparty address or ``@domain`` -> organisation id (Q6): one
+    #: organisation's addresses are the same counterparty. Never a fixed role.
+    aliases: dict[str, str] = field(default_factory=dict)
+
+    def organisation_of(self, address: str) -> str | None:
+        address = address.casefold()
+        return self.aliases.get(address) or self.aliases.get("@" + address.rpartition("@")[2])
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,11 +106,19 @@ def assign_role(
     domain = sender.rpartition("@")[2]
     if domain in registry.company_domains:
         return Role.UNVERIFIED_INTERNAL
-    if facts.automated or sender in registry.automated_senders:
+    if (
+        facts.automated
+        or sender in registry.automated_senders
+        or "@" + domain in registry.automated_senders
+    ):
         return Role.AUTOMATED
     if enquiry_client is None:
         return Role.CUSTOMER
     client = _address(enquiry_client)
+    organisation = registry.organisation_of(sender)
+    if organisation is not None and organisation == registry.organisation_of(client):
+        # A registered alias of the client's own organisation (Q6).
+        return Role.CUSTOMER
     if sender == client or (
         sender in {_address(a) for a in anchor_copied} and domain == client.rpartition("@")[2]
     ):

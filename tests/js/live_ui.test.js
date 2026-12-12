@@ -133,6 +133,7 @@ function load(fetchStub, options) {
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview, sectionAmbiguous," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
     " automationPanel, renderLiveIndicator, loadArchive, requestCard," +
+    " sectionConversation, sectionShadow, unresolvePanel, canMarkUnresolved," +
     " syncApprover: () => syncApprover && syncApprover()," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
@@ -2839,6 +2840,188 @@ checkAsync("history-only viewing blocks operational fetches after maintenance en
   eq(t.canDecide(), false, "history remains read only outside maintenance");
   await t.post("clarification/approve", {});
   eq(calls, 0, "no operational request");
+});
+
+/* --- conversation outcomes (M4) ------------------------------------------ */
+
+const HOSTILE = '<img src=x onerror="alert(1)">We accept & <b>confirm</b>';
+
+function businessBlock(overrides) {
+  return Object.assign({
+    statuses: {
+      "R-1": {
+        status: "QUOTED", owner: "customer", version: 3, last_decision_id: "d-2", closure: null,
+        suggestion: { decision_id: "s-1", level: "suggest", to: "ACCEPTED",
+          evidence: [{ message_id: "<m@x>", kind: "QUOTE_ACCEPTED", span: HOSTILE }] },
+      },
+      "R-7": { status: "DECLINED", owner: "none", version: 5, last_decision_id: "d-9",
+        closure: "d-9", suggestion: null },
+      "R-9": { status: "EXCLUDED", owner: "none", version: 2, last_decision_id: "d-4",
+        closure: null, suggestion: null },
+    },
+    selected_decisions: [
+      { decision_id: "d-1", level: "auto", from: "OPEN", to: "QUOTED", by: "system",
+        at: "2026-12-01T10:00:00+00:00", note: "", evidence: [] },
+      { decision_id: "d-2", level: "human", from: "QUOTED", to: "QUOTED", by: "opa@example.com",
+        actor_role: "employee", at: "2026-12-01T11:00:00+00:00", note: HOSTILE, evidence: [] },
+    ],
+  }, overrides);
+}
+
+function withBusiness(requests) {
+  return Object.assign(snapshotWith(requests, {}), { business: businessBlock() });
+}
+
+function pressAfterNote(t, rid, label) {
+  t.ui.busy = false;
+  t.sectionConversation({ request_id: rid }).find((n) => n.className === "conversation-note")
+    .fire("input", { target: { value: "Checked the thread." } });
+  t.sectionConversation({ request_id: rid }).findAll(isButton)
+    .find((b) => label.test(b.textContent)).fire("click");
+}
+
+function capture() {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(t.ui.snap) });
+  });
+  return { t, calls };
+}
+
+check("with the engine off (no business block) the desk and details are unchanged", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request()], {});
+  eq(t.sectionConversation({ request_id: "R-1" }), null, "no conversation section");
+  eq(t.canMarkUnresolved(request()), false, "no extra Mark as unresolved");
+});
+
+const SHADOW = {
+  decision_id: "d-shadow", to: "QUOTED", category: "x",
+  evidence: [{ message_id: "m1", kind: "quote", span: "We accept the rate.", source: "x" }],
+  reviews: [{ reviewer: "opa", verdict: "uncertain", note: "", at: "2026-12-01T10:00:00+00:00" }],
+};
+
+check("shadow review: only in the detail, only with a recommendation, and never on a card", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request()], {});
+  eq(t.sectionShadow({ request_id: "R-1" }), null, "nothing without shadow data");
+  t.ui.snap.shadow = Object.assign({}, SHADOW, { evidence: [] });
+  eq(t.sectionShadow({ request_id: "R-1" }), null, "a recommendation with no evidence is not shown");
+  t.ui.snap.shadow = SHADOW;
+  const section = t.sectionShadow({ request_id: "R-1" });
+  eq(/Shadow, not applied/.test(section.textContent), true, "labelled as not applied");
+  eq(/opa: uncertain/.test(section.textContent), true, "earlier assessments are listed");
+  const card = t.requestCard(request(), false);
+  eq(/Shadow/.test(card.textContent), false, "cards are unchanged");
+  t.renderDashboard();
+  eq(/Shadow/.test(t.holderFor("dashboard-list").textContent), false, "the list is unchanged");
+});
+
+check("shadow review: submit needs a verdict and evidence, then posts only the assessment", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(t.ui.snap) });
+  });
+  t.ui.snap = snapshotWith([request()], {});
+  t.ui.snap.shadow = SHADOW;
+  const pick = () => t.sectionShadow({ request_id: "R-1" });
+  const submit = () => pick().findAll(isButton).find((b) => /Record assessment/.test(b.textContent));
+  eq(Boolean(submit().attrs && submit().attrs.disabled), true, "disabled at first");
+  pick().find((n) => n.tagName === "select").fire("change", { target: { value: "correct" } });
+  eq(Boolean(submit().attrs && submit().attrs.disabled), true, "a verdict alone is not enough");
+  pick().find((n) => n.attrs && n.attrs.type === "checkbox").fire("change", { target: { checked: true } });
+  eq(Boolean(submit().attrs && submit().attrs.disabled), false, "verdict plus evidence enables it");
+  submit().fire("click");
+  eq(calls.length, 1, "one request");
+  eq(calls[0].url, "/api/live/shadow/assess", "the assessment endpoint only");
+  eq(calls[0].body.verdict, "correct", "verdict sent");
+  eq(JSON.stringify(calls[0].body.evidence), JSON.stringify(["m1"]), "evidence sent");
+  eq(calls[0].body.decision_id, "d-shadow", "names the recommendation seen");
+});
+
+check("with the engine on the dashboard gains no tiles or buttons", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request()], {});
+  t.renderDashboard();
+  const off = t.holderFor("dashboard-list").findAll(isButton).map((b) => b.textContent).join("|");
+  const t2 = load();
+  t2.ui.snap = withBusiness([request()]);
+  t2.renderDashboard();
+  const on = t2.holderFor("dashboard-list").findAll(isButton).map((b) => b.textContent).join("|");
+  eq(on, off, "same buttons on the dashboard");
+  eq(/Business status|Confirm|Restore|Reverse/.test(t2.holderFor("dashboard-list").textContent), false,
+    "no conversation controls on the dashboard");
+});
+
+check("evidence and notes are rendered as text, never markup; history is folded", () => {
+  const t = load();
+  t.ui.snap = withBusiness([request()]);
+  const section = t.sectionConversation({ request_id: "R-1" });
+  const quotes = section.findAll((n) => n.tagName === "blockquote");
+  eq(quotes.length >= 1, true, "evidence shown");
+  eq(quotes[0].textContent, HOSTILE, "the span verbatim, as text");
+  eq(section.findAll((n) => n.tagName === "img" || n.tagName === "b").length, 0, "no element from text");
+  const history = section.find((n) => n.className === "decision-history");
+  eq(history.tagName, "details", "history in a fold");
+  eq(history.attrs.open === undefined, true, "closed by default");
+  eq(/By a person/.test(section.textContent) && /Automatic/.test(section.textContent), true,
+    "automatic and human decisions are badged");
+});
+
+check("confirm needs a note, then posts the suggestion with the row version", () => {
+  const { t, calls } = capture();
+  t.ui.snap = withBusiness([request()]);
+  t.sectionConversation({ request_id: "R-1" }).findAll(isButton)
+    .find((b) => /^Confirm ACCEPTED/.test(b.textContent)).fire("click");
+  eq(calls.length, 0, "no post without a note");
+  eq(/Say why/.test(t.ui.error || ""), true, "asks for a note");
+  pressAfterNote(t, "R-1", /^Confirm ACCEPTED/);
+  eq(calls.length, 1, "one post");
+  eq(calls[0].url, "/api/live/conversation/confirm", "endpoint");
+  eq(calls[0].body.suggestion_id, "s-1", "suggestion");
+  eq(calls[0].body.expected_version, 3, "expected version");
+  eq(calls[0].body.request_id, "R-1", "request");
+  eq("by" in calls[0].body, false, "no typed name: the sign-in is the identity");
+});
+
+check("corrections are advanced, inside details: restore an excluded request", () => {
+  const { t, calls } = capture();
+  t.ui.snap = withBusiness([request()]);
+  const section = t.sectionConversation({ request_id: "R-9" });
+  const fold = section.find((n) => n.className === "advanced-corrections");
+  eq(fold.tagName, "details", "corrections folded");
+  pressAfterNote(t, "R-9", /^Restore as enquiry/);
+  eq(calls[0].url, "/api/live/excluded/restore", "endpoint");
+  eq(calls[0].body.request_id, "R-9", "request");
+});
+
+check("Mark as unresolved on an automatic closure reverses that decision", () => {
+  const { t, calls } = capture();
+  t.ui.snap = withBusiness([request({ request_id: "R-7" })]);
+  const row = request({ request_id: "R-7", can_mark_unresolved: false });
+  eq(t.canMarkUnresolved(row), true, "offered for the engine's closure");
+  t.ui.unresolveReason = "The customer is still deciding.";
+  const panel = t.unresolvePanel(row);
+  eq(panel.findAll(isInput).length, 0, "no typed name: the sign-in is the identity");
+  panel.findAll(isButton).find((b) => /^Confirm: mark unresolved/.test(b.textContent)).fire("click");
+  eq(calls.length, 1, "one post");
+  eq(calls[0].url, "/api/live/conversation/reverse", "reverses, not a legacy reopen");
+  eq(calls[0].body.decision_id, "d-9", "the closing decision");
+  eq(calls[0].body.expected_version, 5, "row version");
+  eq(calls[0].body.note, "The customer is still deciding.", "the reason is the note");
+});
+
+check("Mark as unresolved without an engine closure keeps the legacy reopen", () => {
+  const { t, calls } = capture();
+  t.ui.snap = snapshotWith([request()], {});
+  t.ui.approver = "Ana";
+  t.ui.unresolveReason = "Client wrote again.";
+  t.unresolvePanel(request({ can_mark_unresolved: true })).findAll(isButton)
+    .find((b) => /^Confirm: mark unresolved/.test(b.textContent)).fire("click");
+  eq(calls[0].url, "/api/live/request/mark-unresolved", "legacy endpoint");
+  eq(calls[0].body.by, "Ana", "typed name");
 });
 
 (async () => {

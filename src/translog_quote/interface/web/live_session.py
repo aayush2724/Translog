@@ -123,7 +123,7 @@ from translog_quote.pipeline.inbound import INTENT_REVIEW_PHRASE, NEW_ENQUIRY
 
 if TYPE_CHECKING:
     import datetime
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from translog_quote.config import GmailAccount, Settings
@@ -299,6 +299,10 @@ class LiveRequest:
     reconciliation: Reconciliation | None = None
     #: A person's confirmation that a held message is a genuine enquiry (counts it, claims nothing).
     intent_confirmation: IntentConfirmation | None = None
+    #: The conversation engine's status row (M4), set in memory from the
+    #: analyzer's rows only while the engine is on; ``None`` otherwise, so every
+    #: desk rule is then exactly the legacy one. Never persisted.
+    conversation: Any = None
 
     last_manual_email: tuple[str, str, str] | None = None
     """The (recipient, subject, body) of the most recent operator-sent manual
@@ -499,6 +503,9 @@ class LiveSession:
     client's enquiry.
     """
 
+    #: The cached ``ci:decisions`` read (engine on only); ``None`` means stale.
+    _decisions_cache: tuple[Any, ...] | None = None
+
     def __init__(
         self,
         settings: Settings,
@@ -588,6 +595,15 @@ class LiveSession:
             extractor if extractor is not None else bootstrap.build_extractor(settings)
         )
 
+        # M5: in shadow, the candidate intent engine watches beside regex, which
+        # stays authoritative. Passed only then, so every other construction (and
+        # every test stub of the builder) is exactly as before.
+        shadow_intent: dict[str, Any] = {}
+        self._usage: Any = None
+        self._conversation_observer_cache: list[Any] = []
+        if self._conversation_mode == "shadow":
+            self._usage = bootstrap.build_usage_meter()
+            shadow_intent["intent_decider"] = self._build_intent_shadow()
         self._router = bootstrap.build_inbound_router(
             settings,
             new_request_id=(
@@ -603,6 +619,7 @@ class LiveSession:
             # A place the client must name more precisely is asked in the same
             # draft as anything else missing, not a round later.
             place_check=self._unresolved_places,
+            **shadow_intent,
         )
         self._gate = bootstrap.build_recorded_approval()
         self._quotation: QuotationStage = bootstrap.build_quotation_stage(
@@ -716,6 +733,240 @@ class LiveSession:
         self._engine_seen: dict[str, tuple[int, datetime.datetime]] = {}
         if self._conversation_mode != "off":
             self._engine = self._build_conversation_engine()
+            if self._engine is not None:
+                # Restored excluded requests route again (needs the rows).
+                self._restore_reconciliations()
+
+    def _conversation_observer(self) -> Any:
+        """One model client per mailbox, shared by the analyzer and the intent
+        shadow, so the usage meter sees every call."""
+        if not self._conversation_observer_cache:
+            self._conversation_observer_cache.append(
+                bootstrap.build_conversation_observer(self._settings, self._usage)
+            )
+        return self._conversation_observer_cache[0]
+
+    def _build_intent_shadow(self) -> Any:
+        conversation = self._settings.conversation
+        gmail = self._settings.gmail
+        return bootstrap.build_intent_shadow_decider(
+            observer=self._conversation_observer(),
+            sink=self._record_intent_shadow,
+            clock=self._clock,
+            meter=self._usage,
+            registry=(
+                bootstrap.load_conversation_registry(conversation.registry_path)
+                if conversation.registry_path is not None
+                else None
+            ),
+            employees=dict(gmail.employee_review_addresses),
+            company_domains=tuple(gmail.company_domains),
+            max_model_calls_per_day=conversation.max_model_calls_per_account_per_day,
+        )
+
+    def _record_intent_shadow(self, record: Any) -> None:
+        """The one write of intent shadow: its own ``ci:intent-shadow`` hash."""
+        write = getattr(self._durable, "set_ci_intent_shadow", None)
+        if callable(write):
+            write(record.message_id, record.model_dump_json())
+
+    @property
+    def intent_shadow_active(self) -> bool:
+        """Whether this mailbox runs the intent shadow (effective mode, so a
+        mailbox that is off or not allowed fails closed)."""
+        return self._conversation_mode == "shadow"
+
+    def intent_shadow_view(self, query: Mapping[str, object] | None = None) -> dict[str, Any]:
+        """Intent-shadow readings with evidence, reviews, coverage and drift, for a
+        signed-in reviewer. Two ledger reads on demand (never in a poll); nothing
+        is written. ``query`` may name a ``filter`` (``intent_review.FILTERS``), a
+        ``since``/``until`` window (ISO times), and a ``previous`` class map and
+        ``baseline`` metrics from an earlier period for the flip rate and alerts.
+        Coverage and drift are over the window, before the filter."""
+        from translog_quote.domain.conversation.intent_shadow import IntentShadowRecord
+        from translog_quote.pipeline.conversation import intent_drift as drift
+        from translog_quote.pipeline.conversation import intent_review as review
+
+        if not self.intent_shadow_active:
+            raise LiveSequenceError(LiveSession.ENGINE_OFF)
+        q = query or {}
+        name = str(q.get("filter") or "all")
+        if name not in review.FILTERS:
+            raise LiveSequenceError("Unknown filter.")
+        try:
+            since, until = (
+                _datetime.fromisoformat(str(q[k])) if q.get(k) else None
+                for k in ("since", "until")
+            )
+        except ValueError as exc:
+            raise LiveSequenceError("Dates must be ISO 8601.") from exc
+        previous = q.get("previous")
+        baseline = q.get("baseline")
+        records = sorted(
+            drift.in_window(
+                (
+                    IntentShadowRecord.model_validate_json(raw)
+                    for raw in self._ci_store.ci_intent_shadow().values()
+                ),
+                since,
+                until,
+            ),
+            key=lambda r: r.message_id,
+        )
+        reviews = review.parse_reviews(self._ci_store.ci_reviews())
+        approved = drift.current_baseline(self._ci_store.ci_intent_baselines())
+        current = drift.metrics(
+            records,
+            reviews,
+            previous={str(k): str(v) for k, v in previous.items()}
+            if isinstance(previous, dict)
+            else (dict(approved.classes) if approved is not None else None),
+        )
+        rows = [
+            {
+                "message_id": r.message_id,
+                "decision_id": review.decision_id(r),
+                "at": r.at.isoformat() if r.at else None,
+                "state": review.state_of(r),
+                "regex_intent": r.regex_intent,
+                "candidate_kind": r.candidate_kind,
+                "candidate_rule": r.candidate_rule,
+                "model_outcome": r.model_outcome,
+                "failure": r.failure,
+                "prediction": review.is_prediction(r),
+                "terminal_target": review.is_terminal_target(r),
+                "disagrees": r.disagrees,
+                "needs_review": review.needs_review(r),
+                "evidence": [
+                    {"message_id": e.message_id, "kind": e.kind, "span": e.span}
+                    for e in r.evidence
+                ],
+                "reviews": [
+                    {"reviewer": v.reviewer, "verdict": v.verdict, "note": v.note}
+                    for v in review.reviews_of(r, reviews)
+                ],
+            }
+            for r in records
+            if review.matches(r, name, reviews)
+        ]
+        return {
+            "account": self.account.account_id if self.account is not None else "",
+            "filter": name,
+            "filters": list(review.FILTERS),
+            "coverage": review.coverage(records, reviews).as_json(),
+            "drift": {
+                "metrics": current,
+                "alerts": drift.alerts(
+                    current,
+                    baseline
+                    if isinstance(baseline, dict)
+                    else (dict(approved.metrics) if approved is not None else {}),
+                ),
+                "baseline": drift.baseline_summary(approved),
+                "classes": drift.classes(records),
+                "retention": drift.retention_plan(records, reviews, now=self._clock.now()),
+            },
+            "readings": rows,
+        }
+
+    def intent_shadow_set_baseline(self, body: Mapping[str, object], *, actor: str) -> str:
+        """Approve the current window's figures as a new drift baseline version.
+        An explicit action (the server allows it to an admin with a reason); it
+        names the version it replaces, and a stale or repeated one is refused."""
+        from translog_quote.domain.conversation.intent_shadow import IntentShadowRecord
+        from translog_quote.pipeline.conversation import intent_drift as drift
+        from translog_quote.pipeline.conversation import intent_review as review
+
+        if not self.intent_shadow_active:
+            raise LiveSequenceError(LiveSession.ENGINE_OFF)
+        if "expected_current" not in body:
+            raise LiveSequenceError("Name the baseline you are replacing (or none).")
+        expected = body.get("expected_current")
+        reason = " ".join(str(body.get("reason") or "").split())
+        if not reason:
+            raise LiveSequenceError("A baseline needs a reason.")
+        try:
+            since, until = (
+                _datetime.fromisoformat(str(body[k])) if body.get(k) else None
+                for k in ("since", "until")
+            )
+        except ValueError as exc:
+            raise LiveSequenceError("Dates must be ISO 8601.") from exc
+        stored = self._ci_store.ci_intent_baselines()
+        records = drift.in_window(
+            (
+                IntentShadowRecord.model_validate_json(raw)
+                for raw in self._ci_store.ci_intent_shadow().values()
+            ),
+            since,
+            until,
+        )
+        if not records:
+            raise LiveSequenceError("There are no readings in that window to baseline.")
+        version = drift.next_version(stored)
+        made = drift.build_baseline(
+            records,
+            review.parse_reviews(self._ci_store.ci_reviews()),
+            version=version,
+            supersedes=str(expected) if expected else None,
+            since=since,
+            until=until,
+            approved_by=actor,
+            reason=reason[:500],
+            now=self._clock.now(),
+        )
+        try:
+            self._ci_store.add_ci_intent_baseline(
+                version, made.model_dump_json(), str(expected) if expected else None
+            )
+        except IllegalTransition as exc:
+            raise LiveSequenceError(str(exc)) from exc
+        return version
+
+    def intent_shadow_assess(
+        self,
+        body: dict[str, object],
+        *,
+        actor: str,
+        attribution: dict[str, str | bool | int],
+    ) -> None:
+        """One reviewer's verdict on one intent-shadow reading. Writes
+        ``ci:reviews`` and nothing else; applies nothing."""
+        from translog_quote.pipeline.conversation import intent_review as review
+        from translog_quote.pipeline.conversation.shadow_review import ReviewRefusedError
+
+        if not self.intent_shadow_active:
+            raise ReviewRefusedError(409, LiveSession.ENGINE_OFF)
+        raw_evidence = body.get("evidence")
+        review.assess(
+            self._ci_store,
+            message_id=str(body.get("message_id") or ""),
+            decision=str(body.get("decision_id") or ""),
+            reviewer=actor,
+            verdict=str(body.get("verdict") or ""),
+            evidence_ids=tuple(str(m) for m in raw_evidence)
+            if isinstance(raw_evidence, list)
+            else (),
+            note=str(body.get("note") or ""),
+            attribution=attribution,
+            now=self._clock.now(),
+        )
+
+    def shadow_usage(self) -> dict[str, int]:
+        """Model calls, tokens and milliseconds spent by shadow so far (counts
+        only; this mailbox, this process)."""
+        if self._usage is None:
+            return {}
+        s = self._usage.snapshot()
+        return {
+            "calls": s.calls,
+            "failures": s.failures,
+            "prompt_tokens": s.prompt_tokens,
+            "completion_tokens": s.completion_tokens,
+            "latency_ms": s.latency_ms,
+            "timeouts": s.timeouts,
+            "throttled": s.throttled,
+        }
 
     @property
     def _ci_store(self) -> Any:
@@ -724,7 +975,38 @@ class LiveSession:
 
     @property
     def _conversation_mode(self) -> str:
-        return str(self._settings.conversation.mode)
+        """This mailbox's effective engine mode. Shadow (M5) applies only to an
+        allowed slot and only with its prerequisites; otherwise ``off``."""
+        conversation = self._settings.conversation
+        mode = str(conversation.mode)
+        if mode != "shadow":
+            return mode
+        missing = conversation.shadow_missing()
+        if missing:
+            if not getattr(self, "_shadow_refusal_logged", False):
+                self._shadow_refusal_logged = True
+                _log.error(
+                    "Conversation shadow mode is requested but missing %s; the engine stays off.",
+                    ", ".join(missing),
+                )
+            return "off"
+        slot = self.account.account_id if self.account is not None else ""
+        return "shadow" if slot in conversation.shadow_accounts else "off"
+
+    @property
+    def _engine_surfaces(self) -> bool:
+        """Whether the engine's results reach the desk and its actions. Never in
+        shadow: shadow records only and applies nothing (plan §10.2)."""
+        return self._engine is not None and str(self._settings.conversation.mode) != "shadow"
+
+    def shadow_invariant_violations(self) -> tuple[Any, ...]:
+        """Audit events that applied a shadow decision to a request (must be
+        none). One ledger read, on demand only; never part of a poll."""
+        from translog_quote.pipeline.conversation.invariants import shadow_state_changes
+
+        if self._engine is None:
+            return ()
+        return tuple(shadow_state_changes(self.audit.events, tuple(self._ci_store.ci_decisions())))
 
     def _build_conversation_engine(self) -> Any:
         """The analyzer for this mailbox, or ``None`` when the mailbox or the
@@ -754,7 +1036,12 @@ class LiveSession:
             employees=dict(gmail.employee_review_addresses),
             company_domains=tuple(gmail.company_domains),
             sent_budget=self._settings.conversation.sent_budget,
-            observer=bootstrap.build_conversation_observer(self._settings),
+            registry=(
+                bootstrap.load_conversation_registry(self._settings.conversation.registry_path)
+                if self._settings.conversation.registry_path is not None
+                else None
+            ),
+            observer=self._conversation_observer(),
             max_model_calls=self._settings.conversation.max_model_calls_per_account_per_day,
             gates=self._conversation_gates,
             desk_facts=self._conversation_desk_facts,
@@ -865,6 +1152,7 @@ class LiveSession:
                 if not thread_id:
                     continue
                 analysis, outcome = self._engine.run(rid, thread_id=thread_id)
+                self._decisions_cache = None
             except TranslogError as exc:
                 self.last_poll_error = type(exc).__name__
                 return
@@ -895,9 +1183,235 @@ class LiveSession:
             self._draft_snapshots.pop(request.request_id, None)
             self._drafts_to_save.discard(request.request_id)
 
-    def _business_status(self, request_id: str) -> Any:
-        """The stored business status, read only while the engine is on."""
+    #: The §12.2 conversation actions a signed-in person may take.
+    CONVERSATION_ACTIONS = frozenset(
+        {"confirm", "reject", "override", "reverse", "link", "unlink", "restore"}
+    )
+    ENGINE_OFF = "The conversation engine is off. Nothing was changed."
+
+    @property
+    def conversation_enabled(self) -> bool:
+        """Whether §12.2 conversation actions can run (the engine is on and is
+        not in shadow, where nothing is applied or shown)."""
+        return self._engine_surfaces
+
+    @property
+    def shadow_review_active(self) -> bool:
+        """Whether this mailbox runs shadow mode (so its recommendations can be
+        assessed). ``off`` and every non-shadow mode answer False: fail closed."""
+        return self._engine is not None and self._engine.mode == "shadow"
+
+    def shadow_view(self, request_id: str) -> dict[str, Any] | None:
+        """The read-only "Shadow, not applied" block for the request's detail
+        pane, from the analyzer's held copy (no Redis command), or ``None`` when
+        this mailbox is not in shadow or the recommendation has no evidence."""
+        from translog_quote.pipeline.conversation.shadow_review import reviewable
+
+        if not self.shadow_review_active or not reviewable(self._engine, request_id):
+            return None
+        record = self._engine.shadow_records[request_id]
+        return {
+            "decision_id": record.decision_id,
+            "to": record.to_status.value,
+            "category": record.category,
+            "evidence": [
+                {"message_id": e.message_id, "kind": e.kind, "span": e.span, "source": e.source}
+                for e in record.evidence
+                if e.message_id
+            ],
+            "reviews": [
+                {
+                    "reviewer": r.reviewer,
+                    "verdict": r.verdict,
+                    "note": r.note,
+                    "at": r.at.isoformat() if r.at else None,
+                }
+                for r in self._engine.reviews.values()
+                if r.decision_id == record.decision_id
+            ],
+        }
+
+    def shadow_assess(
+        self,
+        body: dict[str, object],
+        *,
+        actor: str,
+        attribution: dict[str, str | bool | int],
+    ) -> None:
+        """Record one reviewer's assessment of the current shadow recommendation.
+        Writes ``ci:reviews`` and nothing else; applies nothing."""
+        from translog_quote.pipeline.conversation.shadow_review import ReviewRefusedError, assess
+
+        if not self.shadow_review_active:
+            raise ReviewRefusedError(409, LiveSession.ENGINE_OFF)
+        raw_evidence = body.get("evidence")
+        evidence = tuple(str(m) for m in raw_evidence) if isinstance(raw_evidence, list) else ()
+        assess(
+            self._engine,
+            request_id=str(body.get("request_id") or ""),
+            decision_id=str(body.get("decision_id") or ""),
+            reviewer=actor,
+            verdict=str(body.get("verdict") or ""),
+            evidence_ids=evidence,
+            note=str(body.get("note") or ""),
+            attribution=attribution,
+            now=self._clock.now(),
+        )
+
+    def conversation_request_of(self, body: dict[str, object]) -> str | None:
+        """The request a conversation action is about, without writing
+        anything: named directly, or through the decision it acts on. Used by
+        the server for mailbox authorisation before the action runs."""
+        rid = body.get("request_id")
+        if isinstance(rid, str) and rid:
+            return rid
+        decision_id = body.get("suggestion_id") or body.get("decision_id")
+        if self._engine is None or not isinstance(decision_id, str):
+            return None
+        found = next(
+            (d for d in self.conversation_decisions() if d.decision_id == decision_id), None
+        )
+        return found.request_id if found is not None else None
+
+    def conversation_action(
+        self,
+        kind: str,
+        body: dict[str, object],
+        *,
+        actor: str,
+        attribution: dict[str, str | bool | int],
+    ) -> Any:
+        """One §12.2 action by an authenticated person (the server checked the
+        identity and the mailbox). Refused, with nothing read or written, while
+        the engine is off. Every decision is a ``human`` record carrying the
+        actor, slot, role and reason (§12.5); each can be reversed."""
+        if kind not in self.CONVERSATION_ACTIONS:
+            raise LiveSequenceError("Unknown conversation action.")
         if self._engine is None:
+            raise LiveSequenceError(self.ENGINE_OFF)
+        from translog_quote.domain.conversation.status import BusinessStatus
+        from translog_quote.errors import IllegalTransition
+        from translog_quote.pipeline.conversation.actions import ConversationActions
+
+        version = body.get("expected_version")
+        if not isinstance(version, int) or isinstance(version, bool) or version < 0:
+            raise LiveSequenceError("expected_version is required.")
+        note = str(body.get("note", "") or "")
+        actions = ConversationActions(
+            self._ci_store,
+            self._clock,
+            account_id=self.account.state_id if self.account is not None else "",
+            attribution=attribution,
+        )
+        try:
+            if kind == "confirm":
+                suggestion = str(body.get("suggestion_id", ""))
+                rid = self.conversation_request_of({"suggestion_id": suggestion}) or ""
+                stored = self._durable.get_request(rid)
+                record = actions.confirm(
+                    suggestion,
+                    by=actor,
+                    note=note,
+                    expected_version=version,
+                    gates=self._conversation_gates(stored) if stored is not None else None,
+                )
+            elif kind == "reject":
+                record = actions.reject(
+                    str(body.get("suggestion_id", "")),
+                    by=actor,
+                    note=note,
+                    expected_version=version,
+                )
+            elif kind == "override":
+                try:
+                    to_status = BusinessStatus(str(body.get("to_status", "")))
+                except ValueError as exc:
+                    raise LiveSequenceError("Unknown business status.") from exc
+                owner = str(body.get("owner", "us"))
+                if owner not in ("us", "customer", "none", "unknown"):
+                    raise LiveSequenceError("Unknown owner.")
+                record = actions.override(
+                    str(body.get("request_id", "")),
+                    to_status=to_status,
+                    owner=owner,  # type: ignore[arg-type]
+                    by=actor,
+                    note=note,
+                    reason_category=str(body.get("reason_category", "")),
+                    expected_version=version,
+                )
+            elif kind == "reverse":
+                record = actions.reverse(
+                    str(body.get("decision_id", "")), by=actor, note=note, expected_version=version
+                )
+            elif kind == "link":
+                record = actions.link(
+                    str(body.get("request_id", "")),
+                    canonical_request_id=str(body.get("canonical_request_id", "")),
+                    by=actor,
+                    note=note,
+                    expected_version=version,
+                )
+            elif kind == "unlink":
+                record = actions.unlink(
+                    str(body.get("request_id", "")), by=actor, note=note, expected_version=version
+                )
+            else:
+                record = actions.restore(
+                    str(body.get("request_id", "")), by=actor, note=note, expected_version=version
+                )
+        except IllegalTransition as exc:
+            raise LiveSequenceError(str(exc)) from exc
+        self._after_conversation_decision(record)
+        return record
+
+    def _after_conversation_decision(self, record: Any) -> None:
+        """Bring this session's memory in line with a committed decision."""
+        from translog_quote.domain.conversation.status import BusinessStatus
+
+        self._decisions_cache = None
+        rid = record.request_id
+        row = self._ci_store.ci_status(rid)
+        if row is not None:
+            self._engine.rows[rid] = row
+            if row.successor_request_id and row.successor_request_id not in self.requests:
+                successor = self._durable.get_request(row.successor_request_id)
+                if successor is not None:
+                    self._working.save_request(successor)
+                    self.requests[successor.request_id] = self._restored_request(successor, None)
+        if record.workflow_effect is not None and rid in self.requests:
+            self._mirror_decision(self.requests[rid])
+        request = self.requests.get(rid)
+        legacy = getattr(request, "reconciliation", None)
+        if row is not None and legacy is not None and legacy.kind == "non_quotation":
+            # Routing follows the status, the same rule as at start: restored
+            # correspondence routes like any enquiry again (§15.4), and a
+            # reversed restore is blocked again, so reversal is real.
+            if row.status is BusinessStatus.EXCLUDED:
+                self._router.non_quotation_ids.add(rid)
+            else:
+                self._router.non_quotation_ids.discard(rid)
+
+    def conversation_rows(self) -> dict[str, Any] | None:
+        """The analyzer's in-memory status rows, or ``None`` while the engine is
+        off. No Redis command: the rows are held by the analyzer."""
+        return self._engine.rows if self._engine_surfaces else None
+
+    def conversation_decisions(self) -> tuple[Any, ...]:
+        """This mailbox's decision history, read once and kept until a decision
+        is committed here (an engine run, a desk action or a mirrored legacy
+        review). Empty, with nothing read, while the engine is off."""
+        if not self._engine_surfaces:
+            return ()
+        cached = self._decisions_cache
+        if cached is None:
+            cached = tuple(self._ci_store.ci_decisions())
+            self._decisions_cache = cached
+        return cached
+
+    def _business_status(self, request_id: str) -> Any:
+        """The stored business status, read only while the engine is on and
+        not in shadow."""
+        if not self._engine_surfaces:
             return None
         row = self._ci_store.ci_status(request_id)
         return row.status if row is not None else None
@@ -2605,8 +3119,16 @@ class LiveSession:
             except LinkIntegrityError as exc:
                 raise LiveSequenceError(f"Conversation link invalid: {exc}") from exc
         self._router.followup_aliases = aliases
+        engine = getattr(self, "_engine", None)
+        restored = (
+            {rid for rid, row in engine.rows.items() if row.status.value != "EXCLUDED"}
+            if engine is not None
+            else set()
+        )
         self._router.non_quotation_ids = {
-            rid for rid, decision in reviews.items() if decision.kind == "non_quotation"
+            rid
+            for rid, decision in reviews.items()
+            if decision.kind == "non_quotation" and rid not in restored
         }
 
     def reconciliation_revision(self, request_id: str) -> str | None:
@@ -2672,6 +3194,24 @@ class LiveSession:
         self.requests[request_id].reconciliation = decision
         self.audit.events.append(event)  # already appended atomically to Redis
         self._restore_reconciliations()
+        if self._engine_surfaces:
+            # §12.2: mirrored into ci:decisions so the old and new views agree.
+            # Only while the engine is on: with it off, no ci:* command.
+            from translog_quote.pipeline.conversation.actions import ConversationActions
+
+            mirrored = ConversationActions(
+                self._ci_store,
+                self._clock,
+                account_id=self.account.state_id if self.account is not None else "",
+                attribution={"source": "request/reconcile"},
+            ).mirror_reconciliation(
+                request_id, kind=decision.kind, by=decision.by, note=decision.note
+            )
+            if mirrored is not None:
+                self._decisions_cache = None
+                row = self._ci_store.ci_status(request_id)
+                if row is not None:
+                    self._engine.rows[request_id] = row
         self._restore_intent_confirmations()
 
     def mark_unresolved(self, request_id: str, *, by: str, reason: str) -> LiveRequest:

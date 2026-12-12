@@ -605,6 +605,9 @@ def test_the_live_surfaces_are_closed_whitelists() -> None:
         "/live.css",
         "/live.js",
         "/favicon.svg",
+        # M5 shadow review: a separate page that reads and writes only shadow data.
+        "/shadow",
+        "/shadow.js",
     }
     assert set(_LIVE_ACTIONS) == {
         "poll",

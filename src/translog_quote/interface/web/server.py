@@ -23,7 +23,7 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as time_of_day
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote
 
 from translog_quote.domain.quotation import NotADecision
@@ -54,6 +54,7 @@ from translog_quote.interface.web.user_store import (
     build_user_store,
 )
 from translog_quote.observability import get_logger
+from translog_quote.pipeline.conversation.shadow_review import ReviewRefusedError
 from translog_quote.pipeline.outbound import DeliveryHeld
 
 if TYPE_CHECKING:
@@ -91,6 +92,10 @@ _LIVE_FILES: dict[str, tuple[str, str]] = {
     "/live.css": ("live.css", "text/css; charset=utf-8"),
     "/live.js": ("live.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    # M5: the intent-shadow review page. Separate from the desk; it reads and
+    # writes only through the shadow/intent-view and shadow/assess-intent routes.
+    "/shadow": ("shadow.html", "text/html; charset=utf-8"),
+    "/shadow.js": ("shadow.js", "text/javascript; charset=utf-8"),
 }
 
 #: The sign-in surface. Served WITHOUT authentication — it is how an operator
@@ -121,7 +126,7 @@ _PUBLIC_FILES: dict[str, tuple[str, str]] = {
 #: dashboard script turns into the same redirect. Both are the SAME table the
 #: gated static views serve, named here so the two rejection styles stay in one
 #: place and never diverge.
-_PAGE_PATHS: frozenset[str] = frozenset({"/", "/index.html", "/live.html"})
+_PAGE_PATHS: frozenset[str] = frozenset({"/", "/index.html", "/live.html", "/shadow"})
 
 #: The admin console. Its sign-in surface is public like the dashboard's (a
 #: static form and its script; `/app.css` and `/login.css` are already public);
@@ -594,6 +599,31 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
     "automation/pause": _live_pause_automation,
     "automation/resume": _live_resume_automation,
 }
+
+
+#: §12.2 conversation actions: route -> the session's action kind. Each needs an
+#: individually signed-in operator (D3, §12.5; owner decision 2026-12-09: the
+#: shared desk login is always refused) and is refused, with nothing read or
+#: written, while the conversation engine is off.
+_CONVERSATION_ACTIONS: dict[str, str] = {
+    "conversation/confirm": "confirm",
+    "conversation/reject": "reject",
+    "conversation/override": "override",
+    "conversation/reverse": "reverse",
+    "conversation/link": "link",
+    "conversation/unlink": "unlink",
+    "excluded/restore": "restore",
+}
+#: M5: a reviewer's assessment of a shadow recommendation. Same sign-in and mailbox
+#: rules as the actions above, but it writes only ``ci:reviews`` and applies nothing.
+_SHADOW_ASSESS = "shadow/assess"
+#: M5: the intent shadow's reading list with its review coverage (read-only), and a
+#: reviewer's verdict on one reading (writes ``ci:reviews`` only). Same sign-in and
+#: mailbox rules as ``_SHADOW_ASSESS``; the mailbox is named by ``account``.
+_INTENT_VIEW = "shadow/intent-view"
+_INTENT_ASSESS = "shadow/assess-intent"
+#: Approving a drift baseline: an admin, with a reason, naming the version replaced.
+_INTENT_BASELINE = "shadow/baseline"
 
 
 #: Read-only live POST routes: they compose and return something and change
@@ -1412,7 +1442,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     if is_admin:
                         snap["admin_summary"] = live_serialize.admin_mailboxes_summary(live)
             snap["is_admin"] = is_admin
+            snap["shadow_review"] = self._shadow_review_open(live, slot, is_admin)
             self._annotate_history(snap, live, slot)
+            self._attach_shadow(snap, live, selected, slot, is_admin)
             self._send_json(snap)
             return
 
@@ -1609,7 +1641,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/live/"):
             name = path.removeprefix("/api/live/")
-            if name in _LIVE_READS:
+            if name in {_INTENT_VIEW, _INTENT_ASSESS, _INTENT_BASELINE}:
+                self._do_intent_shadow(name)
+            elif name in _CONVERSATION_ACTIONS or name == _SHADOW_ASSESS:
+                self._do_conversation_post(name)
+            elif name in _LIVE_READS:
                 self._do_live_preview()
             else:
                 self._do_live_post(name)
@@ -2361,6 +2397,240 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # page reports that the server did not respond — which is both
             # wrong and unactionable. The class name is safe and says enough.
             _log.exception("Unhandled failure in live action %s", name)
+            self._send_json({"error": type(exc).__name__}, status=500)
+
+    def _conversation_actor(self) -> tuple[str, str | None, bool] | None:
+        """(username, slot, is_admin) of the individually signed-in operator,
+        or ``None`` for the shared desk login or an unsigned session."""
+        credential = self._dashboard_credential()
+        if credential is None:
+            return None
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        username = _session_username(cookie, credential.key)
+        if username is None:
+            return None
+        return username, self._session_slot(), self._is_admin_session()
+
+    def _attach_shadow(
+        self,
+        snap: dict[str, Any],
+        live: Any,
+        selected: str | None,
+        slot: str | None,
+        is_admin: bool,
+    ) -> None:
+        """The read-only shadow block, for the open request only and only for an
+        individually signed-in operator of its mailbox (an admin sees any). The
+        shared login, another mailbox and a mailbox not in shadow see nothing."""
+        view = getattr(live, "shadow_view", None)
+        actor = self._conversation_actor()
+        if not selected or view is None or actor is None or selected not in live.requests:
+            return
+        owner = (
+            live.account_of(selected)
+            if isinstance(live, MultiAccountSession)
+            else (live.account.account_id if live.account is not None else "")
+        )
+        if slot == owner or is_admin:
+            block = view(selected)
+            if block is not None:
+                snap["shadow"] = block
+
+    def _shadow_review_open(self, live: Any, slot: str | None, is_admin: bool) -> bool:
+        """Whether to show the Shadow review link: an individual sign-in whose
+        mailbox (any mailbox, for an admin) runs the intent shadow. A hint only;
+        every shadow request is authorised again on its own."""
+        if self._conversation_actor() is None:
+            return False
+        if isinstance(live, MultiAccountSession):
+            sessions = [
+                s for a, s in live.sessions.items() if is_admin or (slot is not None and a == slot)
+            ]
+        else:
+            sessions = [live]
+        return any(getattr(s, "intent_shadow_active", False) for s in sessions)
+
+    def _do_intent_shadow(self, name: str) -> None:
+        """The intent shadow for a reviewer: individual sign-in (401), the mailbox
+        (403), the engine mode (409). Reading changes nothing; a verdict writes
+        ``ci:reviews`` only."""
+        live = self._demo.live
+        if live is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        actor = self._conversation_actor()
+        if actor is None:
+            self._send_json(
+                {"error": "Shadow review needs your own sign-in. The shared desk login cannot."},
+                status=401,
+            )
+            return
+        username, slot, is_admin = actor
+        if name == _INTENT_ASSESS and body.get("by") not in (None, username):
+            self._send_json({"error": "A decision is recorded under your own sign-in."}, status=403)
+            return
+        if isinstance(live, MultiAccountSession):
+            account = str(body.get("account") or slot or "")
+        else:
+            account = live.account.account_id if live.account is not None else ""
+        own = slot is not None and slot == account
+        reason = " ".join(str(body.get("reason") or body.get("note") or "").split())
+        if not own and not is_admin:
+            self._send_json({"error": "unauthorized"}, status=403)
+            return
+        if name == _INTENT_ASSESS and not own and not reason:
+            self._send_json({"error": "A review in another mailbox needs a reason."}, status=403)
+            return
+        if name == _INTENT_BASELINE and not (is_admin and reason):
+            self._send_json(
+                {"error": "Approving a baseline needs an administrator and a reason."}, status=403
+            )
+            return
+        attribution: dict[str, str | bool | int] = {
+            "actor": username,
+            "actor_slot": slot or "",
+            "actor_role": "admin" if is_admin else "employee",
+            "request_slot": account,
+            "cross_mailbox": not own,
+        }
+        if reason:
+            attribution["reason"] = reason[:500]
+        try:
+            with self._demo.lock:
+                session: Any = (
+                    live.intent_shadow_session(account)
+                    if isinstance(live, MultiAccountSession)
+                    else live
+                )
+                if not getattr(session, "intent_shadow_active", False):
+                    self._send_json({"error": LiveSession.ENGINE_OFF}, status=409)
+                    return
+                if name == _INTENT_ASSESS:
+                    session.intent_shadow_assess(body, actor=username, attribution=attribution)
+                elif name == _INTENT_BASELINE:
+                    session.intent_shadow_set_baseline(body, actor=username)
+                view = session.intent_shadow_view(body)
+            # Who looked at or changed review data, never what it says: no span,
+            # verdict note or message text reaches the log.
+            _log.info(
+                "shadow review %s by %s for mailbox %s (cross-mailbox: %s, %d readings shown)",
+                name.removeprefix("shadow/"),
+                username,
+                account,
+                not own,
+                len(view["readings"]),
+            )
+            self._send_json(view)
+        except ReviewRefusedError as exc:
+            self._send_json({"error": str(exc)}, status=exc.status)
+        except LiveSequenceError as exc:
+            self._send_json({"error": str(exc)}, status=409)
+
+    def _do_conversation_post(self, name: str) -> None:
+        """One §12.2 action. In order: individual identity (401), the engine
+        (409, nothing read), the named request and its mailbox (403), then the
+        action under the desk lock. A refusal changes nothing."""
+        live = self._demo.live
+        if live is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        actor = self._conversation_actor()
+        if actor is None:
+            self._send_json(
+                {
+                    "error": "Conversation decisions need your own sign-in. "
+                    "The shared desk login cannot make them."
+                },
+                status=401,
+            )
+            return
+        username, slot, is_admin = actor
+        by = body.get("by")
+        if by is not None and by != username:
+            self._send_json({"error": "A decision is recorded under your own sign-in."}, status=403)
+            return
+        shadow = name == _SHADOW_ASSESS
+        if not shadow and not getattr(live, "conversation_enabled", False):
+            self._send_json({"error": LiveSession.ENGINE_OFF}, status=409)
+            return
+        poller = self._demo.poller
+        try:
+            with self._demo.lock:
+                request_id = (
+                    str(body.get("request_id") or "")
+                    if shadow
+                    else live.conversation_request_of(body)
+                )
+                if request_id is None or request_id not in live.requests:
+                    self._send_json({"error": "Unknown request or decision."}, status=409)
+                    return
+                owner = (
+                    live.account_of(request_id)
+                    if isinstance(live, MultiAccountSession)
+                    else (live.account.account_id if live.account is not None else "")
+                )
+                own = slot is not None and slot == owner
+                # The desk sends its one required note; it is the reason for a
+                # cross-mailbox correction unless a separate reason is given.
+                reason = " ".join(str(body.get("reason") or body.get("note") or "").split())
+                if not own and not is_admin:
+                    self._send_json({"error": "unauthorized"}, status=403)
+                    return
+                if not own and not reason:
+                    self._send_json(
+                        {"error": "A correction in another mailbox needs a reason."}, status=403
+                    )
+                    return
+                if not self._live_history_scope_allows(live, slot, request_id):
+                    self._send_json({"error": "Historical mailbox is read-only."}, status=409)
+                    return
+                attribution: dict[str, str | bool | int] = {
+                    "actor": username,
+                    "actor_slot": slot or "",
+                    "actor_role": "admin" if is_admin else "employee",
+                    "request_slot": owner,
+                    "cross_mailbox": not own,
+                }
+                if reason:
+                    attribution["reason"] = reason[:500]
+                if shadow:
+                    if not hasattr(live, "shadow_assess"):
+                        self._send_json({"error": LiveSession.ENGINE_OFF}, status=409)
+                        return
+                    live.shadow_assess(body, actor=username, attribution=attribution)
+                else:
+                    live.conversation_action(
+                        _CONVERSATION_ACTIONS[name], body, actor=username, attribution=attribution
+                    )
+                snap = live_serialize.snapshot(
+                    live,
+                    selected=request_id,
+                    show_handler=False,
+                    account_filter=None if is_admin else slot,
+                )
+                if shadow:
+                    snap["shadow"] = live.shadow_view(request_id)
+                if poller is not None:
+                    from translog_quote.interface.web.live_poller import _make_frozen
+
+                    poller.frozen_session = _make_frozen(live)
+            self._send_json(snap)
+        except ReviewRefusedError as exc:
+            self._send_json({"error": str(exc)}, status=exc.status)
+        except LiveSequenceError as exc:
+            self._send_json({"error": str(exc)}, status=409)
+        except TranslogError as exc:
+            _log.warning("Conversation action %s failed: %s", name, exc, exc_info=True)
             self._send_json({"error": type(exc).__name__}, status=500)
 
     def _require_individual(self, body: dict[str, object]) -> bool:

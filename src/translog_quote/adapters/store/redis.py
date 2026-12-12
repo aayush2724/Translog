@@ -85,6 +85,9 @@ class RedisStore:
         self._ci_status_key = f"{STORE_NAMESPACE}:{account}:ci:status"
         self._ci_decisions_key = f"{STORE_NAMESPACE}:{account}:ci:decisions"
         self._ci_shadow_key = f"{STORE_NAMESPACE}:{account}:ci:shadow"
+        self._ci_reviews_key = f"{STORE_NAMESPACE}:{account}:ci:reviews"
+        self._ci_intent_shadow_key = f"{STORE_NAMESPACE}:{account}:ci:intent-shadow"
+        self._ci_intent_baseline_key = f"{STORE_NAMESPACE}:{account}:ci:intent-baseline"
         self._ci_archive_key = f"{STORE_NAMESPACE}:{account}:ci:archive"
         self._ci_meta_key = f"{STORE_NAMESPACE}:{account}:ci:meta"
         self._ci_messages_key = f"{STORE_NAMESPACE}:{account}:ci:messages"
@@ -502,6 +505,57 @@ class RedisStore:
             _text(field): DecisionRecord.model_validate_json(_text(value))
             for field, value in (self._client.hgetall(self._ci_shadow_key) or {}).items()
         }
+
+    def ci_reviews(self) -> dict[str, str]:
+        return {
+            _text(f): _text(v)
+            for f, v in (self._client.hgetall(self._ci_reviews_key) or {}).items()
+        }
+
+    def set_ci_review(self, field: str, raw: str) -> None:
+        self._client.hset(self._ci_reviews_key, field, raw)
+
+    def ci_intent_shadow(self) -> dict[str, str]:
+        return {
+            _text(f): _text(v)
+            for f, v in (self._client.hgetall(self._ci_intent_shadow_key) or {}).items()
+        }
+
+    def set_ci_intent_shadow(self, field: str, raw: str) -> None:
+        self._client.hset(self._ci_intent_shadow_key, field, raw)
+
+    def ci_intent_baselines(self) -> dict[str, str]:
+        return {
+            _text(f): _text(v)
+            for f, v in (self._client.hgetall(self._ci_intent_baseline_key) or {}).items()
+        }
+
+    def add_ci_intent_baseline(self, version: str, raw: str, expected_current: str | None) -> None:
+        """WATCH, compare the pointer, then HSETNX the version and HSET the pointer
+        in one MULTI/EXEC: an approved baseline is never overwritten."""
+        from redis.exceptions import WatchError
+
+        from translog_quote.domain.conversation.intent_baseline import CURRENT_FIELD
+
+        key = self._ci_intent_baseline_key
+        pipe = self._client.pipeline()
+        try:
+            pipe.watch(key)
+            current = pipe.hget(key, CURRENT_FIELD)
+            if (_text(current) if current else None) != expected_current:
+                raise IllegalTransition("The baseline changed; reload it.")
+            if version == CURRENT_FIELD or pipe.hexists(key, version):
+                raise IllegalTransition("That baseline version already exists.")
+            pipe.multi()
+            pipe.hsetnx(key, version, raw)
+            pipe.hset(key, CURRENT_FIELD, version)
+            created, _ = pipe.execute()
+            if not created:
+                raise IllegalTransition("That baseline version already exists.")
+        except WatchError as exc:
+            raise IllegalTransition("The baseline changed; reload it.") from exc
+        finally:
+            pipe.reset()
 
     def ci_archive(self, decision_id: str) -> dict[str, Any] | None:
         raw = self._client.hget(self._ci_archive_key, decision_id)
