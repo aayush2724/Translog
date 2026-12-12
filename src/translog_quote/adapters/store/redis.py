@@ -80,6 +80,7 @@ class RedisStore:
         self._ci_status_key = f"{STORE_NAMESPACE}:{account}:ci:status"
         self._ci_decisions_key = f"{STORE_NAMESPACE}:{account}:ci:decisions"
         self._ci_shadow_key = f"{STORE_NAMESPACE}:{account}:ci:shadow"
+        self._ci_reviews_key = f"{STORE_NAMESPACE}:{account}:ci:reviews"
         self._ci_archive_key = f"{STORE_NAMESPACE}:{account}:ci:archive"
         self._ci_meta_key = f"{STORE_NAMESPACE}:{account}:ci:meta"
         self._ci_messages_key = f"{STORE_NAMESPACE}:{account}:ci:messages"
@@ -451,6 +452,15 @@ class RedisStore:
             _text(field): DecisionRecord.model_validate_json(_text(value))
             for field, value in (self._client.hgetall(self._ci_shadow_key) or {}).items()
         }
+
+    def ci_reviews(self) -> dict[str, str]:
+        return {
+            _text(f): _text(v)
+            for f, v in (self._client.hgetall(self._ci_reviews_key) or {}).items()
+        }
+
+    def set_ci_review(self, field: str, raw: str) -> None:
+        self._client.hset(self._ci_reviews_key, field, raw)
 
     def ci_archive(self, decision_id: str) -> dict[str, Any] | None:
         raw = self._client.hget(self._ci_archive_key, decision_id)

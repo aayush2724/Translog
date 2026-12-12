@@ -481,6 +481,26 @@ class MultiAccountSession:
     def conversation_enabled(self) -> bool:
         return any(s.conversation_enabled for s in self.sessions.values())
 
+    @property
+    def shadow_review_active(self) -> bool:
+        return any(s.shadow_review_active for s in self.sessions.values())
+
+    def shadow_view(self, request_id: str) -> dict[str, Any] | None:
+        if request_id not in self.requests:
+            return None
+        return self._owner(request_id).shadow_view(request_id)
+
+    def shadow_assess(
+        self,
+        body: dict[str, object],
+        *,
+        actor: str,
+        attribution: dict[str, str | bool | int],
+    ) -> None:
+        self._owner(str(body.get("request_id") or "")).shadow_assess(
+            body, actor=actor, attribution=attribution
+        )
+
     def conversation_request_of(self, body: dict[str, object]) -> str | None:
         for session in self.sessions.values():
             if not session.conversation_enabled:

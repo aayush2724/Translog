@@ -939,6 +939,69 @@ class LiveSession:
         not in shadow, where nothing is applied or shown)."""
         return self._engine_surfaces
 
+    @property
+    def shadow_review_active(self) -> bool:
+        """Whether this mailbox runs shadow mode (so its recommendations can be
+        assessed). ``off`` and every non-shadow mode answer False: fail closed."""
+        return self._engine is not None and self._engine.mode == "shadow"
+
+    def shadow_view(self, request_id: str) -> dict[str, Any] | None:
+        """The read-only "Shadow, not applied" block for the request's detail
+        pane, from the analyzer's held copy (no Redis command), or ``None`` when
+        this mailbox is not in shadow or the recommendation has no evidence."""
+        from translog_quote.pipeline.conversation.shadow_review import reviewable
+
+        if not self.shadow_review_active or not reviewable(self._engine, request_id):
+            return None
+        record = self._engine.shadow_records[request_id]
+        return {
+            "decision_id": record.decision_id,
+            "to": record.to_status.value,
+            "category": record.category,
+            "evidence": [
+                {"message_id": e.message_id, "kind": e.kind, "span": e.span, "source": e.source}
+                for e in record.evidence
+                if e.message_id
+            ],
+            "reviews": [
+                {
+                    "reviewer": r.reviewer,
+                    "verdict": r.verdict,
+                    "note": r.note,
+                    "at": r.at.isoformat() if r.at else None,
+                }
+                for r in self._engine.reviews.values()
+                if r.decision_id == record.decision_id
+            ],
+        }
+
+    def shadow_assess(
+        self,
+        body: dict[str, object],
+        *,
+        actor: str,
+        attribution: dict[str, str | bool | int],
+    ) -> None:
+        """Record one reviewer's assessment of the current shadow recommendation.
+        Writes ``ci:reviews`` and nothing else; applies nothing."""
+        from translog_quote.pipeline.conversation.shadow_review import ReviewRefusedError, assess
+
+        if not self.shadow_review_active:
+            raise ReviewRefusedError(409, LiveSession.ENGINE_OFF)
+        raw_evidence = body.get("evidence")
+        evidence = tuple(str(m) for m in raw_evidence) if isinstance(raw_evidence, list) else ()
+        assess(
+            self._engine,
+            request_id=str(body.get("request_id") or ""),
+            decision_id=str(body.get("decision_id") or ""),
+            reviewer=actor,
+            verdict=str(body.get("verdict") or ""),
+            evidence_ids=evidence,
+            note=str(body.get("note") or ""),
+            attribution=attribution,
+            now=self._clock.now(),
+        )
+
     def conversation_request_of(self, body: dict[str, object]) -> str | None:
         """The request a conversation action is about, without writing
         anything: named directly, or through the decision it acts on. Used by

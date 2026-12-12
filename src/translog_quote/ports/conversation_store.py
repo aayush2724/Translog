@@ -32,6 +32,15 @@ class ConversationStorePort(Protocol):
         """One read of every latest shadow record (shadow-mode restart, §11.7)."""
         ...
 
+    def ci_reviews(self) -> dict[str, str]:
+        """Every shadow review (``ShadowReview`` JSON by ``decision|reviewer``),
+        one read at startup. Apart from every business record."""
+        ...
+
+    def set_ci_review(self, field: str, raw: str) -> None:
+        """Write one review; touches no other key."""
+        ...
+
     def ci_archive(self, decision_id: str) -> dict[str, Any] | None: ...
 
     def ci_messages(self, message_ids: tuple[str, ...]) -> dict[str, str]:
