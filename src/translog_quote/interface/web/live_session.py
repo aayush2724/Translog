@@ -51,7 +51,11 @@ from translog_quote.domain.conversation.employee_response import (
     blocks_automatic_delivery,
     prior_quotation_needs_review,
 )
-from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
+from translog_quote.domain.conversation.reconciliation import (
+    IntentConfirmation,
+    Reconciliation,
+    review_revision,
+)
 from translog_quote.domain.conversation.status import CLOSED_STATUSES, rate_result_applies
 from translog_quote.domain.email.facts import NO_FACTS, safe_header_text
 from translog_quote.domain.quotation import (
@@ -115,7 +119,7 @@ from translog_quote.interface.web.demonstration import (
 from translog_quote.interface.web.worker_alert import WorkerAlert
 from translog_quote.observability import get_logger
 from translog_quote.pipeline import RateSearchOutcome, RateSearchStage
-from translog_quote.pipeline.inbound import NEW_ENQUIRY
+from translog_quote.pipeline.inbound import INTENT_REVIEW_PHRASE, NEW_ENQUIRY
 
 if TYPE_CHECKING:
     import datetime
@@ -293,6 +297,8 @@ class LiveRequest:
     final_reply_text: str | None = None
     resolution_note: str | None = None
     reconciliation: Reconciliation | None = None
+    #: A person's confirmation that a held message is a genuine enquiry (counts it, claims nothing).
+    intent_confirmation: IntentConfirmation | None = None
 
     last_manual_email: tuple[str, str, str] | None = None
     """The (recipient, subject, body) of the most recent operator-sent manual
@@ -698,6 +704,7 @@ class LiveSession:
         )
         self._restore()
         self._restore_reconciliations()
+        self._restore_intent_confirmations()
         self._restore_held_replies()
         # The conversation outcome engine (plan M3). ``None`` while
         # ``conversation.mode`` is ``off``, which is the only value production
@@ -2516,6 +2523,48 @@ class LiveSession:
         if isinstance(revision, str) and revision:
             self._reply_checks[request.request_id] = revision
 
+    def _restore_intent_confirmations(self) -> None:
+        load = getattr(self._durable, "all_intent_confirmations", None)
+        for rid, confirmation in (load() if callable(load) else {}).items():
+            if rid in self.requests:
+                self.requests[rid].intent_confirmation = confirmation
+
+    def confirm_enquiry(
+        self, request_id: str, *, by: str, expected_revision: str, note: str = ""
+    ) -> None:
+        """A named person confirms a held message is a genuine quotation enquiry.
+
+        It is then counted as received and stays open and unpriced; no quotation or completion is
+        claimed. Persisted durably first, once, then applied here. Nothing is sent."""
+        request = self.requests.get(request_id)
+        apply = getattr(self._durable, "confirm_intent", None)
+        who = safe_header_text(by.strip(), 200)
+        if request is None or not callable(apply) or not who:
+            raise LiveSequenceError("Request cannot be confirmed")
+        if self.account is not None and not request_id.startswith(self.account.account_id + ":"):
+            raise LiveSequenceError("Mailbox ownership mismatch")
+        if (
+            request.intent_confirmation is not None
+            or request.reconciliation is not None
+            or not any(INTENT_REVIEW_PHRASE in n for n in request.manual_review_notes)
+            or request.rate_job_id
+            or request.packet
+        ):
+            raise LiveSequenceError(
+                "Only an unconfirmed message awaiting intent review can be confirmed"
+            )
+        confirmation = IntentConfirmation(
+            by=who,
+            at=self._clock.now(),
+            note=safe_header_text(" ".join(note.split()), 500),
+            evidence_ids=(next(iter(request.messages)),),
+        )
+        try:
+            apply(request_id, expected_revision, confirmation)
+        except IllegalTransition as exc:
+            raise LiveSequenceError(str(exc)) from exc
+        request.intent_confirmation = confirmation
+
     def _restore_reconciliations(self) -> None:
         load = getattr(self._durable, "all_reconciliations", None)
         reviews = load() if callable(load) else {}
@@ -2623,6 +2672,7 @@ class LiveSession:
         self.requests[request_id].reconciliation = decision
         self.audit.events.append(event)  # already appended atomically to Redis
         self._restore_reconciliations()
+        self._restore_intent_confirmations()
 
     def mark_unresolved(self, request_id: str, *, by: str, reason: str) -> LiveRequest:
         """A named person reopens a completed enquiry from the desk.

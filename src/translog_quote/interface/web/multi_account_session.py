@@ -477,6 +477,13 @@ class MultiAccountSession:
             request_id, expected_revision=expected_revision, decision=decision
         )
 
+    def confirm_enquiry(
+        self, request_id: str, *, by: str, expected_revision: str, note: str = ""
+    ) -> None:
+        self._owner(request_id).confirm_enquiry(
+            request_id, by=by, expected_revision=expected_revision, note=note
+        )
+
     def mark_unresolved(self, request_id: str, *, by: str, reason: str) -> LiveRequest:
         return self._owner(request_id).mark_unresolved(request_id, by=by, reason=reason)
 
