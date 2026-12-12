@@ -270,6 +270,14 @@ class LiveRequest:
     merged_fields: tuple[str, ...] = ()
     carried_fields: tuple[str, ...] = ()
     stated_count: int = 0
+    pipeline_accepted: bool = False
+    """The pipeline took this message as an enquiry: it merged stated shipment
+    content into the record (an audit ``record_merged`` event). Set by the
+    desk's read from the audit trail, never persisted, so it also holds for a
+    request restored after a restart. A first contact whose only content is a
+    ship date, or a value it judged invalid, leaves the canonical record empty
+    but is still an enquiry awaiting clarification; counting canonical fields
+    alone dropped it from the totals while its card stayed on the desk."""
     clarification: ClarificationMessage | None = None
     clarification_delivery_uncertain: bool = False
     clarification_sent_by: str | None = None
@@ -412,7 +420,7 @@ class LiveRequest:
             for n in self.manual_review_notes
         ):
             return False
-        return self.shipment_field_count > 0
+        return self.shipment_field_count > 0 or self.pipeline_accepted
 
     @property
     def awaiting_clarification_approval(self) -> bool:

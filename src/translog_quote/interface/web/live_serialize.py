@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from translog_quote import bootstrap
@@ -1217,6 +1217,7 @@ def archive(
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
+    mark_pipeline_accepted(session)
     owners: list[tuple[str | None, LiveSession | HistoricalMailbox]]
     if isinstance(session, (MultiAccountSession, HistoricalView)):
         owners = [
@@ -1328,6 +1329,7 @@ def handlers_report(
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
+    mark_pipeline_accepted(session)
     owners: list[tuple[str | None, LiveSession | HistoricalMailbox]]
     if isinstance(session, (MultiAccountSession, HistoricalView)):
         owners = list(session.sessions.items())
@@ -1359,6 +1361,7 @@ def admin_mailboxes_summary(
     """Count the archive's enquiries by owning mailbox and desk stage."""
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
+    mark_pipeline_accepted(session)
     owners: list[tuple[str | None, LiveSession | HistoricalMailbox]]
     if isinstance(session, (MultiAccountSession, HistoricalView)):
         owners = sorted(session.sessions.items())
@@ -1550,6 +1553,23 @@ def first_seen_by_request(events: Iterable[AuditEvent]) -> dict[str, datetime]:
         if earliest is None or event.at < earliest:
             seen[event.request_id] = event.at
     return seen
+
+
+def accepted_by_request(events: Iterable[AuditEvent]) -> frozenset[str]:
+    """Requests the pipeline took as enquiries: stated shipment content was
+    merged into their record. Unreadable mail and attachment-only holds never
+    reach that step, so they are not in this set. One pass over the trail."""
+    return frozenset(e.request_id for e in events if e.event is AuditEventType.RECORD_MERGED)
+
+
+def mark_pipeline_accepted(session: Any) -> None:
+    """Give each request its ``pipeline_accepted`` fact from its own mailbox's
+    audit, so the totals, the Pending list and the archive share one rule."""
+    owners = getattr(session, "sessions", None)
+    for owner in owners.values() if isinstance(owners, dict) else [session]:
+        accepted = accepted_by_request(owner.audit.events)
+        for request in owner.requests.values():
+            request.pipeline_accepted = request.request_id in accepted
 
 
 def handled_by_request(events: Iterable[AuditEvent]) -> dict[str, str]:
@@ -2052,6 +2072,7 @@ def snapshot(
     """
     from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
+    mark_pipeline_accepted(session)
     if isinstance(session, (MultiAccountSession, HistoricalView)):
         return _multi_snapshot(
             session,
