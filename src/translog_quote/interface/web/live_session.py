@@ -119,7 +119,7 @@ from translog_quote.pipeline.inbound import NEW_ENQUIRY
 
 if TYPE_CHECKING:
     import datetime
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from translog_quote.config import GmailAccount, Settings
@@ -769,27 +769,57 @@ class LiveSession:
         mailbox that is off or not allowed fails closed)."""
         return self._conversation_mode == "shadow"
 
-    def intent_shadow_view(self) -> dict[str, Any]:
-        """Every intent-shadow reading with its evidence, reviews and the review
-        coverage, for a signed-in reviewer. Two ledger reads on demand (never in
-        a poll); nothing is written. Spans are the validated evidence only."""
+    def intent_shadow_view(self, query: Mapping[str, object] | None = None) -> dict[str, Any]:
+        """Intent-shadow readings with evidence, reviews, coverage and drift, for a
+        signed-in reviewer. Two ledger reads on demand (never in a poll); nothing
+        is written. ``query`` may name a ``filter`` (``intent_review.FILTERS``), a
+        ``since``/``until`` window (ISO times), and a ``previous`` class map and
+        ``baseline`` metrics from an earlier period for the flip rate and alerts.
+        Coverage and drift are over the window, before the filter."""
         from translog_quote.domain.conversation.intent_shadow import IntentShadowRecord
+        from translog_quote.pipeline.conversation import intent_drift as drift
         from translog_quote.pipeline.conversation import intent_review as review
 
         if not self.intent_shadow_active:
             raise LiveSequenceError(LiveSession.ENGINE_OFF)
+        q = query or {}
+        name = str(q.get("filter") or "all")
+        if name not in review.FILTERS:
+            raise LiveSequenceError("Unknown filter.")
+        try:
+            since, until = (
+                _datetime.fromisoformat(str(q[k])) if q.get(k) else None
+                for k in ("since", "until")
+            )
+        except ValueError as exc:
+            raise LiveSequenceError("Dates must be ISO 8601.") from exc
+        previous = q.get("previous")
+        baseline = q.get("baseline")
         records = sorted(
-            (
-                IntentShadowRecord.model_validate_json(raw)
-                for raw in self._ci_store.ci_intent_shadow().values()
+            drift.in_window(
+                (
+                    IntentShadowRecord.model_validate_json(raw)
+                    for raw in self._ci_store.ci_intent_shadow().values()
+                ),
+                since,
+                until,
             ),
             key=lambda r: r.message_id,
         )
         reviews = review.parse_reviews(self._ci_store.ci_reviews())
+        current = drift.metrics(
+            records,
+            reviews,
+            previous={str(k): str(v) for k, v in previous.items()}
+            if isinstance(previous, dict)
+            else None,
+        )
         rows = [
             {
                 "message_id": r.message_id,
                 "decision_id": review.decision_id(r),
+                "at": r.at.isoformat() if r.at else None,
+                "state": review.state_of(r),
                 "regex_intent": r.regex_intent,
                 "candidate_kind": r.candidate_kind,
                 "candidate_rule": r.candidate_rule,
@@ -809,8 +839,20 @@ class LiveSession:
                 ],
             }
             for r in records
+            if review.matches(r, name, reviews)
         ]
-        return {"coverage": review.coverage(records, reviews).as_json(), "readings": rows}
+        return {
+            "account": self.account.account_id if self.account is not None else "",
+            "filter": name,
+            "filters": list(review.FILTERS),
+            "coverage": review.coverage(records, reviews).as_json(),
+            "drift": {
+                "metrics": current,
+                "alerts": drift.alerts(current, baseline if isinstance(baseline, dict) else {}),
+                "classes": drift.classes(records),
+            },
+            "readings": rows,
+        }
 
     def intent_shadow_assess(
         self,

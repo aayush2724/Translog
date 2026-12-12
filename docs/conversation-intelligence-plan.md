@@ -2449,6 +2449,8 @@ The analyzer already had the shadow path (M2/M3). M5 adds the gate around it. Sy
 
 The one extra Redis read seen in shadow is `HGETALL ci:status` in `LiveSession.__init__` (`_restore_reconciliations`, run again after the M5 engine is built). It happens once per session start, not per poll, and is not part of the intent shadow. The intent shadow itself adds one HSET per undecided message and reads its ledger only when a reviewer asks.
 
+**Review page and drift (local).** `/shadow` is a separate page (`static/shadow.html`, `shadow.js`) for individually signed-in reviewers. It lists intent readings with the regex reading beside the AI reading, the evidence as plain text, one state per reading (`exclusion`, `disagreement`, `agreement`, `abstained`, `deferred`, `timeout`, `rate_limited`, `model_error`, `budget_exhausted`), and a verdict form only where review is needed. It opens on "not yet reviewed". The desk page does not link to it and is unchanged. A second identical verdict by the same reviewer is refused (409); a changed verdict replaces theirs; a stale decision id is refused. `pipeline/conversation/intent_drift.py` computes, over an optional `since`/`until` window: disagreement, defer, needs-review, failure and timeout rates (each `None` over an empty set), the flip rate against a `previous` class map, coverage, tokens, mean and p95 latency, and the Redis writes the shadow adds. `alerts` compares the watched rates with a `baseline` (§18.4: above twice the baseline), and says `no_baseline` rather than staying silent. Nothing is stored for the baseline yet: the caller passes it.
+
 ### M6: Controlled automatic activation and historical reconciliation
 
 | Item | Content |

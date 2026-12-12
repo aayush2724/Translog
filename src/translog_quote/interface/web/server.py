@@ -92,6 +92,10 @@ _LIVE_FILES: dict[str, tuple[str, str]] = {
     "/live.css": ("live.css", "text/css; charset=utf-8"),
     "/live.js": ("live.js", "text/javascript; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    # M5: the intent-shadow review page. Separate from the desk; it reads and
+    # writes only through the shadow/intent-view and shadow/assess-intent routes.
+    "/shadow": ("shadow.html", "text/html; charset=utf-8"),
+    "/shadow.js": ("shadow.js", "text/javascript; charset=utf-8"),
 }
 
 #: The sign-in surface. Served WITHOUT authentication — it is how an operator
@@ -122,7 +126,7 @@ _PUBLIC_FILES: dict[str, tuple[str, str]] = {
 #: dashboard script turns into the same redirect. Both are the SAME table the
 #: gated static views serve, named here so the two rejection styles stay in one
 #: place and never diverge.
-_PAGE_PATHS: frozenset[str] = frozenset({"/", "/index.html", "/live.html"})
+_PAGE_PATHS: frozenset[str] = frozenset({"/", "/index.html", "/live.html", "/shadow"})
 
 #: The admin console. Its sign-in surface is public like the dashboard's (a
 #: static form and its script; `/app.css` and `/login.css` are already public);
@@ -2437,7 +2441,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "A decision is recorded under your own sign-in."}, status=403)
             return
         if isinstance(live, MultiAccountSession):
-            account = str(body.get("account") or "")
+            account = str(body.get("account") or slot or "")
         else:
             account = live.account.account_id if live.account is not None else ""
         own = slot is not None and slot == account
@@ -2469,7 +2473,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     return
                 if name == _INTENT_ASSESS:
                     session.intent_shadow_assess(body, actor=username, attribution=attribution)
-                self._send_json(session.intent_shadow_view())
+                self._send_json(session.intent_shadow_view(body))
         except ReviewRefusedError as exc:
             self._send_json({"error": str(exc)}, status=exc.status)
         except LiveSequenceError as exc:

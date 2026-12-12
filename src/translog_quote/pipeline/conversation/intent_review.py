@@ -15,7 +15,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from translog_quote.domain.conversation.intent_shadow import IntentShadowRecord
-from translog_quote.domain.conversation.review import REVIEW_NOTE_MAX, VERDICTS, ShadowReview
+from translog_quote.domain.conversation.review import (
+    REVIEW_NOTE_MAX,
+    VERDICTS,
+    ShadowReview,
+    review_field,
+)
 from translog_quote.domain.conversation.rules import IntentKind
 from translog_quote.pipeline.conversation.shadow_review import ReviewRefusedError
 
@@ -49,6 +54,43 @@ def needs_review(record: IntentShadowRecord) -> bool:
     return is_terminal_target(record) or (is_prediction(record) and record.disagrees)
 
 
+def state_of(record: IntentShadowRecord) -> str:
+    """One label per reading, so a reviewer can tell a disagreement from a model
+    that was down. Failures first: a timeout that deferred a message is a timeout."""
+    if record.model_outcome == "budget_exhausted":
+        return "budget_exhausted"
+    if record.failure == "timeout":
+        return "timeout"
+    if record.failure == "rate_limited":
+        return "rate_limited"
+    if record.model_outcome in {"error", "contract_violation"} or record.failure:
+        return "model_error"
+    if record.candidate_kind == IntentKind.DEFER.value:
+        return "deferred"
+    if is_terminal_target(record):
+        return "exclusion"
+    if is_prediction(record) and record.disagrees:
+        return "disagreement"
+    return "abstained" if record.candidate_kind == IntentKind.REVIEW.value else "agreement"
+
+
+STATES = (
+    "exclusion", "disagreement", "agreement", "abstained",
+    "deferred", "timeout", "rate_limited", "model_error", "budget_exhausted",
+)  # fmt: skip
+FILTERS = ("all", "needs_review", "outstanding", *STATES)
+
+
+def matches(record: IntentShadowRecord, name: str, reviews: Mapping[str, ShadowReview]) -> bool:
+    if name == "all":
+        return True
+    if name == "needs_review":
+        return needs_review(record)
+    if name == "outstanding":
+        return needs_review(record) and not reviews_of(record, reviews)
+    return state_of(record) == name
+
+
 def reviews_of(
     record: IntentShadowRecord, reviews: Mapping[str, ShadowReview]
 ) -> tuple[ShadowReview, ...]:
@@ -75,6 +117,8 @@ class IntentCoverage:
     disagreements_reviewed: int
     #: Of reviewed disagreements, the reviewer's latest-per-reviewer verdicts.
     verdicts: Mapping[str, int]
+    #: Readings that need review (terminal target or disagreement) and have none.
+    outstanding: int = 0
 
     @property
     def terminal_coverage(self) -> float | None:
@@ -98,6 +142,7 @@ class IntentCoverage:
             "disagreements": self.disagreements,
             "disagreements_reviewed": self.disagreements_reviewed,
             "disagreement_verdicts": dict(self.verdicts),
+            "outstanding": self.outstanding,
         }
 
 
@@ -106,9 +151,10 @@ def coverage(
 ) -> IntentCoverage:
     rows = list(records)
     verdicts = dict.fromkeys(VERDICTS, 0)
-    terminal = terminal_done = disagree = disagree_done = 0
+    terminal = terminal_done = disagree = disagree_done = outstanding = 0
     for record in rows:
         mine = reviews_of(record, reviews)
+        outstanding += int(needs_review(record) and not mine)
         if is_terminal_target(record):
             terminal += 1
             terminal_done += int(bool(mine))
@@ -120,7 +166,7 @@ def coverage(
     predictions = sum(is_prediction(r) for r in rows)
     return IntentCoverage(
         len(rows), predictions, len(rows) - predictions, terminal, terminal_done,
-        disagree, disagree_done, verdicts,
+        disagree, disagree_done, verdicts, outstanding,
     )  # fmt: skip
 
 
@@ -153,12 +199,20 @@ def assess(
     clean = " ".join(note.split())
     if len(clean) > REVIEW_NOTE_MAX:
         raise ReviewRefusedError(400, f"The note is limited to {REVIEW_NOTE_MAX} characters.")
+    evidence = tuple(e for e in record.evidence if e.message_id in chosen)
+    previous = parse_reviews(store.ci_reviews()).get(review_field(decision, reviewer))
+    if previous is not None and (previous.verdict, previous.note, previous.evidence) == (
+        verdict,
+        clean,
+        evidence,
+    ):
+        raise ReviewRefusedError(409, "You have already recorded this verdict.")
     review = ShadowReview(
         decision_id=decision,
         request_id=record.message_id,
         reviewer=reviewer,
         verdict=verdict,  # type: ignore[arg-type]
-        evidence=tuple(e for e in record.evidence if e.message_id in chosen),
+        evidence=evidence,
         note=clean,
         at=now,
         attribution=attribution,

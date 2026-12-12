@@ -169,6 +169,7 @@ def test_the_view_separates_predictions_from_unavailable_and_deferred() -> None:
     class Session(LiveSession):
         def __init__(self) -> None:  # the view needs only the store and the mode
             self._durable = _store(*ALL)
+            self.account = None
 
         @property
         def _conversation_mode(self) -> str:

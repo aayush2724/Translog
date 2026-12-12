@@ -694,3 +694,11 @@ details.excluded ul { margin: 0.5rem 0 0; padding-left: 1.3rem; font-size: 0.86r
 .decision-note { flex-basis: 100%; margin: 2px 0; }
 .evidence { flex-basis: 100%; margin: 4px 0; padding: 4px 8px; border-left: 3px solid var(--stone-strong); white-space: pre-wrap; }
 .conversation-note { width: 100%; margin: 8px 0; }
+
+/* M5 shadow review page (/shadow). */
+.shadow-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr)); gap: 0.4rem 1rem; margin: 0 0 1rem; }
+.shadow-fact dt { color: var(--muted); font-size: 0.8rem; }
+.shadow-fact dd { margin: 0; font-weight: 600; }
+.shadow-reading { margin-top: 0.9rem; }
+.shadow-review { display: flex; flex-wrap: wrap; gap: 0.6rem 1rem; align-items: flex-end; margin-top: 0.6rem; }
+.shadow-review fieldset { border: 0; padding: 0; margin: 0; display: flex; gap: 0.6rem; flex-wrap: wrap; }
