@@ -866,6 +866,9 @@ def counts_as_enquiry(request: LiveRequest) -> bool:
     review = request.reconciliation
     if review is not None and review.kind in {"non_quotation", "followup"}:
         return False
+    # A person confirmed a held message is a genuine enquiry: it counts, whatever its state.
+    if getattr(request, "intent_confirmation", None) is not None:
+        return True
     if review is None and any(
         "Quotation intent or original conversation requires review" in n
         for n in getattr(request, "manual_review_notes", ())
@@ -1697,6 +1700,9 @@ def request_summary(
         # them: `counted` rows are what the totals count (per mailbox), and
         # `uncertain` rows are listed in their own group, never counted.
         **_chain_flags(session, request, chains),
+        "intent_confirmation": request.intent_confirmation.model_dump(mode="json")
+        if request.intent_confirmation
+        else None,
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )
@@ -1816,6 +1822,9 @@ def request_detail(session: LiveSession | HistoricalMailbox, request: LiveReques
         # them: `counted` rows are what the totals count (per mailbox), and
         # `uncertain` rows are listed in their own group, never counted.
         **_chain_flags(session, request, None),
+        "intent_confirmation": request.intent_confirmation.model_dump(mode="json")
+        if request.intent_confirmation
+        else None,
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )

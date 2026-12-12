@@ -15,19 +15,24 @@ from __future__ import annotations
 import os
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from translog_quote import bootstrap
-from translog_quote.config import load_settings
-from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
+from translog_quote.config import GmailAccount, load_settings
+from translog_quote.domain.conversation.reconciliation import IntentConfirmation, review_revision
 from translog_quote.domain.email.model import RawEmail
 from translog_quote.domain.extraction import ExtractedValue, ExtractionResult
-from translog_quote.domain.workflow import QuotationRequest, RequestState
+from translog_quote.domain.workflow import RequestState
 from translog_quote.errors import IllegalTransition
 from translog_quote.interface.web import live_serialize, preview_guard
+from translog_quote.interface.web.admin_store import hash_secret
 from translog_quote.interface.web.live_session import LiveSession
+from translog_quote.interface.web.user_store import UserRecord
 
 _CLIENT = "client@example.com"
+_SLOT = "g"
+_REVIEWER = "reviewer@preview.invalid"
 _BODIES = {
     "legit": ExtractionResult(
         origin=ExtractedValue[str].stated("Chennai (MAA)"),
@@ -55,52 +60,66 @@ class _Extractor:
 
 
 class _PreviewStore:
-    """The in-memory store plus the one reconciliation the Redis store offers, so a person's
-    confirmation can be shown without Redis. It repeats Redis's state change for held requests."""
+    """The in-memory store plus the confirmation ledger the Redis store keeps, so a person's
+    confirmation can be shown without Redis. It repeats the Redis rules: held requests, once."""
 
     def __init__(self) -> None:
         self._store: Any = bootstrap.build_memory_store()
-        self.reviews: dict[str, Reconciliation] = {}
+        self.confirmations: dict[str, IntentConfirmation] = {}
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 
-    def all_reconciliations(self) -> dict[str, Reconciliation]:
-        return dict(self.reviews)
-
-    def all_reconciliation_history(self) -> dict[str, Any]:
-        return {}
+    def all_intent_confirmations(self) -> dict[str, IntentConfirmation]:
+        return dict(self.confirmations)
 
     def reconciliation_snapshot(self, request_id: str) -> dict[str, Any]:
         request = self._store.get_request(request_id)
-        return {
-            "request": request.model_dump(mode="json") if request else None,
-            "thread": None,
-            "draft": None,
-        }
+        dumped = request.model_dump(mode="json") if request else None
+        return {"request": dumped, "thread": None, "draft": None}
 
-    def reconcile_request(
-        self, request_id: str, expected: str, decision: Reconciliation, event: str
-    ) -> tuple[QuotationRequest, None]:
-        snapshot = self.reconciliation_snapshot(request_id)
-        if review_revision(snapshot) != expected or request_id in self.reviews:
-            raise IllegalTransition("The request changed or was already reviewed")
-        original = QuotationRequest.model_validate(snapshot["request"])
-        if original.state not in {RequestState.NEEDS_INFO, RequestState.MANUAL_REVIEW}:
-            raise IllegalTransition("Only held, unpriced requests may be reconciled")
-        updated = original.model_copy(
-            update={
-                "state": RequestState.RESOLVED,
-                "resolved_by": decision.by,
-                "resolved_at": decision.at,
-                "settled_at": decision.at,
-                "resolution_note": decision.note,
-                "final_reply_text": decision.employee_response or original.final_reply_text,
-            }
-        )
-        self._store.save_request(updated)
-        self.reviews[request_id] = decision
-        return updated, None
+    def confirm_intent(
+        self, request_id: str, expected: str, confirmation: IntentConfirmation
+    ) -> None:
+        request = self._store.get_request(request_id)
+        stale = review_revision(self.reconciliation_snapshot(request_id)) != expected
+        if stale:
+            raise IllegalTransition("The request changed or delivery is claimed")
+        if request is None or request.state not in {
+            RequestState.NEEDS_INFO,
+            RequestState.MANUAL_REVIEW,
+        }:
+            raise IllegalTransition("Only a held, unpriced request can be confirmed")
+        if request_id in self.confirmations:
+            raise IllegalTransition("This request is already confirmed")
+        self.confirmations[request_id] = confirmation
+
+
+class _Roster:
+    """One synthetic individual reviewer, signed in with the preview token."""
+
+    def __init__(self, email: str, slot: str) -> None:
+        self.entries = {email: slot}
+
+    def all(self) -> dict[str, str]:
+        return dict(self.entries)
+
+    def set_slot(self, email: str, slot: str) -> None:
+        self.entries[email] = slot
+
+
+class _Users:
+    def __init__(self, email: str, password: str) -> None:
+        self.records = {email: UserRecord(hash=hash_secret(password), created_at=datetime.now(UTC))}
+
+    def password(self, username: str) -> UserRecord | None:
+        return self.records.get(username)
+
+    def set_password(self, username: str, record: UserRecord) -> None:
+        self.records[username] = record
+
+    def clear(self, username: str) -> None:
+        self.records.pop(username, None)
 
 
 def _emails(now: datetime) -> list[RawEmail]:
@@ -140,6 +159,13 @@ def build() -> tuple[LiveSession, _Source]:
         source=source,
         extractor=_Extractor(),  # type: ignore[arg-type]
         durable=_PreviewStore(),
+        account=GmailAccount(
+            account_id=_SLOT,
+            address="desk@preview.invalid",
+            read_token_path=Path("/dev/null"),
+            send_token_path=Path("/dev/null"),
+            credential_source="hosted",
+        ),
     )
     session.poll()
     return session, source
@@ -147,37 +173,31 @@ def build() -> tuple[LiveSession, _Source]:
 
 def _counts(session: LiveSession) -> dict[str, Any]:
     snap = live_serialize.snapshot(session, now=datetime.now(UTC))
-    rows: Any = snap["requests"]
     counts: Any = snap["counts"]
+    rows: Any = snap["requests"]
     return {
         "received": counts["received"],
-        "rows": {r["request_id"]: r["status"]["state"] for r in rows},
+        "pending": counts["pending"],
+        "quoted": counts["quoted"],
+        "closed": counts["closed"],
+        "open_rows": sorted(r["status"]["state"] for r in rows),
     }
 
 
 def check() -> dict[str, Any]:
-    session, source = build()
+    session, _ = build()
     out: dict[str, Any] = {"arrival": _counts(session)}
     session.poll()  # the same three emails delivered again
     out["after_redelivery"] = _counts(session)
     held = next(r for r in session.requests.values() if r.manual_review_notes)
     revision = session.reconciliation_revision(held.request_id)
     assert revision is not None
-    session.reconcile_request(
-        held.request_id,
-        expected_revision=revision,
-        decision=Reconciliation(
-            kind="manual_quotation",
-            by="Preview Reviewer",
-            at=datetime.now(UTC),
-            note="Confirmed as a genuine enquiry",
-            evidence_ids=(next(iter(held.messages)),),
-            employee_response="Quoted by phone.",
-        ),
-    )
+    session.confirm_enquiry(held.request_id, by=_REVIEWER, expected_revision=revision)
     out["after_confirmation"] = _counts(session)
     session.poll()
     out["after_confirmation_and_redelivery"] = _counts(session)
+    session.resolve_manual_review(held.request_id, by=_REVIEWER, note="Handled")
+    out["after_resolution"] = _counts(session)
     out["emails_sent"] = 0  # DisabledEmailSink would have raised on any send
     return out
 
@@ -207,6 +227,10 @@ def main(argv: list[str]) -> int:
         server = DemoServer(
             (env.get("HOST", "127.0.0.1"), port), session._settings, live_session=session
         )
+        # One synthetic individual reviewer, whose password is the preview token: confirming an
+        # enquiry needs an individual sign-in, and the shared token is refused for it.
+        server.roster_store = _Roster(_REVIEWER, _SLOT)
+        server.user_store = _Users(_REVIEWER, env["TRANSLOG_DASHBOARD_TOKEN"])
         print(f"synthetic desk on {port}", flush=True)
         server.serve_forever()
         return 0
