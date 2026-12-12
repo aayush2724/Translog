@@ -80,10 +80,12 @@ def _email(body: str, *, subject: str = "Shipment", sender: str = CLIENT) -> Raw
 # ------------------------------------------------------------ mode off (A8)
 
 
-def test_mode_is_off_and_cannot_be_set_to_anything_else() -> None:
+def test_mode_defaults_off_and_only_shadow_can_be_set() -> None:
     assert Settings(_env_file=None).conversation.mode == "off"  # type: ignore[call-arg]
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None, conversation={"mode": "shadow"})  # type: ignore[call-arg]
+    assert Settings(_env_file=None, conversation={"mode": "shadow"}).conversation.mode == "shadow"  # type: ignore[call-arg]
+    for mode in ("suggest", "auto"):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, conversation={"mode": mode})  # type: ignore[call-arg]
 
 
 def test_bootstrap_router_uses_the_legacy_reading() -> None:

@@ -2808,6 +2808,7 @@ function renderDetail() {
     ...(sectionLateMessages(detail) || []),
     sectionManualReview(detail),
     sectionConversation(detail),
+    sectionShadow(detail),
     sectionAmbiguous(detail),
     sectionRates(detail),
     sectionApproval(detail),
@@ -2925,6 +2926,67 @@ function sectionConversation(detail) {
       el("summary", null, "Advanced corrections"),
       conversationNoteField(requestId),
       el("div", { class: "actions" }, ...corrections)) : null);
+}
+
+/* ------------------------------------------- shadow review (M5) */
+
+/* Read-only "Shadow, not applied": a recommendation the engine recorded without
+   acting on it, with the evidence behind it. A reviewer marks it correct,
+   incorrect or uncertain, naming the evidence that supports the call. That is
+   all it does: the mark is stored apart from the request and applies nothing,
+   even when it says "correct". Only in the open request's detail; the server
+   sends the block only to a signed-in operator of that mailbox in shadow mode. */
+const SHADOW_VERDICTS = [["correct", "Correct"], ["incorrect", "Incorrect"], ["uncertain", "Uncertain"]];
+
+function shadowDraft(requestId) {
+  ui.shadowDraft = ui.shadowDraft || {};
+  ui.shadowDraft[requestId] = ui.shadowDraft[requestId] || { verdict: "", evidence: [], note: "" };
+  return ui.shadowDraft[requestId];
+}
+
+function sectionShadow(detail) {
+  const shadow = ui.snap && ui.snap.shadow;
+  if (!shadow || !shadow.decision_id || !(shadow.evidence || []).length) return null;
+  const requestId = detail.request_id;
+  const draft = shadowDraft(requestId);
+  const ready = Boolean(draft.verdict) && draft.evidence.length > 0;
+  const reviews = shadow.reviews || [];
+  return el("details", { class: "card shadow-review" },
+    el("summary", null, "Shadow, not applied", pill(shadow.to, "gray")),
+    el("p", { class: "muted small" },
+      "Recorded for review only. Nothing here changes the request, whatever you choose."),
+    ...shadow.evidence.map((ev) => el("label", { class: "shadow-evidence" },
+      el("input", {
+        type: "checkbox", checked: draft.evidence.includes(ev.message_id),
+        "aria-label": `Supporting evidence ${ev.message_id}`,
+        onChange: (event) => {
+          draft.evidence = draft.evidence.filter((m) => m !== ev.message_id);
+          if (event.target.checked) draft.evidence.push(ev.message_id);
+          render();
+        },
+      }),
+      el("blockquote", { class: "evidence" }, ev.span || ev.kind))),
+    el("select", {
+      class: "shadow-verdict", "aria-label": "Assessment", value: draft.verdict,
+      onChange: (event) => { draft.verdict = event.target.value; render(); },
+    }, el("option", { value: "" }, "Assess…"),
+    ...SHADOW_VERDICTS.map(([value, label]) => el("option", { value }, label))),
+    el("input", {
+      type: "text", class: "conversation-note", "aria-label": "Assessment note (optional)",
+      placeholder: "Note (optional)", maxlength: 500, value: draft.note,
+      onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
+      onInput: (event) => { draft.note = event.target.value; },
+    }),
+    button("Record assessment", "secondary", () => {
+      if (!ready) return Promise.resolve();
+      const body = { request_id: requestId, decision_id: shadow.decision_id,
+        verdict: draft.verdict, evidence: draft.evidence, note: draft.note.trim() };
+      ui.shadowDraft[requestId] = { verdict: "", evidence: [], note: "" };
+      return post("shadow/assess", body, "Recording the assessment…", requestId);
+    }, !ready),
+    reviews.length ? el("ul", { class: "small muted" },
+      ...reviews.map((r) => el("li", null,
+        `${r.reviewer}: ${r.verdict}${r.at ? " · " + fmtStamp(r.at) : ""}`))) : null);
 }
 
 /* ----------------------------------------------------------------- render */

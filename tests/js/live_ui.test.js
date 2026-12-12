@@ -133,7 +133,7 @@ function load(fetchStub, options) {
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview, sectionAmbiguous," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
     " automationPanel, renderLiveIndicator, loadArchive, requestCard," +
-    " sectionConversation, unresolvePanel, canMarkUnresolved," +
+    " sectionConversation, sectionShadow, unresolvePanel, canMarkUnresolved," +
     " syncApprover: () => syncApprover && syncApprover()," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
@@ -2847,6 +2847,51 @@ check("with the engine off (no business block) the desk and details are unchange
   t.ui.snap = snapshotWith([request()], {});
   eq(t.sectionConversation({ request_id: "R-1" }), null, "no conversation section");
   eq(t.canMarkUnresolved(request()), false, "no extra Mark as unresolved");
+});
+
+const SHADOW = {
+  decision_id: "d-shadow", to: "QUOTED", category: "x",
+  evidence: [{ message_id: "m1", kind: "quote", span: "We accept the rate.", source: "x" }],
+  reviews: [{ reviewer: "opa", verdict: "uncertain", note: "", at: "2026-12-01T10:00:00+00:00" }],
+};
+
+check("shadow review: only in the detail, only with a recommendation, and never on a card", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([request()], {});
+  eq(t.sectionShadow({ request_id: "R-1" }), null, "nothing without shadow data");
+  t.ui.snap.shadow = Object.assign({}, SHADOW, { evidence: [] });
+  eq(t.sectionShadow({ request_id: "R-1" }), null, "a recommendation with no evidence is not shown");
+  t.ui.snap.shadow = SHADOW;
+  const section = t.sectionShadow({ request_id: "R-1" });
+  eq(/Shadow, not applied/.test(section.textContent), true, "labelled as not applied");
+  eq(/opa: uncertain/.test(section.textContent), true, "earlier assessments are listed");
+  const card = t.requestCard(request(), false);
+  eq(/Shadow/.test(card.textContent), false, "cards are unchanged");
+  t.renderDashboard();
+  eq(/Shadow/.test(t.holderFor("dashboard-list").textContent), false, "the list is unchanged");
+});
+
+check("shadow review: submit needs a verdict and evidence, then posts only the assessment", () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(t.ui.snap) });
+  });
+  t.ui.snap = snapshotWith([request()], {});
+  t.ui.snap.shadow = SHADOW;
+  const pick = () => t.sectionShadow({ request_id: "R-1" });
+  const submit = () => pick().findAll(isButton).find((b) => /Record assessment/.test(b.textContent));
+  eq(Boolean(submit().attrs && submit().attrs.disabled), true, "disabled at first");
+  pick().find((n) => n.tagName === "select").fire("change", { target: { value: "correct" } });
+  eq(Boolean(submit().attrs && submit().attrs.disabled), true, "a verdict alone is not enough");
+  pick().find((n) => n.attrs && n.attrs.type === "checkbox").fire("change", { target: { checked: true } });
+  eq(Boolean(submit().attrs && submit().attrs.disabled), false, "verdict plus evidence enables it");
+  submit().fire("click");
+  eq(calls.length, 1, "one request");
+  eq(calls[0].url, "/api/live/shadow/assess", "the assessment endpoint only");
+  eq(calls[0].body.verdict, "correct", "verdict sent");
+  eq(JSON.stringify(calls[0].body.evidence), JSON.stringify(["m1"]), "evidence sent");
+  eq(calls[0].body.decision_id, "d-shadow", "names the recommendation seen");
 });
 
 check("with the engine on the dashboard gains no tiles or buttons", () => {

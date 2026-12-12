@@ -93,11 +93,15 @@ def test_mode_off_close_issues_no_ci_command() -> None:
     assert not [c for c in redis.commands if ":ci:" in c]
 
 
-def test_production_settings_cannot_turn_the_engine_on() -> None:
+def test_production_settings_can_turn_on_shadow_only() -> None:
+    """Shadow (M5) is settable, with its own gating tests in test_conversation_shadow.
+    Suggest and auto (M6) are not."""
     from pydantic import ValidationError
 
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None, conversation={"mode": "shadow"})  # type: ignore[call-arg]
+    assert Settings(_env_file=None, conversation={"mode": "shadow"}).conversation.mode == "shadow"  # type: ignore[call-arg]
+    for mode in ("suggest", "auto"):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, conversation={"mode": mode})  # type: ignore[call-arg]
 
 
 # --- mode on (tests only) -----------------------------------------------------

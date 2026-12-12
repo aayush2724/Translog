@@ -766,15 +766,24 @@ class QuotationBrandingSettings(BaseModel):
 class ConversationSettings(BaseModel):
     """The conversation-intelligence engine (plan §13.5). No credentials.
 
-    ``mode`` is ``off`` and can be nothing else in M2-B: routing uses the
-    legacy intent reading and no model is called for conversations. Shadow
-    (M5) and per-category activation (M6) widen this only with owner approval
-    and the §18 evidence.
+    ``mode`` is ``off`` (the default: routing uses the legacy intent reading and
+    no model is called for conversations) or ``shadow`` (M5). Shadow runs the
+    analyzer and records ``ci:shadow`` and level ``shadow`` decisions only: it
+    changes no request, enqueues nothing, sends nothing and shows nothing on the
+    desk. It runs only for the mailboxes in ``shadow_accounts`` and only with a
+    ``registry_path``; otherwise that mailbox stays ``off`` and says so in the
+    log. ``suggest`` and ``auto`` (M6) need owner approval and the §18 evidence,
+    so they are not settable here. Turning shadow on in production also needs
+    M1-B accepted, a named reviewer and an owner-approved deploy, none of which
+    code can verify (plan M5).
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["off"] = "off"
+    mode: Literal["off", "shadow"] = "off"
+    shadow_accounts: tuple[str, ...] = ()
+    """Mailbox slots that run shadow (M5; start with one or two). Empty: none
+    does, so shadow is never on for a mailbox by omission."""
     max_model_calls_per_account_per_day: int = Field(default=100, ge=0)
     """Deliberately low. Not measured: M1-B (real-data replay) has not run, so
     there is no baseline yet to set it from (plan §14.4). Unused while off."""
@@ -799,6 +808,16 @@ class ConversationSettings(BaseModel):
     is on; unset, the gmail employee addresses and company domains are used."""
     sent_check_interval_minutes: int = Field(default=10, ge=1)
     """Minimum gap between Sent-side checks of one open enquiry (§14.2)."""
+
+    def shadow_missing(self) -> tuple[str, ...]:
+        """Activation prerequisites this configuration lacks (fail closed): a
+        mailbox runs shadow only when this is empty and its slot is allowed."""
+        missing = []
+        if not self.shadow_accounts:
+            missing.append("shadow_accounts")
+        if self.registry_path is None:
+            missing.append("registry_path")
+        return tuple(missing)
 
 
 class Settings(BaseSettings):

@@ -103,6 +103,12 @@ class InMemoryStore:
     def ci_all_shadow(self) -> dict[str, DecisionRecord]:
         return self._ci.ci_all_shadow()
 
+    def ci_reviews(self) -> dict[str, str]:
+        return self._ci.ci_reviews()
+
+    def set_ci_review(self, field: str, raw: str) -> None:
+        self._ci.set_ci_review(field, raw)
+
     def ci_dump(self) -> dict[str, dict[str, str]]:
         return self._ci.ci_dump()
 

@@ -23,7 +23,7 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as time_of_day
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote
 
 from translog_quote.domain.quotation import NotADecision
@@ -53,6 +53,7 @@ from translog_quote.interface.web.user_store import (
     build_user_store,
 )
 from translog_quote.observability import get_logger
+from translog_quote.pipeline.conversation.shadow_review import ReviewRefusedError
 from translog_quote.pipeline.outbound import DeliveryHeld
 
 if TYPE_CHECKING:
@@ -594,6 +595,9 @@ _CONVERSATION_ACTIONS: dict[str, str] = {
     "conversation/unlink": "unlink",
     "excluded/restore": "restore",
 }
+#: M5: a reviewer's assessment of a shadow recommendation. Same sign-in and mailbox
+#: rules as the actions above, but it writes only ``ci:reviews`` and applies nothing.
+_SHADOW_ASSESS = "shadow/assess"
 
 
 #: Read-only live POST routes: they compose and return something and change
@@ -1413,6 +1417,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                         snap["admin_summary"] = live_serialize.admin_mailboxes_summary(live)
             snap["is_admin"] = is_admin
             self._annotate_history(snap, live, slot)
+            self._attach_shadow(snap, live, selected, slot, is_admin)
             self._send_json(snap)
             return
 
@@ -1609,7 +1614,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/live/"):
             name = path.removeprefix("/api/live/")
-            if name in _CONVERSATION_ACTIONS:
+            if name in _CONVERSATION_ACTIONS or name == _SHADOW_ASSESS:
                 self._do_conversation_post(name)
             elif name in _LIVE_READS:
                 self._do_live_preview()
@@ -2374,6 +2379,31 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return None
         return username, self._session_slot(), self._is_admin_session()
 
+    def _attach_shadow(
+        self,
+        snap: dict[str, Any],
+        live: Any,
+        selected: str | None,
+        slot: str | None,
+        is_admin: bool,
+    ) -> None:
+        """The read-only shadow block, for the open request only and only for an
+        individually signed-in operator of its mailbox (an admin sees any). The
+        shared login, another mailbox and a mailbox not in shadow see nothing."""
+        view = getattr(live, "shadow_view", None)
+        actor = self._conversation_actor()
+        if not selected or view is None or actor is None or selected not in live.requests:
+            return
+        owner = (
+            live.account_of(selected)
+            if isinstance(live, MultiAccountSession)
+            else (live.account.account_id if live.account is not None else "")
+        )
+        if slot == owner or is_admin:
+            block = view(selected)
+            if block is not None:
+                snap["shadow"] = block
+
     def _do_conversation_post(self, name: str) -> None:
         """One §12.2 action. In order: individual identity (401), the engine
         (409, nothing read), the named request and its mailbox (403), then the
@@ -2402,13 +2432,18 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if by is not None and by != username:
             self._send_json({"error": "A decision is recorded under your own sign-in."}, status=403)
             return
-        if not getattr(live, "conversation_enabled", False):
+        shadow = name == _SHADOW_ASSESS
+        if not shadow and not getattr(live, "conversation_enabled", False):
             self._send_json({"error": LiveSession.ENGINE_OFF}, status=409)
             return
         poller = self._demo.poller
         try:
             with self._demo.lock:
-                request_id = live.conversation_request_of(body)
+                request_id = (
+                    str(body.get("request_id") or "")
+                    if shadow
+                    else live.conversation_request_of(body)
+                )
                 if request_id is None or request_id not in live.requests:
                     self._send_json({"error": "Unknown request or decision."}, status=409)
                     return
@@ -2441,20 +2476,30 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 }
                 if reason:
                     attribution["reason"] = reason[:500]
-                live.conversation_action(
-                    _CONVERSATION_ACTIONS[name], body, actor=username, attribution=attribution
-                )
+                if shadow:
+                    if not hasattr(live, "shadow_assess"):
+                        self._send_json({"error": LiveSession.ENGINE_OFF}, status=409)
+                        return
+                    live.shadow_assess(body, actor=username, attribution=attribution)
+                else:
+                    live.conversation_action(
+                        _CONVERSATION_ACTIONS[name], body, actor=username, attribution=attribution
+                    )
                 snap = live_serialize.snapshot(
                     live,
                     selected=request_id,
                     show_handler=False,
                     account_filter=None if is_admin else slot,
                 )
+                if shadow:
+                    snap["shadow"] = live.shadow_view(request_id)
                 if poller is not None:
                     from translog_quote.interface.web.live_poller import _make_frozen
 
                     poller.frozen_session = _make_frozen(live)
             self._send_json(snap)
+        except ReviewRefusedError as exc:
+            self._send_json({"error": str(exc)}, status=exc.status)
         except LiveSequenceError as exc:
             self._send_json({"error": str(exc)}, status=409)
         except TranslogError as exc:

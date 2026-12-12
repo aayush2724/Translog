@@ -719,7 +719,38 @@ class LiveSession:
 
     @property
     def _conversation_mode(self) -> str:
-        return str(self._settings.conversation.mode)
+        """This mailbox's effective engine mode. Shadow (M5) applies only to an
+        allowed slot and only with its prerequisites; otherwise ``off``."""
+        conversation = self._settings.conversation
+        mode = str(conversation.mode)
+        if mode != "shadow":
+            return mode
+        missing = conversation.shadow_missing()
+        if missing:
+            if not getattr(self, "_shadow_refusal_logged", False):
+                self._shadow_refusal_logged = True
+                _log.error(
+                    "Conversation shadow mode is requested but missing %s; the engine stays off.",
+                    ", ".join(missing),
+                )
+            return "off"
+        slot = self.account.account_id if self.account is not None else ""
+        return "shadow" if slot in conversation.shadow_accounts else "off"
+
+    @property
+    def _engine_surfaces(self) -> bool:
+        """Whether the engine's results reach the desk and its actions. Never in
+        shadow: shadow records only and applies nothing (plan §10.2)."""
+        return self._engine is not None and str(self._settings.conversation.mode) != "shadow"
+
+    def shadow_invariant_violations(self) -> tuple[Any, ...]:
+        """Audit events that applied a shadow decision to a request (must be
+        none). One ledger read, on demand only; never part of a poll."""
+        from translog_quote.pipeline.conversation.invariants import shadow_state_changes
+
+        if self._engine is None:
+            return ()
+        return tuple(shadow_state_changes(self.audit.events, tuple(self._ci_store.ci_decisions())))
 
     def _build_conversation_engine(self) -> Any:
         """The analyzer for this mailbox, or ``None`` when the mailbox or the
@@ -904,8 +935,72 @@ class LiveSession:
 
     @property
     def conversation_enabled(self) -> bool:
-        """Whether §12.2 conversation actions can run (the engine is on)."""
-        return self._engine is not None
+        """Whether §12.2 conversation actions can run (the engine is on and is
+        not in shadow, where nothing is applied or shown)."""
+        return self._engine_surfaces
+
+    @property
+    def shadow_review_active(self) -> bool:
+        """Whether this mailbox runs shadow mode (so its recommendations can be
+        assessed). ``off`` and every non-shadow mode answer False: fail closed."""
+        return self._engine is not None and self._engine.mode == "shadow"
+
+    def shadow_view(self, request_id: str) -> dict[str, Any] | None:
+        """The read-only "Shadow, not applied" block for the request's detail
+        pane, from the analyzer's held copy (no Redis command), or ``None`` when
+        this mailbox is not in shadow or the recommendation has no evidence."""
+        from translog_quote.pipeline.conversation.shadow_review import reviewable
+
+        if not self.shadow_review_active or not reviewable(self._engine, request_id):
+            return None
+        record = self._engine.shadow_records[request_id]
+        return {
+            "decision_id": record.decision_id,
+            "to": record.to_status.value,
+            "category": record.category,
+            "evidence": [
+                {"message_id": e.message_id, "kind": e.kind, "span": e.span, "source": e.source}
+                for e in record.evidence
+                if e.message_id
+            ],
+            "reviews": [
+                {
+                    "reviewer": r.reviewer,
+                    "verdict": r.verdict,
+                    "note": r.note,
+                    "at": r.at.isoformat() if r.at else None,
+                }
+                for r in self._engine.reviews.values()
+                if r.decision_id == record.decision_id
+            ],
+        }
+
+    def shadow_assess(
+        self,
+        body: dict[str, object],
+        *,
+        actor: str,
+        attribution: dict[str, str | bool | int],
+    ) -> None:
+        """Record one reviewer's assessment of the current shadow recommendation.
+        Writes ``ci:reviews`` and nothing else; applies nothing."""
+        from translog_quote.pipeline.conversation.shadow_review import ReviewRefusedError, assess
+
+        if not self.shadow_review_active:
+            raise ReviewRefusedError(409, LiveSession.ENGINE_OFF)
+        raw_evidence = body.get("evidence")
+        evidence = tuple(str(m) for m in raw_evidence) if isinstance(raw_evidence, list) else ()
+        assess(
+            self._engine,
+            request_id=str(body.get("request_id") or ""),
+            decision_id=str(body.get("decision_id") or ""),
+            reviewer=actor,
+            verdict=str(body.get("verdict") or ""),
+            evidence_ids=evidence,
+            note=str(body.get("note") or ""),
+            attribution=attribution,
+            now=self._clock.now(),
+        )
 
     def conversation_request_of(self, body: dict[str, object]) -> str | None:
         """The request a conversation action is about, without writing
@@ -1043,13 +1138,13 @@ class LiveSession:
     def conversation_rows(self) -> dict[str, Any] | None:
         """The analyzer's in-memory status rows, or ``None`` while the engine is
         off. No Redis command: the rows are held by the analyzer."""
-        return None if self._engine is None else self._engine.rows
+        return self._engine.rows if self._engine_surfaces else None
 
     def conversation_decisions(self) -> tuple[Any, ...]:
         """This mailbox's decision history, read once and kept until a decision
         is committed here (an engine run, a desk action or a mirrored legacy
         review). Empty, with nothing read, while the engine is off."""
-        if self._engine is None:
+        if not self._engine_surfaces:
             return ()
         cached = self._decisions_cache
         if cached is None:
@@ -1058,8 +1153,9 @@ class LiveSession:
         return cached
 
     def _business_status(self, request_id: str) -> Any:
-        """The stored business status, read only while the engine is on."""
-        if self._engine is None:
+        """The stored business status, read only while the engine is on and
+        not in shadow."""
+        if not self._engine_surfaces:
             return None
         row = self._ci_store.ci_status(request_id)
         return row.status if row is not None else None
@@ -2800,7 +2896,7 @@ class LiveSession:
         self.requests[request_id].reconciliation = decision
         self.audit.events.append(event)  # already appended atomically to Redis
         self._restore_reconciliations()
-        if self._engine is not None:
+        if self._engine_surfaces:
             # §12.2: mirrored into ci:decisions so the old and new views agree.
             # Only while the engine is on: with it off, no ci:* command.
             from translog_quote.pipeline.conversation.actions import ConversationActions
