@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "employees": {
+    "ops.desk@forwarder.example": "forwarder.example",
+    "pricing@forwarder.example": "forwarder.example"
+  },
+  "company_domains": ["forwarder.example"],
+  "automated_senders": ["noreply@carrier-tracking.example", "@notifications.airline.example"],
+  "organisations": {
+    "acme-imports": ["buyer@acme.example", "logistics@acme.example", "@acme-group.example"],
+    "overseas-agent-1": ["@agent-one.example"]
+  }
+}

@@ -48,6 +48,7 @@ from translog_quote.domain.conversation.matrix import Gates
 from translog_quote.domain.conversation.observation import ObservationSet, normalise_message_id
 from translog_quote.domain.conversation.observe_prompt import observation_cache_key
 from translog_quote.domain.conversation.outcome import DeskFacts, OutcomeProposal, propose
+from translog_quote.domain.conversation.review import ShadowReview
 from translog_quote.domain.conversation.status import CLOSED_STATUSES, ConversationStatus
 from translog_quote.domain.conversation.successor import root_of
 from translog_quote.domain.workflow import QuotationRequest, RequestState
@@ -133,6 +134,11 @@ class ConversationAnalyzer:
         #: ``ci:status`` held in memory after the one startup read (§14.3):
         #: an idle poll costs no Redis command.
         self.rows: dict[str, ConversationStatus] = {}
+        #: Latest shadow recommendation per request and every review of it, held
+        #: in memory after the one startup read (shadow mode only): the detail
+        #: pane costs no Redis command.
+        self.shadow_records: dict[str, DecisionRecord] = {}
+        self.reviews: dict[str, ShadowReview] = {}
         #: request -> thread length at its persisted analysis (restart, G14).
         self.analysed_counts: dict[str, int] = {}
         #: request -> (request revision, thread length, last full read), for
@@ -159,13 +165,23 @@ class ConversationAnalyzer:
             # Shadow never writes ci:status; its restart key is kept in the
             # latest shadow record (one more read, shadow mode only).
             for rid, record in self._store.ci_all_shadow().items():
+                self.shadow_records[rid] = record
                 key = str(record.facts.get("analysis_key", ""))
                 if key and rid not in self._analysed:
                     self._analysed[rid] = key
                     count = record.facts.get("message_count")
                     if isinstance(count, int) and count > 0:
                         self.analysed_counts[rid] = count
+            self.reviews = {
+                field: ShadowReview.model_validate_json(raw)
+                for field, raw in self._store.ci_reviews().items()
+            }
         return len(self._analysed)
+
+    def record_review(self, review: ShadowReview) -> None:
+        """Store one shadow review (``ci:reviews`` only) and keep the held copy."""
+        self._store.set_ci_review(review.field, review.model_dump_json())
+        self.reviews[review.field] = review
 
     # -- analysis --------------------------------------------------------------
 
@@ -345,6 +361,8 @@ class ConversationAnalyzer:
         if outcome.result in ("applied", "already_applied", "shadow_recorded"):
             assert self._analysed is not None
             self._analysed[analysis.request_id] = analysis.analysis_key
+            if outcome.result == "shadow_recorded":
+                self.shadow_records[analysis.request_id] = analysis.commit.record
             if outcome.result == "applied" and analysis.commit.status is not None:
                 self.rows[analysis.request_id] = analysis.commit.status
         return outcome

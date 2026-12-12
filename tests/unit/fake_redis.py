@@ -135,6 +135,12 @@ class FakeRedis:
         bucket.extend(_b(v) for v in values)
         return len(bucket)
 
+    def scan_iter(self, match: str = "*") -> list[bytes]:
+        from fnmatch import fnmatchcase
+
+        names = {*self._hashes, *self._strings, *self._lists}
+        return [n.encode() for n in sorted(names) if fnmatchcase(n, match)]
+
     def lrange(self, name: str, start: int, end: int) -> list[bytes]:
         bucket = self._lists.get(name, [])
         if end == -1:

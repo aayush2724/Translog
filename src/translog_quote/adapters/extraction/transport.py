@@ -49,6 +49,11 @@ class _Throttled(TransientFailure):
         self.retry_after = retry_after
 
 
+class ModelTimeout(TransientFailure):
+    """The provider did not answer in time. A ``TransientFailure`` to everyone else;
+    the type only lets telemetry say "timeout" without reading a message."""
+
+
 def _parse_retry_after(raw: str | None) -> float | None:
     """Read a `Retry-After` header. Seconds, or an HTTP date.
 
@@ -193,7 +198,7 @@ class HttpxChatTransport:
                 self._url, json=payload, headers=self._headers(), timeout=self._timeout
             )
         except httpx.TimeoutException as exc:
-            raise TransientFailure(f"OpenRouter request timed out after {self._timeout}s") from exc
+            raise ModelTimeout(f"OpenRouter request timed out after {self._timeout}s") from exc
         except httpx.HTTPError as exc:
             # Deliberately not interpolating the exception's own text: httpx
             # includes the request URL, and the URL is the one place a key could

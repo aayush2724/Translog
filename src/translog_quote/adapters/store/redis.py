@@ -34,7 +34,11 @@ from typing import TYPE_CHECKING, Any
 
 from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.conversation import Thread
-from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
+from translog_quote.domain.conversation.reconciliation import (
+    IntentConfirmation,
+    Reconciliation,
+    review_revision,
+)
 from translog_quote.domain.workflow import QuotationRequest
 from translog_quote.errors import IllegalTransition
 from translog_quote.observability import get_logger
@@ -73,6 +77,7 @@ class RedisStore:
         self._delivery_key = f"{STORE_NAMESPACE}:{account}:delivery-intents"
         self._drafts_key = f"{STORE_NAMESPACE}:{account}:clarification-drafts"
         self._claims_key = f"{STORE_NAMESPACE}:{account}:clarification-claims"
+        self._intent_key = f"{STORE_NAMESPACE}:{account}:intent-confirmations"
         self._requests_key = f"{STORE_NAMESPACE}:{account}:requests"
         self._threads_key = f"{STORE_NAMESPACE}:{account}:threads"
         # ci:* (plan §13.2). Never read at construction: with the engine's mode
@@ -80,6 +85,9 @@ class RedisStore:
         self._ci_status_key = f"{STORE_NAMESPACE}:{account}:ci:status"
         self._ci_decisions_key = f"{STORE_NAMESPACE}:{account}:ci:decisions"
         self._ci_shadow_key = f"{STORE_NAMESPACE}:{account}:ci:shadow"
+        self._ci_reviews_key = f"{STORE_NAMESPACE}:{account}:ci:reviews"
+        self._ci_intent_shadow_key = f"{STORE_NAMESPACE}:{account}:ci:intent-shadow"
+        self._ci_intent_baseline_key = f"{STORE_NAMESPACE}:{account}:ci:intent-baseline"
         self._ci_archive_key = f"{STORE_NAMESPACE}:{account}:ci:archive"
         self._ci_meta_key = f"{STORE_NAMESPACE}:{account}:ci:meta"
         self._ci_messages_key = f"{STORE_NAMESPACE}:{account}:ci:messages"
@@ -173,6 +181,52 @@ class RedisStore:
                 ("draft", self._client.hget(self._drafts_key, request_id)),
             )
         }
+
+    def all_intent_confirmations(self) -> dict[str, IntentConfirmation]:
+        return {
+            _text(k): IntentConfirmation.model_validate_json(_text(v))
+            for k, v in self._client.hgetall(self._intent_key).items()
+        }
+
+    def confirm_intent(
+        self, request_id: str, expected: str, confirmation: IntentConfirmation
+    ) -> None:
+        """Record, once, that a held request is a genuine enquiry.
+
+        Writes only the ledger: the request, thread, review and audit keys are untouched, so older
+        releases read exactly what they did before."""
+        from redis.exceptions import WatchError
+
+        from translog_quote.domain.workflow import RequestState
+
+        pipe = self._client.pipeline()
+        try:
+            pipe.watch(self._requests_key, self._threads_key, self._drafts_key, self._claims_key)
+            raw = pipe.hget(self._requests_key, request_id)
+            current = {
+                "request": json.loads(_text(raw)) if raw else None,
+                "thread": None,
+                "draft": None,
+            }
+            thread_raw = pipe.hget(self._threads_key, request_id)
+            draft_raw = pipe.hget(self._drafts_key, request_id)
+            current["thread"] = json.loads(_text(thread_raw)) if thread_raw else None
+            current["draft"] = json.loads(_text(draft_raw)) if draft_raw else None
+            if review_revision(current) != expected or pipe.hget(self._claims_key, request_id):
+                raise IllegalTransition("The request changed or delivery is claimed")
+            if current["request"] is None or QuotationRequest.model_validate(
+                current["request"]
+            ).state not in {RequestState.NEEDS_INFO, RequestState.MANUAL_REVIEW}:
+                raise IllegalTransition("Only a held, unpriced request can be confirmed")
+            pipe.multi()
+            # HSETNX: a second confirmation, even a concurrent one, writes nothing.
+            pipe.hsetnx(self._intent_key, request_id, confirmation.model_dump_json())
+            if not pipe.execute()[0]:
+                raise IllegalTransition("This request is already confirmed")
+        except WatchError as exc:
+            raise IllegalTransition("Concurrent state change; review the request again") from exc
+        finally:
+            pipe.reset()
 
     def reconcile_request(
         self, request_id: str, expected: str, decision: Reconciliation, event: str
@@ -451,6 +505,57 @@ class RedisStore:
             _text(field): DecisionRecord.model_validate_json(_text(value))
             for field, value in (self._client.hgetall(self._ci_shadow_key) or {}).items()
         }
+
+    def ci_reviews(self) -> dict[str, str]:
+        return {
+            _text(f): _text(v)
+            for f, v in (self._client.hgetall(self._ci_reviews_key) or {}).items()
+        }
+
+    def set_ci_review(self, field: str, raw: str) -> None:
+        self._client.hset(self._ci_reviews_key, field, raw)
+
+    def ci_intent_shadow(self) -> dict[str, str]:
+        return {
+            _text(f): _text(v)
+            for f, v in (self._client.hgetall(self._ci_intent_shadow_key) or {}).items()
+        }
+
+    def set_ci_intent_shadow(self, field: str, raw: str) -> None:
+        self._client.hset(self._ci_intent_shadow_key, field, raw)
+
+    def ci_intent_baselines(self) -> dict[str, str]:
+        return {
+            _text(f): _text(v)
+            for f, v in (self._client.hgetall(self._ci_intent_baseline_key) or {}).items()
+        }
+
+    def add_ci_intent_baseline(self, version: str, raw: str, expected_current: str | None) -> None:
+        """WATCH, compare the pointer, then HSETNX the version and HSET the pointer
+        in one MULTI/EXEC: an approved baseline is never overwritten."""
+        from redis.exceptions import WatchError
+
+        from translog_quote.domain.conversation.intent_baseline import CURRENT_FIELD
+
+        key = self._ci_intent_baseline_key
+        pipe = self._client.pipeline()
+        try:
+            pipe.watch(key)
+            current = pipe.hget(key, CURRENT_FIELD)
+            if (_text(current) if current else None) != expected_current:
+                raise IllegalTransition("The baseline changed; reload it.")
+            if version == CURRENT_FIELD or pipe.hexists(key, version):
+                raise IllegalTransition("That baseline version already exists.")
+            pipe.multi()
+            pipe.hsetnx(key, version, raw)
+            pipe.hset(key, CURRENT_FIELD, version)
+            created, _ = pipe.execute()
+            if not created:
+                raise IllegalTransition("That baseline version already exists.")
+        except WatchError as exc:
+            raise IllegalTransition("The baseline changed; reload it.") from exc
+        finally:
+            pipe.reset()
 
     def ci_archive(self, decision_id: str) -> dict[str, Any] | None:
         raw = self._client.hget(self._ci_archive_key, decision_id)
