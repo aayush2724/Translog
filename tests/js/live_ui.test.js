@@ -1247,6 +1247,22 @@ check("resolve: the button waits for a name, then posts the name and the note", 
   eq(/Nothing is sent to the client/.test(section.textContent), true, "says nothing is sent");
 });
 
+check("a request card shows received in IST and the completion time only where there is one", () => {
+  const t = load(() => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) }));
+  t.ui.snap = snapshotWith([], {});
+  const flat = (card) => card.textContent.replace(/\u00A0/g, " ");
+  const done = flat(t.requestCard(request({
+    request_id: "R-D", received_at: "2026-12-01T04:30:00+00:00", completed_at: "2026-12-02T14:05:00+00:00",
+    first_seen_at: "2026-12-01T04:31:00+00:00" }), true));
+  eq(/R-D\s+·\s+01 Dec 2026, 10:00 AM IST/.test(done), true, "received time, converted from UTC to IST");
+  eq(/Completed 02 Dec 2026, 07:35 PM IST/.test(done), true, "completion time, converted from UTC to IST");
+  const pending = flat(t.requestCard(request({ request_id: "R-P", completed_at: null }), false));
+  eq(/Completed/.test(pending), false, "no completion line while pending or when none was recorded");
+  const unknown = flat(t.requestCard(request({ request_id: "R-U", received_at: null, first_seen_at: null,
+    completed_at: null }), false));
+  eq(/IST/.test(unknown), false, "no time is invented for a request with none recorded");
+});
+
 checkAsync("mark as unresolved: offered only where the server allows, confirmed with a name and a reason", async () => {
   const calls = [];
   const t = load((url, options) => {
