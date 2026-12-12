@@ -6,6 +6,7 @@ import argparse
 import os
 
 from translog_quote.config import ENV_FILE_VAR, load_settings
+from translog_quote.interface.web import preview_guard
 from translog_quote.interface.web.server import DEFAULT_HOST, DEFAULT_PORT, run
 from translog_quote.observability import configure_logging
 
@@ -63,6 +64,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+
+    refusal = preview_guard.enforce(
+        os.environ, live=args.live, public_bind=args.host not in ("127.0.0.1", "localhost", "::1")
+    )
+    if refusal:
+        print(refusal)
+        return 2
 
     try:
         settings = load_settings(args.env_file)
