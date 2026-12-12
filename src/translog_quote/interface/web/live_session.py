@@ -763,6 +763,84 @@ class LiveSession:
         if callable(write):
             write(record.message_id, record.model_dump_json())
 
+    @property
+    def intent_shadow_active(self) -> bool:
+        """Whether this mailbox runs the intent shadow (effective mode, so a
+        mailbox that is off or not allowed fails closed)."""
+        return self._conversation_mode == "shadow"
+
+    def intent_shadow_view(self) -> dict[str, Any]:
+        """Every intent-shadow reading with its evidence, reviews and the review
+        coverage, for a signed-in reviewer. Two ledger reads on demand (never in
+        a poll); nothing is written. Spans are the validated evidence only."""
+        from translog_quote.domain.conversation.intent_shadow import IntentShadowRecord
+        from translog_quote.pipeline.conversation import intent_review as review
+
+        if not self.intent_shadow_active:
+            raise LiveSequenceError(LiveSession.ENGINE_OFF)
+        records = sorted(
+            (
+                IntentShadowRecord.model_validate_json(raw)
+                for raw in self._ci_store.ci_intent_shadow().values()
+            ),
+            key=lambda r: r.message_id,
+        )
+        reviews = review.parse_reviews(self._ci_store.ci_reviews())
+        rows = [
+            {
+                "message_id": r.message_id,
+                "decision_id": review.decision_id(r),
+                "regex_intent": r.regex_intent,
+                "candidate_kind": r.candidate_kind,
+                "candidate_rule": r.candidate_rule,
+                "model_outcome": r.model_outcome,
+                "failure": r.failure,
+                "prediction": review.is_prediction(r),
+                "terminal_target": review.is_terminal_target(r),
+                "disagrees": r.disagrees,
+                "needs_review": review.needs_review(r),
+                "evidence": [
+                    {"message_id": e.message_id, "kind": e.kind, "span": e.span}
+                    for e in r.evidence
+                ],
+                "reviews": [
+                    {"reviewer": v.reviewer, "verdict": v.verdict, "note": v.note}
+                    for v in review.reviews_of(r, reviews)
+                ],
+            }
+            for r in records
+        ]
+        return {"coverage": review.coverage(records, reviews).as_json(), "readings": rows}
+
+    def intent_shadow_assess(
+        self,
+        body: dict[str, object],
+        *,
+        actor: str,
+        attribution: dict[str, str | bool | int],
+    ) -> None:
+        """One reviewer's verdict on one intent-shadow reading. Writes
+        ``ci:reviews`` and nothing else; applies nothing."""
+        from translog_quote.pipeline.conversation import intent_review as review
+        from translog_quote.pipeline.conversation.shadow_review import ReviewRefusedError
+
+        if not self.intent_shadow_active:
+            raise ReviewRefusedError(409, LiveSession.ENGINE_OFF)
+        raw_evidence = body.get("evidence")
+        review.assess(
+            self._ci_store,
+            message_id=str(body.get("message_id") or ""),
+            decision=str(body.get("decision_id") or ""),
+            reviewer=actor,
+            verdict=str(body.get("verdict") or ""),
+            evidence_ids=tuple(str(m) for m in raw_evidence)
+            if isinstance(raw_evidence, list)
+            else (),
+            note=str(body.get("note") or ""),
+            attribution=attribution,
+            now=self._clock.now(),
+        )
+
     def shadow_usage(self) -> dict[str, int]:
         """Model calls, tokens and milliseconds spent by shadow so far (counts
         only; this mailbox, this process)."""
@@ -775,6 +853,8 @@ class LiveSession:
             "prompt_tokens": s.prompt_tokens,
             "completion_tokens": s.completion_tokens,
             "latency_ms": s.latency_ms,
+            "timeouts": s.timeouts,
+            "throttled": s.throttled,
         }
 
     @property

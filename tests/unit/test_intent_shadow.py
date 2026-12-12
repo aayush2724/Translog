@@ -328,9 +328,7 @@ def test_shadow_changes_no_request_sends_nothing_and_writes_only_its_own_hash(
     assert len(rows) == 1, "one row: only the message regex could not decide"
     record = IntentShadowRecord.model_validate_json(next(iter(rows.values())))
     assert record.disagrees and record.model_outcome == "ok"
-    assert on.shadow_usage() == {
-        "calls": 0, "failures": 0, "prompt_tokens": 0, "completion_tokens": 0, "latency_ms": 0,
-    }  # the scripted observer bypasses the transport, so nothing is metered  # fmt: skip
+    assert not any(on.shadow_usage().values())  # a scripted observer bypasses the transport
 
 
 def test_redis_overhead_is_one_hset_per_undecided_message_and_zero_when_off(
@@ -341,7 +339,8 @@ def test_redis_overhead_is_one_hset_per_undecided_message_and_zero_when_off(
     assert not any("intent" in c for c in off_redis.commands)
     assert on_redis.commands.count("hset") - off_redis.commands.count("hset") == 1
     # Measured on this three-message poll: 10 commands off, 12 in shadow. One is
-    # this slice's HSET; the other is the shadow-mode start-up read of its ledger.
+    # this slice's HSET; the other is the HGETALL of ci:status in
+    # LiveSession.__init__ (_restore_reconciliations, run again once the M5 engine is built).
     assert len(on_redis.commands) - len(off_redis.commands) == 2
 
 

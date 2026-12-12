@@ -18,6 +18,7 @@ from translog_quote.domain.conversation.rules import IntentKind
 
 INTENT_SHADOW_SCHEMA_VERSION = 1
 
+FailureKind = Literal["", "timeout", "rate_limited", "other"]
 ModelOutcome = Literal[
     "ok", "not_called", "unavailable", "contract_violation", "budget_exhausted", "error"
 ]
@@ -53,6 +54,8 @@ class IntentShadowRecord(BaseModel):
     rules_version: str = ""
     model_id: str | None = None
     at: datetime | None = None
+    failure: FailureKind = ""
+    """Why a model call failed, as a fixed label (never the provider's message)."""
     model_calls: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0

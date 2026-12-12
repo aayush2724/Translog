@@ -11,6 +11,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any
 
+from translog_quote.adapters.extraction.transport import ModelTimeout, _Throttled
 from translog_quote.ports.usage import UsageSnapshot
 
 if TYPE_CHECKING:
@@ -28,7 +29,16 @@ class UsageMeter:
         with self._lock:
             return self._state
 
-    def record(self, *, prompt: int, completion: int, latency_ms: int, failed: bool) -> None:
+    def record(
+        self,
+        *,
+        prompt: int,
+        completion: int,
+        latency_ms: int,
+        failed: bool,
+        timeout: bool = False,
+        throttled: bool = False,
+    ) -> None:
         with self._lock:
             s = self._state
             self._state = UsageSnapshot(
@@ -37,6 +47,8 @@ class UsageMeter:
                 s.prompt_tokens + prompt,
                 s.completion_tokens + completion,
                 s.latency_ms + latency_ms,
+                s.timeouts + int(timeout),
+                s.throttled + int(throttled),
             )
 
 
@@ -63,12 +75,14 @@ class MeteredTransport:
         started = self._clock()
         try:
             body = self._inner.post_chat_completion(payload)
-        except BaseException:
+        except BaseException as exc:
             self.meter.record(
                 prompt=0,
                 completion=0,
                 latency_ms=round((self._clock() - started) * 1000),
                 failed=True,
+                timeout=isinstance(exc, ModelTimeout),
+                throttled=isinstance(exc, _Throttled),
             )
             raise
         self.meter.record(

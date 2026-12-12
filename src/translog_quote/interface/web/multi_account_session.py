@@ -501,6 +501,14 @@ class MultiAccountSession:
             body, actor=actor, attribution=attribution
         )
 
+    def intent_shadow_session(self, account: str) -> Any:
+        """One mailbox's session, for the intent shadow (read or review): the
+        slot is named by the caller and checked by the server."""
+        session = self.sessions.get(account)
+        if session is None:
+            raise LiveSequenceError("Unknown mailbox.")
+        return session
+
     def conversation_request_of(self, body: dict[str, object]) -> str | None:
         for session in self.sessions.values():
             if not session.conversation_enabled:

@@ -358,6 +358,15 @@ class ShadowIntentDecider:
                 rules_version="+".join(RULES_VERSIONS),
                 model_id=str(getattr(self.candidate.observer, "model_id", "")) or None,
                 at=self.clock(),
+                failure=(
+                    "timeout"
+                    if used and used.timeouts
+                    else "rate_limited"
+                    if used and used.throttled
+                    else "other"
+                    if used and used.failures
+                    else ""
+                ),
                 model_calls=used.calls if used else 0,
                 prompt_tokens=used.prompt_tokens if used else 0,
                 completion_tokens=used.completion_tokens if used else 0,

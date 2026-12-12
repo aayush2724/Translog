@@ -13,6 +13,8 @@ class UsageSnapshot:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     latency_ms: int = 0
+    timeouts: int = 0
+    throttled: int = 0
 
     def since(self, earlier: UsageSnapshot) -> UsageSnapshot:
         return UsageSnapshot(
@@ -21,6 +23,8 @@ class UsageSnapshot:
             self.prompt_tokens - earlier.prompt_tokens,
             self.completion_tokens - earlier.completion_tokens,
             self.latency_ms - earlier.latency_ms,
+            self.timeouts - earlier.timeouts,
+            self.throttled - earlier.throttled,
         )
 
 

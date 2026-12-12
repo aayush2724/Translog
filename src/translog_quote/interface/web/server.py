@@ -599,6 +599,11 @@ _CONVERSATION_ACTIONS: dict[str, str] = {
 #: M5: a reviewer's assessment of a shadow recommendation. Same sign-in and mailbox
 #: rules as the actions above, but it writes only ``ci:reviews`` and applies nothing.
 _SHADOW_ASSESS = "shadow/assess"
+#: M5: the intent shadow's reading list with its review coverage (read-only), and a
+#: reviewer's verdict on one reading (writes ``ci:reviews`` only). Same sign-in and
+#: mailbox rules as ``_SHADOW_ASSESS``; the mailbox is named by ``account``.
+_INTENT_VIEW = "shadow/intent-view"
+_INTENT_ASSESS = "shadow/assess-intent"
 
 
 #: Read-only live POST routes: they compose and return something and change
@@ -1615,7 +1620,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/live/"):
             name = path.removeprefix("/api/live/")
-            if name in _CONVERSATION_ACTIONS or name == _SHADOW_ASSESS:
+            if name in {_INTENT_VIEW, _INTENT_ASSESS}:
+                self._do_intent_shadow(name)
+            elif name in _CONVERSATION_ACTIONS or name == _SHADOW_ASSESS:
                 self._do_conversation_post(name)
             elif name in _LIVE_READS:
                 self._do_live_preview()
@@ -2404,6 +2411,69 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             block = view(selected)
             if block is not None:
                 snap["shadow"] = block
+
+    def _do_intent_shadow(self, name: str) -> None:
+        """The intent shadow for a reviewer: individual sign-in (401), the mailbox
+        (403), the engine mode (409). Reading changes nothing; a verdict writes
+        ``ci:reviews`` only."""
+        live = self._demo.live
+        if live is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        actor = self._conversation_actor()
+        if actor is None:
+            self._send_json(
+                {"error": "Shadow review needs your own sign-in. The shared desk login cannot."},
+                status=401,
+            )
+            return
+        username, slot, is_admin = actor
+        if name == _INTENT_ASSESS and body.get("by") not in (None, username):
+            self._send_json({"error": "A decision is recorded under your own sign-in."}, status=403)
+            return
+        if isinstance(live, MultiAccountSession):
+            account = str(body.get("account") or "")
+        else:
+            account = live.account.account_id if live.account is not None else ""
+        own = slot is not None and slot == account
+        reason = " ".join(str(body.get("reason") or body.get("note") or "").split())
+        if not own and not is_admin:
+            self._send_json({"error": "unauthorized"}, status=403)
+            return
+        if name == _INTENT_ASSESS and not own and not reason:
+            self._send_json({"error": "A review in another mailbox needs a reason."}, status=403)
+            return
+        attribution: dict[str, str | bool | int] = {
+            "actor": username,
+            "actor_slot": slot or "",
+            "actor_role": "admin" if is_admin else "employee",
+            "request_slot": account,
+            "cross_mailbox": not own,
+        }
+        if reason:
+            attribution["reason"] = reason[:500]
+        try:
+            with self._demo.lock:
+                session: Any = (
+                    live.intent_shadow_session(account)
+                    if isinstance(live, MultiAccountSession)
+                    else live
+                )
+                if not getattr(session, "intent_shadow_active", False):
+                    self._send_json({"error": LiveSession.ENGINE_OFF}, status=409)
+                    return
+                if name == _INTENT_ASSESS:
+                    session.intent_shadow_assess(body, actor=username, attribution=attribution)
+                self._send_json(session.intent_shadow_view())
+        except ReviewRefusedError as exc:
+            self._send_json({"error": str(exc)}, status=exc.status)
+        except LiveSequenceError as exc:
+            self._send_json({"error": str(exc)}, status=409)
 
     def _do_conversation_post(self, name: str) -> None:
         """One §12.2 action. In order: individual identity (401), the engine
