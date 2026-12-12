@@ -45,6 +45,7 @@ from translog_quote.interface.web.live_session import (
 from translog_quote.interface.web.multi_account_session import MultiAccountSession
 from translog_quote.interface.web.onboarding import PENDING_TTL_SECONDS, Outcome, slots_payload
 from translog_quote.interface.web.onboarding_store import OnboardingRefused
+from translog_quote.interface.web.preview_guard import preview_enabled
 from translog_quote.interface.web.roster_store import build_roster_store
 from translog_quote.interface.web.session import DemoSequenceError, DemoSession
 from translog_quote.interface.web.user_store import (
@@ -2548,8 +2549,9 @@ def run(
         )
 
     # A public bind must be the real workflow, never the scripted POC — which runs
-    # on simulated data end to end. Loopback stays open for the local demo.
-    if _binds_publicly(host) and not live:
+    # on simulated data end to end. Loopback stays open for the local demo, and so
+    # does the hosted staging preview, which preview_guard has already checked.
+    if _binds_publicly(host) and not live and not preview_enabled(os.environ):
         print(
             f"Refusing to serve the scripted demonstration on a non-loopback address "
             f"({host}): it runs on simulated data. A public bind must run --live; bind "
