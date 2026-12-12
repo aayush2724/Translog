@@ -50,11 +50,7 @@ from translog_quote.domain.conversation.employee_response import (
     blocks_automatic_delivery,
     prior_quotation_needs_review,
 )
-from translog_quote.domain.conversation.reconciliation import (
-    IntentConfirmation,
-    Reconciliation,
-    review_revision,
-)
+from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
 from translog_quote.domain.email.facts import NO_FACTS, safe_header_text
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
@@ -127,6 +123,7 @@ if TYPE_CHECKING:
     from translog_quote.config import GmailAccount, Settings
     from translog_quote.domain.clarification import ClarificationMessage
     from translog_quote.domain.conversation import Thread
+    from translog_quote.domain.conversation.reconciliation import IntentConfirmation
     from translog_quote.domain.email import RawEmail
     from translog_quote.domain.quotation import ApprovalDecision
     from translog_quote.domain.shipment import ShipmentRecord
@@ -2334,6 +2331,8 @@ class LiveSession:
 
         It is then counted as received and stays open and unpriced; no quotation or completion is
         claimed. Persisted durably first, once, then applied here. Nothing is sent."""
+        from translog_quote.domain.conversation.reconciliation import IntentConfirmation
+
         request = self.requests.get(request_id)
         apply = getattr(self._durable, "confirm_intent", None)
         who = safe_header_text(by.strip(), 200)
