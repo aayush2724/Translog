@@ -795,8 +795,7 @@ class LiveSession:
             raise LiveSequenceError("Unknown filter.")
         try:
             since, until = (
-                _datetime.fromisoformat(str(q[k])) if q.get(k) else None
-                for k in ("since", "until")
+                _datetime.fromisoformat(str(q[k])) if q.get(k) else None for k in ("since", "until")
             )
         except ValueError as exc:
             raise LiveSequenceError("Dates must be ISO 8601.") from exc
@@ -838,8 +837,7 @@ class LiveSession:
                 "disagrees": r.disagrees,
                 "needs_review": review.needs_review(r),
                 "evidence": [
-                    {"message_id": e.message_id, "kind": e.kind, "span": e.span}
-                    for e in r.evidence
+                    {"message_id": e.message_id, "kind": e.kind, "span": e.span} for e in r.evidence
                 ],
                 "reviews": [
                     {"reviewer": v.reviewer, "verdict": v.verdict, "note": v.note}

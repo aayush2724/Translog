@@ -338,10 +338,11 @@ def test_redis_overhead_is_one_hset_per_undecided_message_and_zero_when_off(
     _, _, on_redis = _desk("shadow", monkeypatch)
     assert not any("intent" in c for c in off_redis.commands)
     assert on_redis.commands.count("hset") - off_redis.commands.count("hset") == 1
-    # Measured on this three-message poll: 10 commands off, 12 in shadow. One is
-    # this slice's HSET; the other is the HGETALL of ci:status in
-    # LiveSession.__init__ (_restore_reconciliations, run again once the M5 engine is built).
-    assert len(on_redis.commands) - len(off_redis.commands) == 2
+    # Measured on this three-message poll with #41 merged: 11 commands off, 13 in
+    # shadow (#41 added one HGETALL of intent-confirmations to both). Shadow's two
+    # are this slice's HSET and the HGETALL of ci:status in LiveSession.__init__
+    # (_restore_reconciliations, run again once the M5 engine is built).
+    assert (len(off_redis.commands), len(on_redis.commands)) == (11, 13)
 
 
 def test_shadow_runs_are_repeatable(monkeypatch: pytest.MonkeyPatch) -> None:
