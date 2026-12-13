@@ -181,7 +181,10 @@ class RedisStore:
 
         pipe = self._client.pipeline()
         try:
-            pipe.watch(self._requests_key, self._threads_key, self._drafts_key, self._claims_key)
+            reviews = self._requests_key + ":reviews"
+            pipe.watch(
+                self._requests_key, self._threads_key, self._drafts_key, self._claims_key, reviews
+            )
             raw = pipe.hget(self._requests_key, request_id)
             current = {
                 "request": json.loads(_text(raw)) if raw else None,
@@ -198,6 +201,8 @@ class RedisStore:
                 current["request"]
             ).state not in {RequestState.NEEDS_INFO, RequestState.MANUAL_REVIEW}:
                 raise IllegalTransition("Only a held, unpriced request can be confirmed")
+            if pipe.hget(reviews, request_id):
+                raise IllegalTransition("This request already has a review decision")
             pipe.multi()
             # HSETNX: a second confirmation, even a concurrent one, writes nothing.
             pipe.hsetnx(self._intent_key, request_id, confirmation.model_dump_json())
@@ -254,6 +259,7 @@ class RedisStore:
             self._requests_key + ":reviews",
             self._requests_key + ":review-history",
             self._audit_key,
+            self._intent_key,
         ]
         try:
             pipe.watch(*keys)
@@ -273,6 +279,9 @@ class RedisStore:
                 raise IllegalTransition("The reviewed record changed or delivery is claimed")
             if pipe.hget(keys[4], request_id) or pipe.hget(keys[5], request_id):
                 raise IllegalTransition("This request already has a review decision")
+            # One decision per message: a confirmed enquiry is never reviewed out of the totals.
+            if decision.kind in {"non_quotation", "followup"} and pipe.hget(keys[7], request_id):
+                raise IllegalTransition("A confirmed enquiry cannot be reviewed as not counted")
             pipe.multi()
             pipe.hset(
                 self._requests_key + ":review-history",

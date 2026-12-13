@@ -617,6 +617,8 @@ def test_the_live_surfaces_are_closed_whitelists() -> None:
         "request/reconcile",
         # A signed-in individual confirms a held message is a genuine enquiry; sends nothing.
         "request/confirm-enquiry",
+        # ...or decides it is not an enquiry: settled uncounted, audited; sends nothing.
+        "request/reject-enquiry",
         # A named, confirmed person reopens a completed enquiry; prices and sends nothing.
         "request/mark-unresolved",
         "manual-review/send-email",

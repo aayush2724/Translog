@@ -409,6 +409,22 @@ def _live_confirm_enquiry(
     )
 
 
+#: Decisions about a held message's intent: only a signed-in individual may take them.
+_INTENT_DECISIONS = frozenset({"request/confirm-enquiry", "request/reject-enquiry"})
+
+
+def _live_reject_enquiry(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Record a held message as not an enquiry. ``by`` comes from the signed-in individual."""
+    session.reject_enquiry(
+        str(body.get("request_id", "")),
+        by=str(body.get("by", "")),
+        expected_revision=str(body.get("expected_revision", "")),
+        note=str(body.get("note", "") or ""),
+    )
+
+
 def _live_resolve_manual_review(
     session: LiveSession | MultiAccountSession, body: dict[str, object]
 ) -> None:
@@ -585,6 +601,7 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
     "manual-review/resolve": _live_resolve_manual_review,
     "request/reconcile": _live_reconcile_request,
     "request/confirm-enquiry": _live_confirm_enquiry,
+    "request/reject-enquiry": _live_reject_enquiry,
     "request/mark-unresolved": _live_mark_unresolved,
     "manual-review/send-email": _live_send_manual_email,
     "ambiguous/resolve": _live_resolve_ambiguous,
@@ -2310,7 +2327,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if name.startswith("ambiguous/") and not self._authorize_ambiguous(live, slot, body):
             return
 
-        if name == "request/confirm-enquiry" and not self._require_individual(body):
+        if name in _INTENT_DECISIONS and not self._require_individual(body):
             return
 
         poller = self._demo.poller

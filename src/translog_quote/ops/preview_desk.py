@@ -20,7 +20,11 @@ from typing import Any
 
 from translog_quote import bootstrap
 from translog_quote.config import GmailAccount, load_settings
-from translog_quote.domain.conversation.reconciliation import IntentConfirmation, review_revision
+from translog_quote.domain.conversation.reconciliation import (
+    IntentConfirmation,
+    Reconciliation,
+    review_revision,
+)
 from translog_quote.domain.email.model import RawEmail
 from translog_quote.domain.extraction import ExtractedValue, ExtractionResult
 from translog_quote.domain.workflow import RequestState
@@ -66,12 +70,16 @@ class _PreviewStore:
     def __init__(self) -> None:
         self._store: Any = bootstrap.build_memory_store()
         self.confirmations: dict[str, IntentConfirmation] = {}
+        self.reviews: dict[str, Reconciliation] = {}
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 
     def all_intent_confirmations(self) -> dict[str, IntentConfirmation]:
         return dict(self.confirmations)
+
+    def all_reconciliations(self) -> dict[str, Reconciliation]:
+        return dict(self.reviews)
 
     def reconciliation_snapshot(self, request_id: str) -> dict[str, Any]:
         request = self._store.get_request(request_id)
@@ -92,7 +100,37 @@ class _PreviewStore:
             raise IllegalTransition("Only a held, unpriced request can be confirmed")
         if request_id in self.confirmations:
             raise IllegalTransition("This request is already confirmed")
+        if request_id in self.reviews:
+            raise IllegalTransition("This request already has a review decision")
         self.confirmations[request_id] = confirmation
+
+    def reconcile_request(
+        self, request_id: str, expected: str, decision: Reconciliation, event: str
+    ) -> tuple[Any, None]:
+        request = self._store.get_request(request_id)
+        if review_revision(self.reconciliation_snapshot(request_id)) != expected:
+            raise IllegalTransition("The request changed after review")
+        if request is None or request.state not in {
+            RequestState.NEEDS_INFO,
+            RequestState.MANUAL_REVIEW,
+        }:
+            raise IllegalTransition("Only held, unpriced requests may be reconciled")
+        if request_id in self.reviews:
+            raise IllegalTransition("This request already has a review decision")
+        if decision.kind in {"non_quotation", "followup"} and request_id in self.confirmations:
+            raise IllegalTransition("A confirmed enquiry cannot be reviewed as not counted")
+        updated = request.model_copy(
+            update={
+                "state": RequestState.RESOLVED,
+                "resolved_by": decision.by,
+                "resolved_at": decision.at,
+                "settled_at": decision.at,
+                "resolution_note": decision.note,
+            }
+        )
+        self._store.save_request(updated)
+        self.reviews[request_id] = decision
+        return updated, None
 
 
 class _Roster:

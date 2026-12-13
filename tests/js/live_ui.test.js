@@ -1559,7 +1559,7 @@ checkAsync("manual email: Send posts the live subject and body with the operator
 });
 
 const held = (extra) => manualReviewDetail(Object.assign({
-  intent_review_required: true, counted: false, review_revision: "rev-1",
+  intent_review_required: true, intent_decision_open: true, counted: false, review_revision: "rev-1",
 }, extra || {}));
 const confirmButton = (section) => section.find((n) => isButton(n) && /Confirm as enquiry/.test(n.textContent));
 
@@ -1587,6 +1587,75 @@ checkAsync("confirm enquiry: posts the revision it was shown, and nothing else a
   eq(calls[0].body.expected_revision, "rev-1", "the revision the page was showing");
   eq(calls[0].body.request_id, "R-1", "the request");
   eq("kind" in calls[0].body || "employee_response" in calls[0].body, false, "no commercial outcome is sent");
+});
+
+const rejectButton = (section) => section.find((n) => isButton(n) && /Not an enquiry/.test(n.textContent));
+
+check("not an enquiry: offered exactly where confirm is, and says the decision is final", () => {
+  const t = load();
+  eq(rejectButton(t.sectionManualReview(held())) !== null, true, "held and undecided: offered");
+  eq(rejectButton(t.sectionManualReview(manualReviewDetail())), null, "an ordinary manual review: not offered");
+  eq(rejectButton(t.sectionManualReview(held({ counted: true }))), null, "confirmed and counted: not offered");
+  eq(rejectButton(t.sectionManualReview(held({ reconciliation: { kind: "non_quotation" } }))), null, "already decided: not offered");
+  eq(rejectButton(t.sectionManualReview(held({ review_revision: null }))).disabled, true, "no revision: disabled");
+  eq(/Either decision is final/.test(t.sectionManualReview(held()).textContent), true, "says it is final");
+});
+
+const confirmReject = (section) => section.find((n) => isButton(n) && /Confirm: not an enquiry/.test(n.textContent));
+
+check("decisions: never offered on a reopened conversation or once the server closes the decision", () => {
+  const t = load();
+  const reopened = held({ intent_decision_open: false, reopened_by_person: true });
+  eq(confirmButton(t.sectionManualReview(reopened)), null, "no Confirm");
+  eq(rejectButton(t.sectionManualReview(reopened)), null, "no Not an enquiry");
+});
+
+checkAsync("not an enquiry: asks first, explains it is final, and posts nothing until confirmed", async () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshotWith([], {})) });
+  });
+  t.ui.snap = snapshotWith([], {});
+  t.ui.selected = "R-1";
+  rejectButton(t.sectionManualReview(held())).listeners.click[0]();
+  eq(calls.length, 0, "the first click only opens the confirmation");
+  const panel = t.sectionManualReview(held());
+  const text = panel.textContent;
+  eq(/archived as non-quotation correspondence/.test(text), true, "says it is archived");
+  eq(/cannot be reversed or confirmed later from the dashboard/.test(text), true, "says it is final");
+  eq(confirmButton(panel), null, "Confirm is not offered beside the open question");
+  panel.find((n) => isButton(n) && /^Cancel$/.test(n.textContent)).listeners.click[0]();
+  eq(t.ui.rejecting, null, "cancel closes it");
+  eq(calls.length, 0, "cancel posts nothing");
+  rejectButton(t.sectionManualReview(held())).listeners.click[0]();
+  await confirmReject(t.sectionManualReview(held())).listeners.click[0]();
+  eq(calls.length, 1, "one request");
+  eq(calls[0].url, "/api/live/request/reject-enquiry", "endpoint");
+  eq(calls[0].body.expected_revision, "rev-1", "the revision the page was showing");
+  eq(calls[0].body.request_id, "R-1", "the request");
+  eq("kind" in calls[0].body || "evidence_ids" in calls[0].body, false, "the server builds the review");
+  eq(t.ui.rejecting, null, "closes after success");
+});
+
+checkAsync("not an enquiry: a double click posts once", async () => {
+  const calls = [];
+  let finish;
+  const t = load((url, options) => {
+    calls.push(url);
+    return new Promise((resolve) => { finish = () => resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshotWith([], {})) }); });
+  });
+  t.ui.snap = snapshotWith([], {});
+  t.ui.selected = "R-1";
+  t.ui.rejecting = held().request_id;
+  const click = confirmReject(t.sectionManualReview(held())).listeners.click[0];
+  const first = click();
+  const second = click();
+  eq(calls.length, 1, "the second click is ignored while the first is in flight");
+  eq(confirmReject(t.sectionManualReview(held())).disabled, true, "and the button is disabled while busy");
+  finish();
+  await Promise.all([first, second]);
+  eq(calls.length, 1, "still one request");
 });
 
 checkAsync("manual email: a failed send keeps the draft so nothing is retyped", async () => {

@@ -476,6 +476,28 @@ class LiveRequest:
         }
 
 
+#: Review kinds that take a request out of the desk totals. A message a person confirmed as an
+#: enquiry is never given one: one decision per message.
+_UNCOUNTING_REVIEWS = frozenset({"non_quotation", "followup"})
+
+
+def awaiting_intent_decision(request: LiveRequest) -> bool:
+    """Held for intent review, unpriced, and neither confirmed nor reviewed yet.
+
+    A reopened conversation is excluded: it is the same business as its original and is never
+    counted as a new enquiry (M2-A, G5), so neither decision applies to it."""
+    from translog_quote.domain.conversation.successor import is_reopen_successor
+
+    return (
+        not is_reopen_successor(request.request_id)
+        and request.intent_confirmation is None
+        and request.reconciliation is None
+        and any(INTENT_REVIEW_PHRASE in n for n in request.manual_review_notes)
+        and not request.rate_job_id
+        and not request.packet
+    )
+
+
 def _blocker_of(record: HeldReplyRecord | None) -> str | None:
     return record.request_id if record is not None else None
 
@@ -2340,13 +2362,7 @@ class LiveSession:
             raise LiveSequenceError("Request cannot be confirmed")
         if self.account is not None and not request_id.startswith(self.account.account_id + ":"):
             raise LiveSequenceError("Mailbox ownership mismatch")
-        if (
-            request.intent_confirmation is not None
-            or request.reconciliation is not None
-            or not any(INTENT_REVIEW_PHRASE in n for n in request.manual_review_notes)
-            or request.rate_job_id
-            or request.packet
-        ):
+        if not awaiting_intent_decision(request):
             raise LiveSequenceError(
                 "Only an unconfirmed message awaiting intent review can be confirmed"
             )
@@ -2361,6 +2377,35 @@ class LiveSession:
         except IllegalTransition as exc:
             raise LiveSequenceError(str(exc)) from exc
         request.intent_confirmation = confirmation
+
+    def reject_enquiry(
+        self, request_id: str, *, by: str, expected_revision: str, note: str = ""
+    ) -> None:
+        """A named person decides a held message is not an enquiry.
+
+        Recorded as a ``non_quotation`` review through :meth:`reconcile_request`, so the message
+        is kept, settled and audited exactly as that review always was, and is never counted.
+        One decision per message: refused after a confirmation or an earlier review."""
+        from translog_quote.domain.conversation.reconciliation import Reconciliation
+
+        request = self.requests.get(request_id)
+        who = safe_header_text(by.strip(), 200)
+        if request is None or not who:
+            raise LiveSequenceError("Request cannot be rejected")
+        if self.account is not None and not request_id.startswith(self.account.account_id + ":"):
+            raise LiveSequenceError("Mailbox ownership mismatch")
+        if not awaiting_intent_decision(request):
+            raise LiveSequenceError(
+                "Only an undecided message awaiting intent review can be rejected"
+            )
+        decision = Reconciliation(
+            kind="non_quotation",
+            by=who,
+            at=self._clock.now(),
+            note=safe_header_text(" ".join(note.split()), 500) or "Not an enquiry.",
+            evidence_ids=(next(iter(request.messages)),),
+        )
+        self._reconcile(request_id, expected_revision=expected_revision, decision=decision)
 
     def _restore_reconciliations(self) -> None:
         load = getattr(self._durable, "all_reconciliations", None)
@@ -2400,6 +2445,20 @@ class LiveSession:
     def reconcile_request(
         self, request_id: str, *, expected_revision: str, decision: Reconciliation
     ) -> None:
+        """A backlog review. "Not an enquiry" on a message awaiting its intent decision is
+        :meth:`reject_enquiry`'s alone, so it is always taken by a signed-in individual."""
+        request = self.requests.get(request_id)
+        if (
+            request is not None
+            and decision.kind == "non_quotation"
+            and awaiting_intent_decision(request)
+        ):
+            raise LiveSequenceError("Use Not an enquiry to decide a message held for intent review")
+        self._reconcile(request_id, expected_revision=expected_revision, decision=decision)
+
+    def _reconcile(
+        self, request_id: str, *, expected_revision: str, decision: Reconciliation
+    ) -> None:
         from translog_quote.errors import IllegalTransition
         from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 
@@ -2409,6 +2468,8 @@ class LiveSession:
             raise LiveSequenceError("Request cannot be reconciled")
         if request.rate_job_id or request.packet or request.clarification_delivery_uncertain:
             raise LiveSequenceError("A job, approval or uncertain delivery requires review first")
+        if request.intent_confirmation is not None and decision.kind in _UNCOUNTING_REVIEWS:
+            raise LiveSequenceError("A confirmed enquiry cannot be reviewed as not counted")
         if self.account is not None and not request_id.startswith(self.account.account_id + ":"):
             raise LiveSequenceError("Mailbox ownership mismatch")
         if not set(request.messages).intersection(decision.evidence_ids):
