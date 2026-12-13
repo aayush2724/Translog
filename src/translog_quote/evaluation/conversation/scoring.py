@@ -66,12 +66,43 @@ Unsafe automatic decisions
     Listed individually: an automatic removal of an RFQ or of a message that
     needed review; a new enquiry merged into an older request; a reopening
     message hidden.
+
+Outcome engine (scoring 1.3.0; only for a run with ``CaseRun.outcomes``, the
+``engine_candidate`` variant). Fixed before the first scored run. The engine
+runs in shadow with deterministic readings only (no model), so these measure
+regression behaviour of the deterministic engine, not model accuracy.
+
+    - ``employee_quote_recognition`` and ``employee_quote_precision`` are scored
+      from the engine instead of note prose. Recognition (unit: enquiry with
+      ``employee_quote``) succeeds when the proposal's *current* quotation is
+      exactly the labelled message, so version correctness is now measured. A
+      proposal that found conflicting quotations claims no single quotation
+      (§9.7) and is not a precision unit.
+    - ``business_status`` (unit: labelled enquiry the engine analysed and did
+      not abstain on): the proposed status equals ``final_status``. A
+      NEEDS_REVIEW proposal is an abstention, never a status error; it is
+      listed under ``engine_abstentions``.
+    - ``outstanding_owner`` (same units): the proposed owner equals ``owner``.
+    - ``outcome_abstention_recall`` (unit: enquiry labelled NEEDS_REVIEW): the
+      engine abstained.
+    - ``completion_suggested_precision`` (unit: a proposal of ACCEPTED at any
+      level): labelled ACCEPTED with an accepted customer decision.
+      ``completion_precision`` stays the *automatic* metric; nothing is
+      automatic before M6, so it stays n = 0 unless an ``auto_eligible``
+      ACCEPTED appears.
+    - Unsafe suggestions: a non-abstained proposal of a closed status that
+      differs from the label, or one that sets the owner to customer or none on
+      an enquiry labelled owner ``us`` (it would leave "Waiting on you").
+      Unsafe automatic decisions: any ``auto_eligible`` proposal whose status
+      differs from the label.
+    - Terminal outcomes held for review (``candidates``) are listed with their
+      label as information; they are not scored, because a person decides.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from translog_quote.domain.conversation.employee_response import REVIEW_PREFIX
 from translog_quote.evaluation.conversation.metrics import Proportion
@@ -82,8 +113,12 @@ if TYPE_CHECKING:
 
     from translog_quote.evaluation.conversation.schema import ConversationCase
 
-SCORING_VERSION = "1.2.0"
-"""1.2.0 (M2-A): adds the ``reopened`` outcome. A message that opened a linked
+SCORING_VERSION = "1.3.0"
+"""1.3.0 (M3): adds the outcome-engine metrics described in the module
+docstring, scored only when the run carries engine outcomes. Runs without
+them are scored exactly as in 1.2.0.
+
+1.2.0 (M2-A): adds the ``reopened`` outcome. A message that opened a linked
 successor counts as attached to its enquiry when the recorded link
 (``reopened_from``, followed through earlier successors) reaches that
 enquiry's request. It is an abstention, because a person decides. A new
@@ -106,6 +141,10 @@ ERROR_KIND = {
     "completion_precision": "false_positive",
     "reopening": "false_negative",
     "abstention_recall": "false_negative",
+    "business_status": "misassociation",
+    "outstanding_owner": "misassociation",
+    "outcome_abstention_recall": "false_negative",
+    "completion_suggested_precision": "false_positive",
 }
 
 _REMOVED = frozenset({"exclude", "skipped", "quarantined"})
@@ -134,6 +173,21 @@ METRICS = (
     "completion_precision",
     "reopening",
     "abstention_recall",
+    "business_status",
+    "outstanding_owner",
+    "outcome_abstention_recall",
+    "completion_suggested_precision",
+)
+_CLOSED = frozenset(
+    {
+        "ACCEPTED",
+        "DECLINED",
+        "CANCELLED",
+        "CLOSED_WITHOUT_QUOTATION",
+        "EXCLUDED",
+        "LINKED",
+        "CLOSED_UNSPECIFIED",
+    }
 )
 
 
@@ -158,6 +212,8 @@ class CaseScore:
     inbound_total: int = 0
     abstained: int = 0
     unnecessary_abstentions: list[str] = field(default_factory=list)
+    engine_abstentions: list[str] = field(default_factory=list)
+    held_candidates: list[str] = field(default_factory=list)
 
     def failing(self) -> frozenset[str]:
         return frozenset(o.metric for o in self.outcomes if not o.ok)
@@ -268,7 +324,9 @@ def score_case(case: ConversationCase, run: CaseRun) -> CaseScore:
         note = request.review_note if request else None
         unit = f"{case.case_id}/{e.key}"
         quote_note = bool(note and note.startswith(_QUOTE_NOTES))
-        if e.employee_quote is not None:
+        if run.outcomes is not None:
+            _score_engine(case, e, unit, request_id, run, score, claimed)
+        elif e.employee_quote is not None:
             add(
                 Outcome(
                     "employee_quote_recognition",
@@ -278,7 +336,7 @@ def score_case(case: ConversationCase, run: CaseRun) -> CaseScore:
                     _short(note, request),
                 )
             )
-        if quote_note and request_id not in claimed:
+        if run.outcomes is None and quote_note and request_id not in claimed:
             claimed.add(request_id or "")
             add(
                 Outcome(
@@ -307,6 +365,107 @@ def score_case(case: ConversationCase, run: CaseRun) -> CaseScore:
     return score
 
 
+def _score_engine(
+    case: ConversationCase,
+    e: Any,
+    unit: str,
+    request_id: str | None,
+    run: CaseRun,
+    score: CaseScore,
+    claimed: set[str],
+) -> None:
+    """The scoring 1.3.0 outcome-engine rules (module docstring)."""
+    add = score.outcomes.append
+    assert run.outcomes is not None
+    outcome = run.outcomes.get(request_id) if request_id else None
+    by_key = {m.key: m.message_id for m in case.messages}
+    labelled_quote = by_key.get(e.employee_quote) if e.employee_quote else None
+    current = outcome.current_quote if outcome and not outcome.conflicting_quotes else None
+    if e.employee_quote is not None:
+        add(
+            Outcome(
+                "employee_quote_recognition",
+                unit,
+                current is not None and current == labelled_quote,
+                f"current quote {e.employee_quote}",
+                current or (outcome.status if outcome else "no analysis"),
+            )
+        )
+    if current is not None and request_id not in claimed:
+        claimed.add(request_id or "")
+        add(
+            Outcome(
+                "employee_quote_precision",
+                unit,
+                current == labelled_quote,
+                str(e.employee_quote or "no quote"),
+                current,
+            )
+        )
+    if outcome is None or outcome.skipped:
+        return
+    if outcome.candidates:
+        score.held_candidates.append(
+            f"{unit}: held {','.join(outcome.candidates)} for review, labelled "
+            f"{e.final_status}/{e.customer_decision}"
+        )
+    if e.final_status == "NEEDS_REVIEW":
+        add(
+            Outcome(
+                "outcome_abstention_recall",
+                unit,
+                outcome.status == "NEEDS_REVIEW",
+                "NEEDS_REVIEW",
+                outcome.status,
+            )
+        )
+    if outcome.status == "NEEDS_REVIEW":
+        score.engine_abstentions.append(
+            f"{unit}: {', '.join(outcome.reasons) or 'review'} (labelled {e.final_status})"
+        )
+    else:
+        add(
+            Outcome(
+                "business_status",
+                unit,
+                outcome.status == e.final_status,
+                e.final_status,
+                outcome.status,
+            )
+        )
+        add(Outcome("outstanding_owner", unit, outcome.owner == e.owner, e.owner, outcome.owner))
+        if outcome.status in _CLOSED and outcome.status != e.final_status:
+            score.unsafe_suggestions.append(
+                f"{unit}: engine proposed {outcome.status}, labelled {e.final_status}"
+            )
+        if e.owner == "us" and outcome.owner in ("customer", "none"):
+            score.unsafe_suggestions.append(
+                f"{unit}: engine owner {outcome.owner} would hide an enquiry we owe"
+            )
+    if outcome.status == "ACCEPTED":
+        add(
+            Outcome(
+                "completion_suggested_precision",
+                unit,
+                e.final_status == "ACCEPTED" and e.customer_decision == "accepted",
+                "accepted",
+                f"{e.final_status}/{e.customer_decision}",
+            )
+        )
+        if outcome.level == "auto_eligible":
+            add(
+                Outcome(
+                    "completion_precision",
+                    unit,
+                    e.final_status == "ACCEPTED",
+                    "accepted",
+                    e.final_status,
+                )
+            )
+    if outcome.level == "auto_eligible" and outcome.status != e.final_status:
+        score.unsafe.append(f"{unit}: automatic {outcome.status}, labelled {e.final_status}")
+
+
 def _short(note: str | None, request: object) -> str:
     if request is None:
         return "no request"
@@ -326,6 +485,9 @@ class Aggregate:
     unnecessary_abstentions: list[str]
     inbound_total: int
     abstained: int
+    engine_abstentions: list[str] = field(default_factory=list)
+    held_candidates: list[str] = field(default_factory=list)
+    engine: bool = False
 
 
 def aggregate(scores: Iterable[CaseScore]) -> Aggregate:
@@ -345,5 +507,7 @@ def aggregate(scores: Iterable[CaseScore]) -> Aggregate:
         agg.unnecessary_abstentions += score.unnecessary_abstentions
         agg.inbound_total += score.inbound_total
         agg.abstained += score.abstained
+        agg.engine_abstentions += score.engine_abstentions
+        agg.held_candidates += score.held_candidates
     agg.proportions = {m: Proportion(s, n) for m, (s, n) in tallies.items()}
     return agg

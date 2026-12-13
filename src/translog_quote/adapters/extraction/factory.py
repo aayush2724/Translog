@@ -7,7 +7,7 @@ settings object, no environment and no network.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from translog_quote.adapters.extraction.openrouter import OpenRouterExtractionAdapter
 from translog_quote.adapters.extraction.transport import HttpxChatTransport
@@ -43,3 +43,27 @@ def build_openrouter_extractor(settings: Settings) -> OpenRouterExtractionAdapte
         backoff_seconds=openrouter.retry_backoff_seconds,
     )
     return OpenRouterExtractionAdapter(transport=transport, model=openrouter.model)
+
+
+def build_openrouter_observer(settings: Settings) -> Any:
+    """The conversation observer (M2-B) behind an in-memory cache (§14.4), or
+    ``None`` when no key or model is configured: the engine then runs on
+    deterministic readings alone and never defers for a model."""
+    from translog_quote.adapters.extraction.observer import (
+        CachingObserver,
+        OpenRouterConversationObserver,
+    )
+
+    openrouter = settings.openrouter
+    if openrouter.api_key is None or not openrouter.model:
+        return None
+    transport = HttpxChatTransport(
+        api_key=openrouter.api_key.get_secret_value(),
+        base_url=openrouter.base_url,
+        timeout_seconds=openrouter.timeout_seconds,
+        max_retries=openrouter.max_retries,
+        backoff_seconds=openrouter.retry_backoff_seconds,
+    )
+    return CachingObserver(
+        OpenRouterConversationObserver(transport=transport, model=openrouter.model)
+    )

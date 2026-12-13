@@ -756,3 +756,76 @@ def test_missing_stored_request_fails_closed_before_enqueue(
     LiveSession._search_rates_for_validated(session)
     assert spy.enqueued == []
     assert request.rate_failure == "Stored shipment state is unavailable."
+
+
+# --- §11.9: late worker results ------------------------------------------------
+
+
+def test_a_result_for_a_request_settled_meanwhile_is_recorded_not_applied(
+    browser_settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The search ran while the request was settled (by a person, or later by a
+    conversation decision). The finished result must not reopen it with an
+    approval card; the search events are still recorded."""
+    from translog_quote.pipeline.audit import AuditEventType
+
+    spy = QueueSpy(fetch_returns=JobStatus(job_id=JOB_ID, state=JobState.QUEUED))
+    _install_queue(monkeypatch, spy)
+    _forbid_demo_provider(monkeypatch)
+    session = _validated_session(browser_settings, sink)
+    session.poll()
+    session.approve_clarification(by=APPROVER)
+    session.poll()  # enqueues
+    request = _only(session)
+    assert request.rate_job_id == JOB_ID
+
+    stored = session._working.get_request(request.request_id)
+    assert stored is not None
+    session._working.save_request(stored.model_copy(update={"state": RequestState.RESOLVED}))
+    spy._fetch_returns = _completed_status(is_simulated=False, departure_label="16/09/2026")
+    session.poll()
+
+    assert request.state is RequestState.RESOLVED
+    assert request.packet is None
+    assert request.rate_job_id is None
+    kinds = [e.event for e in session.audit.events if e.request_id == request.request_id]
+    assert AuditEventType.RATES_FETCHED in kinds
+    assert AuditEventType.RATE_SELECTED not in kinds
+
+
+def test_rate_result_applies_only_to_validated_and_open_requests() -> None:
+    from translog_quote.domain.conversation.status import BusinessStatus, rate_result_applies
+
+    assert rate_result_applies(RequestState.VALIDATED)
+    assert rate_result_applies(RequestState.VALIDATED, BusinessStatus.OPEN)
+    for closed in (BusinessStatus.ACCEPTED, BusinessStatus.CANCELLED, BusinessStatus.DECLINED):
+        assert not rate_result_applies(RequestState.VALIDATED, closed)
+    for state in RequestState:
+        if state is not RequestState.VALIDATED:
+            assert not rate_result_applies(state)
+
+
+def test_a_restored_pre_send_request_still_takes_its_result(
+    browser_settings: Settings, sink: CollectingEmailSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request stored as RATE_SELECTED (an older store) is rewound to
+    VALIDATED in memory on restore, its working copy keeping the stored
+    state. Its result is not "late": the card must be rebuilt."""
+    spy = QueueSpy(fetch_returns=JobStatus(job_id=JOB_ID, state=JobState.QUEUED))
+    _install_queue(monkeypatch, spy)
+    _forbid_demo_provider(monkeypatch)
+    session = _validated_session(browser_settings, sink)
+    session.poll()
+    session.approve_clarification(by=APPROVER)
+    session.poll()  # enqueues
+    request = _only(session)
+    for state in (RequestState.RATE_SELECTED, RequestState.PENDING_APPROVAL):
+        stored = session._working.get_request(request.request_id)
+        assert stored is not None
+        session._working.save_request(stored.model_copy(update={"state": state}))
+        request.state, request.rates, request.packet = RequestState.VALIDATED, None, None
+        request.rate_job_id = JOB_ID
+        spy._fetch_returns = _completed_status(is_simulated=False, departure_label="16/09/2026")
+        session.poll()
+        assert request.packet is not None, state
+        assert request.state is RequestState.RATE_SELECTED

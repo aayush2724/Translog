@@ -201,3 +201,24 @@ def incomplete_history_note() -> str:
 def is_quote_text(body: str) -> bool:
     """Whether a message's current text reads as a priced quotation."""
     return _is_quote(current_message(body))
+
+
+def reads_as_quote(current: str) -> bool:
+    """:func:`is_quote_text` for text whose quoted history is already removed."""
+    return _is_quote(current)
+
+
+def first_price(current: str) -> tuple[str, str] | None:
+    """The first ``(currency, number)`` the quotation detector reads, as written."""
+    match = _PRICE.search(current)
+    return (match[1].upper(), match[2]) if match else None
+
+
+def price_set(current: str) -> frozenset[tuple[str, str]]:
+    """Every price the quotation detector reads, normalised for comparison."""
+    return _prices(current)
+
+
+def marks_revision(current: str) -> bool:
+    """The text says it revises an earlier quotation."""
+    return bool(_REVISED.search(current))

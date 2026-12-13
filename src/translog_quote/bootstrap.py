@@ -328,6 +328,73 @@ def build_offline_gmail_reader(
     )
 
 
+def build_conversation_analyzer(
+    *,
+    store: Any,
+    source: Any,
+    clock: ClockPort,
+    mode: str = "off",
+    account_id: str = "",
+    employees: Mapping[str, str] | None = None,
+    company_domains: tuple[str, ...] = (),
+    observer: Any = None,
+    max_model_calls: int = 0,
+    visibility_writes: bool = False,
+    sent_budget: int | None = None,
+    gates: Any = None,
+    desk_facts: Any = None,
+    fence_closed: Any = None,
+    ceilings: Mapping[str, str] | None = None,
+) -> Any:
+    """The conversation outcome engine (plan §9, §11) for one account.
+
+    Production configuration allows only mode ``off`` (``ConversationSettings``),
+    in which the analyzer returns before any read or write. Other modes are for
+    tests and the offline evaluation replay until the M5/M6 activation steps.
+    """
+    from translog_quote.domain.conversation.roles import IdentityRegistry
+    from translog_quote.pipeline.conversation.analyzer import ConversationAnalyzer
+    from translog_quote.pipeline.conversation.reconstructor import (
+        DEFAULT_SENT_BUDGET,
+        ConversationReconstructor,
+    )
+
+    if mode not in ("off", "shadow", "suggest", "auto"):
+        raise ValueError(f"unknown conversation mode {mode!r}")
+    registry = IdentityRegistry(
+        employees={k.casefold(): v.casefold() for k, v in (employees or {}).items()},
+        company_domains=frozenset(d.casefold() for d in company_domains),
+    )
+    reconstructor = ConversationReconstructor(
+        source,
+        registry,
+        account_id=account_id,
+        sent_budget=DEFAULT_SENT_BUDGET if sent_budget is None else sent_budget,
+    )
+    return ConversationAnalyzer(
+        store=store,
+        reconstructor=reconstructor,
+        clock=clock,
+        mode=mode,  # type: ignore[arg-type]
+        account_id=account_id,
+        observer=observer,
+        max_model_calls=max_model_calls,
+        visibility_writes=visibility_writes,
+        gates=gates,
+        desk_facts=desk_facts,
+        fence_closed=fence_closed,
+        ceilings=dict(ceilings or {}),
+    )
+
+
+def build_conversation_observer(settings: Settings) -> Any:
+    """The conversation observer for the engine, or ``None`` without a model
+    key. Only built when ``conversation.mode`` is not ``off``."""
+    from translog_quote.adapters.extraction.factory import build_openrouter_observer
+
+    return build_openrouter_observer(settings)
+
+
 def build_memory_store() -> StorePort:
     """The demo's request store. In memory; nothing survives the process."""
     from translog_quote.adapters.store import InMemoryStore
@@ -428,9 +495,9 @@ def persistent_state_files() -> tuple[str, ...]:
     store implementation is behind the port, and a reset command has no
     business importing an adapter to learn what to delete.
     """
-    from translog_quote.adapters.store import REQUESTS_FILE, THREADS_FILE
+    from translog_quote.adapters.store import CI_FILE, REQUESTS_FILE, THREADS_FILE
 
-    return (REQUESTS_FILE, THREADS_FILE)
+    return (REQUESTS_FILE, THREADS_FILE, CI_FILE)
 
 
 def seed_store(target: StorePort, source: StorePort) -> None:

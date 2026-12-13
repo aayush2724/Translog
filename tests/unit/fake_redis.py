@@ -37,10 +37,24 @@ class FakeRedis:
         self._lists: dict[str, list[bytes]] = {}
 
     # --- hashes (requests / threads) ---
-    def hset(self, name: str, key: object, value: object) -> int:
-        created = 0 if _b(key) in self._hashes.get(name, {}) else 1
-        self._hashes.setdefault(name, {})[_b(key)] = _b(value)
+    def hset(
+        self,
+        name: str,
+        key: object = None,
+        value: object = None,
+        mapping: dict[str, str] | None = None,
+    ) -> int:
+        pairs = [(key, value)] if key is not None else []
+        pairs += list((mapping or {}).items())
+        created = 0
+        for k, v in pairs:
+            created += 0 if _b(k) in self._hashes.get(name, {}) else 1
+            self._hashes.setdefault(name, {})[_b(k)] = _b(v)
         return created
+
+    def hmget(self, name: str, keys: list[str]) -> list[bytes | None]:
+        table = self._hashes.get(name, {})
+        return [table.get(_b(k)) for k in keys]
 
     def hsetnx(self, name: str, key: object, value: object) -> int:
         if _b(key) in self._hashes.get(name, {}):

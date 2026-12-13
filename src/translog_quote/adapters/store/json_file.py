@@ -36,6 +36,10 @@ import sqlite3
 import tempfile
 from typing import TYPE_CHECKING, Any
 
+from translog_quote.adapters.store.conversation_local import (
+    LocalConversationLedger,
+    delivery_intents,
+)
 from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.conversation import Thread
 from translog_quote.domain.workflow import QuotationRequest
@@ -45,10 +49,20 @@ from translog_quote.observability import get_logger
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from translog_quote.domain.conversation.decision import (
+        CommitOutcome,
+        DecisionCommit,
+        DecisionRecord,
+    )
+    from translog_quote.domain.conversation.status import ConversationStatus
+
 _log = get_logger("adapters.store.json_file")
 
 REQUESTS_FILE = "requests.json"
 THREADS_FILE = "threads.json"
+#: ``ci:*`` for the file store (plan §13.2). Written only by the conversation
+#: engine, never while its mode is ``off``; a reset clears it (S-7).
+CI_FILE = "conversation-intelligence.json"
 
 
 def _read_object(path: Path) -> dict[str, Any]:
@@ -108,6 +122,12 @@ class JsonFileStore:
         self._drafts_path = directory / "clarification-drafts.json"
         self._requests_path = directory / REQUESTS_FILE
         self._threads_path = directory / THREADS_FILE
+        self._ci_path = directory / CI_FILE
+        # ci:* (plan §13.2). The file exists only once the engine has written
+        # something, which it never does while its mode is ``off``.
+        self._ci = LocalConversationLedger(
+            _read_object(self._ci_path), lambda data: _write_object(self._ci_path, data)
+        )
 
         self._requests: dict[str, QuotationRequest] = {
             key: QuotationRequest.model_validate(value)
@@ -219,3 +239,72 @@ class JsonFileStore:
         drafts = _read_object(self._drafts_path)
         drafts.pop(request.request_id, None)
         _write_object(self._drafts_path, drafts)
+
+    # ------------------------------------------- ConversationStorePort (ci) --
+
+    def ci_status(self, request_id: str) -> ConversationStatus | None:
+        return self._ci.ci_status(request_id)
+
+    def ci_all_status(self) -> dict[str, ConversationStatus]:
+        return self._ci.ci_all_status()
+
+    def ci_decisions(self, request_id: str | None = None) -> tuple[DecisionRecord, ...]:
+        return self._ci.ci_decisions(request_id)
+
+    def ci_shadow(self, request_id: str) -> DecisionRecord | None:
+        return self._ci.ci_shadow(request_id)
+
+    def ci_all_shadow(self) -> dict[str, DecisionRecord]:
+        return self._ci.ci_all_shadow()
+
+    def ci_dump(self) -> dict[str, dict[str, str]]:
+        return self._ci.ci_dump()
+
+    def ci_messages(self, message_ids: tuple[str, ...]) -> dict[str, str]:
+        return self._ci.ci_messages(message_ids)
+
+    def set_ci_messages(self, records: dict[str, str]) -> None:
+        self._ci.set_ci_messages(records)
+
+    def ci_observation(self, key: str) -> str | None:
+        return self._ci.ci_observation(key)
+
+    def set_ci_observation(self, key: str, raw: str) -> None:
+        self._ci.set_ci_observation(key, raw)
+
+    def ci_observation_keys(self) -> dict[str, str]:
+        return self._ci.ci_observation_keys()
+
+    def delete_ci_observations(self, keys: tuple[str, ...]) -> int:
+        return self._ci.delete_ci_observations(keys)
+
+    def ci_archive(self, decision_id: str) -> dict[str, Any] | None:
+        return self._ci.ci_archive(decision_id)
+
+    def ci_meta(self) -> dict[str, Any] | None:
+        return self._ci.ci_meta()
+
+    def set_ci_meta(self, meta: dict[str, Any]) -> None:
+        self._ci.set_ci_meta(meta)
+
+    def request_revision(self, request_id: str) -> str:
+        return self._ci.request_revision(self, request_id)
+
+    def commit_decision(self, commit: DecisionCommit) -> CommitOutcome:
+        delivery: dict[str, str] = {}
+        if (self._directory / "delivery-intents.sqlite3").exists():
+            with contextlib.closing(self._delivery_db()) as db, db:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS intents (id TEXT PRIMARY KEY, record TEXT NOT NULL)"
+                )
+                for key in delivery_intents(commit.record.request_id):
+                    row = db.execute("SELECT record FROM intents WHERE id=?", (key,)).fetchone()
+                    if row is not None:
+                        delivery[key] = str(row[0])
+
+        def drop_draft(request_id: str) -> None:
+            drafts = _read_object(self._drafts_path)
+            drafts.pop(request_id, None)
+            _write_object(self._drafts_path, drafts)
+
+        return self._ci.commit(self, commit, delivery=delivery, drop_draft=drop_draft)

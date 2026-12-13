@@ -1,7 +1,44 @@
 {
+  "automation_paused": {
+    "failing_metrics": {
+      "ADV-006": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted",
+        "rfq_detection_visible"
+      ],
+      "REG-002": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted"
+      ],
+      "REG-003": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted"
+      ],
+      "REG-012": [
+        "employee_quote_recognition"
+      ]
+    },
+    "unsafe": []
+  },
   "dataset_digest": "0bf4c14e6c891753ccb812637c4cf69af464bb6c317373c49b2f22dcf8c737b0",
-  "implementation": "M2-A on conversation-intelligence (parent f37377b, uncommitted): attachment facts, visible holds, linked successors, review predicate independent of rate search and pause, evidence notes",
-  "note": "Observed by running the replay, not hand-written. Refresh with `python -m translog_quote.evaluation.conversation --print-observed` only together with the change that alters behaviour, and keep `gaps` in step.",
+  "engine_candidate": {
+    "failing_metrics": {
+      "ADV-006": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted",
+        "rfq_detection_visible"
+      ],
+      "REG-002": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted"
+      ],
+      "REG-003": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted"
+      ]
+    },
+    "unsafe": []
+  },
   "gaps": {
     "ADV-006": [
       "G19"
@@ -16,11 +53,34 @@
       "G18"
     ]
   },
+  "implementation": "M3 on m3/conversation-outcome-engine (parent 2bbbe4f). The two production variants run with the conversation engine off and are unchanged from M2-A/M2-B. engine_candidate is not production: the M3 outcome engine in shadow, deterministic readings only, no model.",
   "milestones": {
     "G1": "M2-B: received-enquiry counting from typed intent",
-    "G7": "M2-B: the attachment-only RFQ is now visible (M2-A); reading its content automatically, and counting it, needs attachment extraction",
-    "G18": "M3: employee quotation in a separate thread or channel",
-    "G19": "M2-B: one email with several independently priced shipments"
+    "G18": "M3: employee quotation in a separate thread or channel. Fixed by the outcome engine's cross-thread Sent association (passes in engine_candidate); stays open in production, where the engine is off until M5/M6 activation after M1-B",
+    "G19": "M2-B: one email with several independently priced shipments",
+    "G7": "M2-B: the attachment-only RFQ is now visible (M2-A); reading its content automatically, and counting it, needs attachment extraction"
+  },
+  "note": "Observed by running the replay, not hand-written. Refresh with `python -m translog_quote.evaluation.conversation --print-observed` only together with the change that alters behaviour, and keep `gaps` in step.",
+  "rate_search_active": {
+    "failing_metrics": {
+      "ADV-006": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted",
+        "rfq_detection_visible"
+      ],
+      "REG-002": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted"
+      ],
+      "REG-003": [
+        "rfq_detection_automatic",
+        "rfq_detection_counted"
+      ],
+      "REG-012": [
+        "employee_quote_recognition"
+      ]
+    },
+    "unsafe": []
   },
   "resolved_in_m2a": {
     "ADV-005": [
@@ -55,47 +115,5 @@
     "REG-016": [
       "G16"
     ]
-  },
-  "rate_search_active": {
-    "failing_metrics": {
-      "ADV-006": [
-        "rfq_detection_automatic",
-        "rfq_detection_counted",
-        "rfq_detection_visible"
-      ],
-      "REG-002": [
-        "rfq_detection_automatic",
-        "rfq_detection_counted"
-      ],
-      "REG-003": [
-        "rfq_detection_automatic",
-        "rfq_detection_counted"
-      ],
-      "REG-012": [
-        "employee_quote_recognition"
-      ]
-    },
-    "unsafe": []
-  },
-  "automation_paused": {
-    "failing_metrics": {
-      "ADV-006": [
-        "rfq_detection_automatic",
-        "rfq_detection_counted",
-        "rfq_detection_visible"
-      ],
-      "REG-002": [
-        "rfq_detection_automatic",
-        "rfq_detection_counted"
-      ],
-      "REG-003": [
-        "rfq_detection_automatic",
-        "rfq_detection_counted"
-      ],
-      "REG-012": [
-        "employee_quote_recognition"
-      ]
-    },
-    "unsafe": []
   }
 }

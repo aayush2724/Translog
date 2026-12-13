@@ -46,8 +46,16 @@ if TYPE_CHECKING:
     from translog_quote.evaluation.conversation.schema import ConversationCase
 
 #: Bump when what the replay drives, or how it reads the result, changes.
-HARNESS_VERSION = "1.2.0"
-"""1.2.0 (M2-A): the Gmail facts side channel (attachments, auto-submitted) is
+HARNESS_VERSION = "1.3.0"
+"""1.3.0 (M3): optional ``engine`` run. After the unchanged 1.2.0 replay, the
+conversation outcome engine analyses every request in ``shadow`` mode over the
+same offline mailbox (anchor thread plus the bounded Sent-side search, which the
+offline transport now answers in exactly one query shape), with deterministic
+readings only: no model, no scripted observations. Its proposals are reported
+per request (``CaseRun.outcomes``) and never change the replayed workflow.
+Without ``engine`` the run is identical to 1.2.0.
+
+1.2.0 (M2-A): the Gmail facts side channel (attachments, auto-submitted) is
 passed to the router; the employee-response review uses the shared domain
 predicate ``review_eligible``, which no longer skips a request with a rate job;
 a linked successor is reported as ``reopened`` with its original."""
@@ -150,11 +158,30 @@ class RequestResult:
 
 
 @dataclass
+class OutcomeResult:
+    """The outcome engine's shadow proposal for one request (harness 1.3.0)."""
+
+    request_id: str
+    status: str
+    owner: str
+    level: str
+    from_status: str
+    current_quote: str | None = None
+    conflicting_quotes: bool = False
+    reasons: tuple[str, ...] = ()
+    candidates: tuple[str, ...] = ()
+    skipped: str = ""
+    commit: str = ""
+
+
+@dataclass
 class CaseRun:
     case_id: str
     rate_search_active: bool = True
     inbound: dict[str, InboundResult] = field(default_factory=dict)
     requests: dict[str, RequestResult] = field(default_factory=dict)
+    outcomes: dict[str, OutcomeResult] | None = None
+    """Set only by an ``engine`` run; ``None`` means the engine did not run."""
     transport_calls: int = 0
     extraction_calls: int = 0
 
@@ -170,7 +197,9 @@ def _settings() -> Settings:
     return Settings.model_validate({})
 
 
-def replay_case(case: ConversationCase, *, rate_search_active: bool = True) -> CaseRun:
+def replay_case(
+    case: ConversationCase, *, rate_search_active: bool = True, engine: bool = False
+) -> CaseRun:
     """Replay one case.
 
     ``rate_search_active`` models the live session's rate-search gate. With it
@@ -293,9 +322,58 @@ def replay_case(case: ConversationCase, *, rate_search_active: bool = True) -> C
             rate_job=job,
             enquiry_like=enquiry_like,
         )
+    if engine:
+        run.outcomes = _run_engine(case, store, source, clock, threads)
     run.transport_calls = len(transport.calls)
     run.extraction_calls = extractor.calls
     return run
+
+
+def _run_engine(
+    case: ConversationCase, store: Any, source: Any, clock: Any, threads: tuple[Any, ...]
+) -> dict[str, OutcomeResult]:
+    """The outcome engine in shadow mode over the replayed store (1.3.0)."""
+    analyzer: Any = bootstrap.build_conversation_analyzer(
+        store=store,
+        source=source,
+        clock=clock,
+        mode="shadow",
+        account_id=case.mailbox.account,
+        employees=case.mailbox.employee_registry,
+        company_domains=case.mailbox.company_domains,
+    )
+    results: dict[str, OutcomeResult] = {}
+    for thread in threads:
+        if not thread.message_ids:
+            continue
+        anchor = next((m for m in case.messages if m.message_id == thread.message_ids[0]), None)
+        if anchor is None:
+            continue
+        analysis, outcome = analyzer.run(thread.request_id, thread_id=anchor.thread)
+        proposal = analysis.proposal if analysis is not None else None
+        if proposal is None:
+            results[thread.request_id] = OutcomeResult(
+                thread.request_id,
+                status="",
+                owner="",
+                level="none",
+                from_status="",
+                skipped=analysis.skipped if analysis is not None else "off",
+            )
+            continue
+        results[thread.request_id] = OutcomeResult(
+            request_id=thread.request_id,
+            status=proposal.to_status.value,
+            owner=proposal.owner,
+            level=proposal.level,
+            from_status=proposal.from_status.value,
+            current_quote=proposal.current_quote_message_id,
+            conflicting_quotes=proposal.conflicting_quotes,
+            reasons=proposal.reasons,
+            candidates=tuple(c.value for c in proposal.candidates),
+            commit=outcome.result if outcome is not None else "",
+        )
+    return results
 
 
 def _route(
