@@ -866,6 +866,9 @@ def counts_as_enquiry(request: LiveRequest) -> bool:
     review = request.reconciliation
     if review is not None and review.kind in {"non_quotation", "followup"}:
         return False
+    # A person confirmed a held message is a genuine enquiry: it counts, whatever its state.
+    if getattr(request, "intent_confirmation", None) is not None:
+        return True
     if review is None and any(
         "Quotation intent or original conversation requires review" in n
         for n in getattr(request, "manual_review_notes", ())
@@ -875,6 +878,51 @@ def counts_as_enquiry(request: LiveRequest) -> bool:
 
 
 _INTENT_REVIEW = "Quotation intent or original conversation requires review"
+
+#: The note an older release wrote when it held a message for review. It says "no shipment inferred"
+#: whether or not shipment fields were found, which misleads a reviewer reading the fields. Stored
+#: records keep it; only the desk's display of it is replaced (see ``display_note``).
+_LEGACY_HOLD_NOTE = f"{_INTENT_REVIEW}; no shipment inferred."
+
+
+def display_note(note: str, fields: int) -> str:
+    """A manual-review note as the desk shows it. Only the legacy hold note is reworded, and
+    the stored note is never touched: the page says what is true, which is that quotation intent
+    is uncertain and whether shipment details were read, not that a shipment was not inferred."""
+    if note != _LEGACY_HOLD_NOTE:
+        return note
+    base = f"{_INTENT_REVIEW}: a person must decide whether this is a genuine quotation request."
+    if fields:
+        return (
+            f"{base} Shipment details were found in the message and are kept for review. "
+            "Nothing was priced or sent."
+        )
+    return (
+        f"{base} No usable shipment details could be read from it automatically. "
+        "Read the original before deciding. Nothing was priced or sent."
+    )
+
+
+def _withhold_held_bodies(detail: Json) -> None:
+    """Take every customer message body out of a held request's detail.
+
+    A message awaiting Confirm / Not an enquiry is read through the dedicated, individually
+    authorised lookup (``/api/live/original``), never through the desk snapshot that the shared
+    password can also read. Sender, subject and time stay; the text does not."""
+    if not detail.get("intent_decision_open"):
+        return
+    for key in ("enquiry", "latest_email", "reply"):
+        mail = detail.get(key)
+        if isinstance(mail, dict):
+            detail[key] = {**mail, "body_text": None, "body_withheld": True}
+    late = detail.get("late_messages")
+    if isinstance(late, list):
+        detail["late_messages"] = [
+            {**m, "body_text": None, "body_withheld": True} if isinstance(m, dict) else m
+            for m in late
+        ]
+
+
 _COUNTING_EXCLUSIONS = frozenset({"non_quotation", "followup"})
 
 
@@ -927,6 +975,13 @@ def desk_chains(requests: Iterable[LiveRequest]) -> DeskChains:
         ):
             person[root] = (n, r.request_id)
     carriers = {rid for _, rid in person.values()}
+    # Reviewed as not an enquiry: never reopened from the desk, nor any later link of its
+    # conversation, since a person-reopened link is counted (rejections never count).
+    rejected = {
+        r.request_id
+        for r in rows
+        if r.reconciliation is not None and r.reconciliation.kind == "non_quotation"
+    }
     counted: set[str] = set()
     markable: set[str] = set()
     for r in rows:
@@ -939,9 +994,17 @@ def desk_chains(requests: Iterable[LiveRequest]) -> DeskChains:
             and root not in open_roots
             and r.state in REOPENABLE_STATES
             and not is_shipment_status(r.subject)
+            and rid not in rejected
+            and root not in rejected
         ):
             markable.add(rid)
     return DeskChains(frozenset(counted), frozenset(person), frozenset(markable))
+
+
+def _intent_decision_open(request: LiveRequest) -> bool:
+    from translog_quote.interface.web.live_session import awaiting_intent_decision
+
+    return awaiting_intent_decision(request)
 
 
 def uncertain_correspondence(request: LiveRequest, counted: bool | None = None) -> bool:
@@ -1693,10 +1756,15 @@ def request_summary(
             "Quotation intent or original conversation requires review" in n
             for n in request.manual_review_notes
         ),
+        # Whether Confirm / Not an enquiry may be offered: the rule the session enforces.
+        "intent_decision_open": _intent_decision_open(request),
         # The desk's two eligibility predicates, so the page never re-derives
         # them: `counted` rows are what the totals count (per mailbox), and
         # `uncertain` rows are listed in their own group, never counted.
         **_chain_flags(session, request, chains),
+        "intent_confirmation": request.intent_confirmation.model_dump(mode="json")
+        if request.intent_confirmation
+        else None,
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )
@@ -1705,8 +1773,14 @@ def request_summary(
         "shipment_fields": fields,
         "not_enquiry_reason": None
         if fields
+        # Held for a person's decision: extraction did not say "no shipment", it gave nothing
+        # usable. Say that, and send the reviewer to the original.
         else (
-            "No shipment details found. Extraction returned no origin, "
+            "No usable shipment details were read from this message (its extraction output "
+            "was unreadable), so quotation intent could not be judged automatically. "
+            "Read the original before deciding."
+            if _intent_decision_open(request)
+            else "No shipment details found. Extraction returned no origin, "
             "destination, weight, commodity or dimensions, so this message did "
             "not state a shipment."
         ),
@@ -1752,7 +1826,9 @@ def request_summary(
         "paused_notice": _paused_notice(session, request),
         # Held for an operator to pick a WebCargo Goods Type. None unless it applies.
         "goods_type_hold": _goods_type_hold(session, request),
-        "manual_review_notes": list(request.manual_review_notes),
+        "manual_review_notes": [
+            display_note(n, request.shipment_field_count) for n in request.manual_review_notes
+        ],
         "ambiguous_messages": _ambiguous_messages(session, request),
         # Weight/size combinations a person should check against the client's
         # email before quoting. Warnings only: they never block the request.
@@ -1812,10 +1888,15 @@ def request_detail(session: LiveSession | HistoricalMailbox, request: LiveReques
             "Quotation intent or original conversation requires review" in n
             for n in request.manual_review_notes
         ),
+        # Whether Confirm / Not an enquiry may be offered: the rule the session enforces.
+        "intent_decision_open": _intent_decision_open(request),
         # The desk's two eligibility predicates, so the page never re-derives
         # them: `counted` rows are what the totals count (per mailbox), and
         # `uncertain` rows are listed in their own group, never counted.
         **_chain_flags(session, request, None),
+        "intent_confirmation": request.intent_confirmation.model_dump(mode="json")
+        if request.intent_confirmation
+        else None,
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )
@@ -1838,7 +1919,9 @@ def request_detail(session: LiveSession | HistoricalMailbox, request: LiveReques
         "paused_notice": _paused_notice(session, request),
         "goods_type_hold": _goods_type_hold(session, request),
         "manual_email": _manual_email(session, request),
-        "manual_review_notes": list(request.manual_review_notes),
+        "manual_review_notes": [
+            display_note(n, request.shipment_field_count) for n in request.manual_review_notes
+        ],
         "ambiguous_messages": _ambiguous_messages(session, request),
         "resolution": None
         if request.state is not RequestState.RESOLVED
@@ -1943,6 +2026,7 @@ def request_detail(session: LiveSession | HistoricalMailbox, request: LiveReques
                 ),
             },
         )
+    _withhold_held_bodies(result)
     return result
 
 

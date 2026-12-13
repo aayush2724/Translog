@@ -32,6 +32,7 @@ import html
 import json
 import random
 import re
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -63,6 +64,13 @@ from translog_quote.domain.email.facts import (
     safe_filename,
 )
 from translog_quote.domain.email.model import validate_email_address
+from translog_quote.domain.email.original import (
+    BODY_LIMIT_CHARS,
+    OriginalMessage,
+    gmail_message_url,
+    gmail_search_url,
+    is_searchable_message_id,
+)
 from translog_quote.errors import (
     ContractViolation,
     GmailAuthorizationRevoked,
@@ -95,6 +103,9 @@ _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
 #: Gmail message ids as the API actually issues them. Anything else in an id
 #: position is a malformed response and must not reach URL construction.
+#: A reviewer's lookup gives up between Gmail calls after this long (each call has its own timeout).
+ORIGINAL_LOOKUP_SECONDS = 30.0
+
 _GMAIL_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
 #: How many message ids one ``messages.list`` page asks for on the date-bounded
@@ -325,6 +336,9 @@ class HttpxGmailTransport:
         self._sleep = sleep
         self._jitter = jitter
         self._access_token: str | None = None
+        # The poller and a reviewer's original lookup share this transport on different threads: one
+        # token refresh at a time, so neither can read the token while the other is clearing it.
+        self._token_lock = threading.Lock()
 
     def close(self) -> None:
         """Release the pooled connection. Idempotent, and never closes a
@@ -339,7 +353,8 @@ class HttpxGmailTransport:
             # One refresh, one retry. Per the Gmail error guidance: an invalid
             # credential is refreshed once, never retried in a loop.
             _log.info("Gmail access token rejected; refreshing once")
-            self._access_token = None
+            with self._token_lock:
+                self._access_token = None
             return self._request_with_retries(path, params)
 
     def _request_with_retries(self, path: str, params: dict[str, str] | None) -> dict[str, Any]:
@@ -382,9 +397,10 @@ class HttpxGmailTransport:
         return self._decode(response)
 
     def _ensure_access_token(self) -> str:
-        if self._access_token is None:
-            self._access_token = self._refresh_access_token()
-        return self._access_token
+        with self._token_lock:
+            if self._access_token is None:
+                self._access_token = self._refresh_access_token()
+            return self._access_token
 
     def _refresh_access_token(self) -> str:
         credential = self._credential()
@@ -934,6 +950,81 @@ class GmailEmailSource:
     def provider_metadata(self, message_id: str) -> GmailMessageMetadata | None:
         """Gmail's own ids for a message this source returned, if any."""
         return self._metadata.get(message_id)
+
+    def read_original(self, message_id: str) -> OriginalMessage:
+        """One message, found by its RFC Message-ID in this mailbox, for a reviewer to read.
+
+        Read-only by construction: three ``GET``s (profile, list, get) and nothing else. It does not
+        touch the intake state: no skip record, watermark, examined ceiling, GET budget, metadata
+        map or fact cache, and it does not go through ``_ingest``. The account must be the
+        configured mailbox, exactly one message must match, and that message's own Message-ID header
+        must equal the one asked for; otherwise the answer is "unavailable", never a guess.
+        """
+        search_url = gmail_search_url(self._mailbox_address, message_id)
+        if not is_searchable_message_id(message_id):
+            return OriginalMessage.unavailable("no_message_id")
+        started = self._monotonic()
+
+        def out_of_time() -> bool:
+            return self._monotonic() - started > ORIGINAL_LOOKUP_SECONDS
+
+        try:
+            profile = self._transport.get_json("profile")
+            actual = profile.get("emailAddress")
+            if (
+                not isinstance(actual, str)
+                or actual.strip().lower() != self._mailbox_address.lower()
+            ):
+                return OriginalMessage.unavailable("mailbox_mismatch", search_url=search_url)
+            if out_of_time():
+                return OriginalMessage.unavailable("gmail_unavailable", search_url=search_url)
+            found = self._transport.get_json(
+                "messages", {"q": f"rfc822msgid:{message_id[1:-1]}", "maxResults": "2"}
+            )
+            matches = found.get("messages", [])
+            if not isinstance(matches, list) or found.get("nextPageToken") or len(matches) > 1:
+                return OriginalMessage.unavailable("ambiguous", search_url=search_url)
+            if not matches:
+                return OriginalMessage.unavailable("not_found", search_url=search_url)
+            gmail_id = _ref_id(matches[0])
+            if out_of_time():
+                return OriginalMessage.unavailable("gmail_unavailable", search_url=search_url)
+            full = self._transport.get_json(f"messages/{gmail_id}", {"format": "full"})
+        except _NotFound:
+            return OriginalMessage.unavailable("not_found", search_url=search_url)
+        except _Unauthorized:
+            return OriginalMessage.unavailable("auth", search_url=search_url)
+        except ContractViolation:
+            return OriginalMessage.unavailable("unreadable", search_url=search_url)
+        except (TransientFailure, PermanentFailure):
+            return OriginalMessage.unavailable("gmail_unavailable", search_url=search_url)
+        payload = full.get("payload")
+        if not isinstance(payload, dict):
+            return OriginalMessage.unavailable("unreadable", search_url=search_url)
+        try:
+            identity = _header_map(payload).get("message-id", "")
+            parsed = parse_gmail_message(full)
+        except ContractViolation:
+            return OriginalMessage.unavailable("unreadable", search_url=search_url)
+        if identity.strip().casefold() != message_id.casefold():
+            # Gmail's search is not exact on every character: only the message asked for counts.
+            return OriginalMessage.unavailable("not_found", search_url=search_url)
+        body = parsed.body_text
+        return OriginalMessage(
+            found=True,
+            from_address=parsed.from_address,
+            subject=parsed.subject,
+            received_at=parsed.received_at,
+            body_text=body[:BODY_LIMIT_CHARS],
+            body_truncated=len(body) > BODY_LIMIT_CHARS,
+            attachments=tuple(
+                safe_filename(name)
+                for part in _attachment_parts(payload)
+                if isinstance(name := part.get("filename"), str)
+            ),
+            gmail_url=gmail_message_url(self._mailbox_address, gmail_id),
+            gmail_search_url=search_url,
+        )
 
     def enquiry_thread(self, message_id: str) -> str | None:
         metadata = self.provider_metadata(message_id)

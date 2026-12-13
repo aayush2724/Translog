@@ -14,6 +14,9 @@
 "use strict";
 
 const ui = {
+  /* The original customer message behind the open held request. In memory only: never written to
+     browser storage or the URL, fetched once per open request (not on the refresh tick). */
+  original: null,
   snap: null,
   snapKey: null,
   view: "dashboard",
@@ -43,10 +46,17 @@ const ui = {
   /* "Mark as unresolved": the completed card whose confirmation is open, and
      the reason being typed, kept here because every refresh rebuilds cards. */
   unresolving: null,
+  rejecting: null,
   unresolveReason: "",
   /* Below the two-column width the desk shows one list at a time, chosen by
      tabs; and on a phone the filter panel folds behind a Filters button. */
   deskTab: "pending",
+  /* The page each on-desk list is showing, five cards at a time like Completed.
+     A view setting only: it reads the snapshot and changes nothing. `listKey`
+     is what the lists were filtered by, so a new filter starts again at page 1. */
+  listPage: { pending: 1, uncertain: 1 },
+  listKey: null,
+  listScroll: null,
   filtersOpen: false,
   expandedFamilies: {},
   busy: false,
@@ -643,12 +653,22 @@ function renderDashboard() {
      newest received first, within each group. An empty desk shows the empty
      state inside the band, so the skeleton of the page never changes. */
   const attention = pendingShown.filter((r) => pendingGroup(r) === "you").length;
+  const listKey = JSON.stringify([ui.filter, ui.mailboxPending, ui.archive.query]);
+  if (ui.listKey !== null && listKey !== ui.listKey) ui.listPage = { pending: 1, uncertain: 1 };
+  ui.listKey = listKey;
+  const pendingOrdered = byPendingGroup(pendingShown);
+  const pendingPage = pageOf("pending", pendingOrdered);
   let body;
   if (!pendingRows.length) body = [emptyState()];
   else if (!pendingShown.length) {
     body = [el("p", { class: "muted small" },
       "No pending request matches the filters. Completed ones that do are listed below.")];
-  } else body = pendingGroups(pendingShown);
+  } else {
+    body = [listPager("pending", "Pending pages", pendingPage, "top"),
+      ...pendingGroups(pendingPage.rows, pendingShown),
+      listPager("pending", "Pending pages", pendingPage, "bottom")];
+  }
+  const uncertainPage = pageOf("uncertain", uncertainShown);
   const pendingSection = el("section", { class: "active-band", "aria-label": "Pending requests" },
     el("div", { class: "active-head" },
       el("h2", { class: "group-head" }, "Pending"),
@@ -663,25 +683,34 @@ function renderDashboard() {
         + "received by several mailboxes, counted once.")
       : null,
     ...body);
-  const uncertainSection = uncertainShown.length
-    ? el("section", { class: "active-band uncertain-band", "aria-label": "Needs confirmation" },
-      el("div", { class: "active-head" },
-        el("h2", { class: "group-head" }, "Needs confirmation"),
-        el("span", { class: "active-count" }, String(uncertainShown.length))),
-      el("p", { class: "muted small" },
-        "Correspondence a person must confirm before it counts as an enquiry, such as "
-        + "an attachment-only message, a reply whose original is missing, or a reopened "
-        + "conversation. Not included in the totals above."),
-      el("div", { class: "request-list" }, ...uncertainShown.map((r) => requestCard(r))))
-    : null;
+  /* Always a tab of its own, empty or not, so a person always knows where held
+     messages are and how many there are. */
+  const uncertainAll = enquiries.filter((r) => !isCounted(r)).length;
+  const uncertainSection = el("section", { class: "active-band uncertain-band", "aria-label": "Needs confirmation" },
+    el("div", { class: "active-head" },
+      el("h2", { class: "group-head" }, "Needs confirmation"),
+      el("span", { class: "active-count" },
+        filtering && uncertainAll ? `${uncertainShown.length} of ${uncertainAll}` : String(uncertainShown.length))),
+    el("p", { class: "muted small" },
+      "Correspondence a person must confirm before it counts as an enquiry, such as "
+      + "an attachment-only message, a reply whose original is missing, or a reopened "
+      + "conversation. Not included in the totals above."),
+    uncertainShown.length
+      ? null
+      : el("p", { class: "muted small" }, uncertainAll
+        ? "No message awaiting confirmation matches the filters."
+        : "Nothing needs confirmation."),
+    listPager("uncertain", "Needs confirmation pages", uncertainPage, "top"),
+    uncertainPage.rows.length ? el("div", { class: "request-list" }, ...uncertainPage.rows.map((r) => requestCard(r))) : null,
+    listPager("uncertain", "Needs confirmation pages", uncertainPage, "bottom"));
 
+  /* Three tabs at every width; only the chosen list is on the page. */
   const tabs = [
     { key: "pending", label: "Pending", count: pendingTotal, panel: pendingSection },
-    uncertainSection
-      ? { key: "uncertain", label: "Needs confirmation", count: uncertainShown.length, panel: uncertainSection }
-      : null,
+    { key: "uncertain", label: "Needs confirmation", count: uncertainShown.length, panel: uncertainSection,
+      alert: uncertainShown.length > 0 },
     { key: "completed", label: "Completed", count: archiveCount(), panel: archive },
-  ].filter(Boolean);
+  ];
   if (!tabs.some((tab) => tab.key === ui.deskTab)) ui.deskTab = "pending";
   for (const tab of tabs) {
     tab.panel.setAttribute("id", `list-panel-${tab.key}`);
@@ -690,12 +719,20 @@ function renderDashboard() {
     if (tab.key !== ui.deskTab) tab.panel.setAttribute("data-tab-hidden", "true");
   }
 
+  const tabRow = deskTabs(tabs);
   holder.replaceChildren(...[
     historyNotice, automation, mailboxDown, requestSearch(), totals, filterToggle(bar), bar,
-    adminPendingNotice(snap), deskTabs(tabs),
+    adminPendingNotice(snap), tabRow,
     el("div", { class: "work-column" }, pendingSection, uncertainSection),
     archive,
   ].filter(Boolean));
+  /* A page change, from the pager above or below the list, brings the tab row
+     and the top of the list back into view. */
+  deskTabsNode = tabRow;
+  if (ui.listScroll === "pending" || ui.listScroll === "uncertain") {
+    ui.listScroll = null;
+    if (tabRow.scrollIntoView) tabRow.scrollIntoView({ block: "start" });
+  }
   if (ui.focusTab) {
     const focused = document.getElementById(`list-tab-${ui.focusTab}`);
     ui.focusTab = null;
@@ -703,8 +740,7 @@ function renderDashboard() {
   }
 }
 
-/* The lists as tabs, for a single-column screen (the stylesheet hides the
-   tab row where Pending and Completed sit side by side, and shows every list).
+/* The desk's three lists as tabs, at every width: only the chosen one shows.
    A WAI-ARIA tab row: arrow keys, Home and End move between tabs. */
 function deskTabs(tabs) {
   const choose = (key, focus) => {
@@ -720,7 +756,7 @@ function deskTabs(tabs) {
       if (tab.key === "completed") completedTabCountNode = countNode;
       return el("button", {
         type: "button", role: "tab", id: `list-tab-${tab.key}`,
-        class: `list-tab${selected ? " list-tab-on" : ""}`,
+        class: `list-tab list-tab-${tab.key}${selected ? " list-tab-on" : ""}${tab.alert ? " list-tab-alert" : ""}`,
         "aria-selected": String(selected), "aria-controls": `list-panel-${tab.key}`,
         tabindex: selected ? "0" : "-1",
         onClick: () => choose(tab.key, false),
@@ -926,13 +962,61 @@ function pendingGroup(row) {
   return "desk";
 }
 
-function pendingGroups(rows) {
+function groupRows(rows) {
   const by = { you: [], client: [], desk: [] };
   rows.forEach((row) => by[pendingGroup(row)].push(row));
+  return by;
+}
+
+/* The list in the order it is read: group by group, the server's order inside
+   each. A page is a slice of this, so paging never reorders anything. */
+function byPendingGroup(rows) {
+  const by = groupRows(rows);
+  return PENDING_GROUPS.flatMap(([key]) => by[key]);
+}
+
+/* `rows` are this page's cards; `all` the whole list, whose sizes the group
+   headings keep, so a heading reads the same on every page. */
+function pendingGroups(rows, all) {
+  const by = groupRows(rows);
+  const total = groupRows(all || rows);
   return PENDING_GROUPS.map(([key, label]) =>
-    el("section", { class: `pending-group pending-${key}${by[key].length ? "" : " pending-empty"}`, "aria-label": label },
-      el("h3", { class: "pending-sub-head" }, label, el("span", { class: "outcome-count" }, String(by[key].length))),
+    el("section", { class: `pending-group pending-${key}${total[key].length ? "" : " pending-empty"}`, "aria-label": label },
+      el("h3", { class: "pending-sub-head" }, label, el("span", { class: "outcome-count" }, String(total[key].length))),
       by[key].length ? el("div", { class: "request-list" }, ...by[key].map((r) => requestCard(r))) : null));
+}
+
+/* One page of an on-desk list, the page clamped when the list has shrunk (a
+   decision took a card away, or a filter narrowed it). */
+const LIST_PAGE_SIZE = 5;
+
+function pageOf(key, rows) {
+  const pages = Math.max(1, Math.ceil(rows.length / LIST_PAGE_SIZE));
+  const page = Math.min(Math.max(1, ui.listPage[key] || 1), pages);
+  ui.listPage[key] = page;
+  return { rows: rows.slice((page - 1) * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE), page, pages, total: rows.length };
+}
+
+function listPager(key, label, p, position) {
+  if (p.total <= LIST_PAGE_SIZE) return null;
+  const go = (page) => {
+    ui.listPage[key] = page;
+    ui.listScroll = key;
+    render();
+  };
+  return pagerNav(position === "bottom" ? `${label}, end of list` : label, p.page, p.total, LIST_PAGE_SIZE,
+    () => go(p.page - 1), () => go(p.page + 1), position);
+}
+
+/* The pager Completed and the on-desk lists share. */
+function pagerNav(label, page, total, size, previous, next, position) {
+  const pages = Math.max(1, Math.ceil(total / size));
+  const first = (page - 1) * size + 1;
+  const last = Math.min(total, page * size);
+  return el("nav", { class: `pager${position === "top" ? " pager-top" : ""}`, "aria-label": label },
+    button("Previous", "secondary", previous, page <= 1),
+    el("span", { class: "pager-status muted small" }, `${first}–${last} of ${total} · Page ${page} of ${pages}`),
+    button("Next", "secondary", next, page >= pages));
 }
 
 /* ------------------------------------------------------------ past requests */
@@ -1041,15 +1125,14 @@ function outcomeSummary() {
     }));
 }
 
-function pager() {
+function pager(position) {
   const a = ui.archive;
-  const pages = Math.max(1, Math.ceil(a.total / ARCHIVE_PAGE_SIZE));
-  const first = (a.page - 1) * ARCHIVE_PAGE_SIZE + 1;
-  const last = Math.min(a.total, a.page * ARCHIVE_PAGE_SIZE);
-  return el("nav", { class: "pager", "aria-label": "Completed pages" },
-    button("Previous", "secondary", () => loadArchive(a.page - 1), a.page <= 1),
-    el("span", { class: "pager-status muted small" }, `${first}–${last} of ${a.total} · Page ${a.page} of ${pages}`),
-    button("Next", "secondary", () => loadArchive(a.page + 1), a.page >= pages));
+  const go = (page) => {
+    ui.listScroll = "completed";
+    loadArchive(page);
+  };
+  return pagerNav(position === "bottom" ? "Completed pages, end of list" : "Completed pages",
+    a.page, a.total, ARCHIVE_PAGE_SIZE, () => go(a.page - 1), () => go(a.page + 1), position);
 }
 
 function archiveResults() {
@@ -1062,13 +1145,14 @@ function archiveResults() {
   if (a.loading) nodes.push(el("p", { class: "muted small archive-updating" }, a.items.length ? "Updating…" : "Searching…"));
   const summary = outcomeSummary();
   if (summary) nodes.push(summary);
+  if (a.total > ARCHIVE_PAGE_SIZE) nodes.push(pager("top"));
   if (!a.loading && a.total === 0) {
     nodes.push(el("p", { class: "muted small" }, "No completed request matches. Try a wider period, fewer words or fewer filters."));
   }
   if (a.items.length) {
     nodes.push(el("div", { class: "request-list" }, ...a.items.map((r) => requestCard(r, r.archived))));
   }
-  if (a.total > ARCHIVE_PAGE_SIZE) nodes.push(pager());
+  if (a.total > ARCHIVE_PAGE_SIZE) nodes.push(pager("bottom"));
   return nodes;
 }
 
@@ -1084,9 +1168,15 @@ function renderArchiveResults() {
   }
   if (archiveCountNode) archiveCountNode.textContent = archiveCount();
   if (completedTabCountNode) completedTabCountNode.textContent = archiveCount();
+  /* Completed's pages arrive from the server: back to the tabs once one has. */
+  if (ui.listScroll === "completed" && !ui.archive.loading) {
+    ui.listScroll = null;
+    if (deskTabsNode && deskTabsNode.scrollIntoView) deskTabsNode.scrollIntoView({ block: "start" });
+  }
 }
 
 let completedTabCountNode = null;
+let deskTabsNode = null;
 
 function archivePanel() {
   archiveResultsNode = el("div", { class: `archive-results${ui.archive.loading ? " is-updating" : ""}` }, ...archiveResults());
@@ -1298,6 +1388,7 @@ function nextStep(request) {
   if (request.goods_type_hold) return ["action", "Choose the WebCargo goods type"];
   if (request.awaiting_clarification) return ["action", "Review and approve the clarification draft"];
   if (request.awaiting_decision) return ["action", "Approve or decline the quotation"];
+  if (request.intent_decision_open) return ["action", "Open it and choose Confirm as enquiry or Not an enquiry"];
   if (state === "manual_review") return ["action", "Handle manually — automatic processing has stopped; mark it resolved when done"];
   if (request.paused_notice) {
     return ["wait", "Automation paused — this request moves again when an operator resumes automation"];
@@ -1373,6 +1464,7 @@ function requestCard(request, archived) {
             : null,
           button("Open request", "primary", () => {
             ui.selected = request.request_id;
+            ui.original = null;
             ui.archived = Boolean(archived);
             ui.view = "detail";
             window.scrollTo(0, 0);
@@ -1480,12 +1572,18 @@ function emailCard(title, email) {
       ["Subject", email.subject],
       ["Received", fmtStamp(email.received_at) || "—"],
     ]),
-    el("pre", { class: "email-body" }, email.body_text)
+    email.body_withheld
+      ? el("p", { class: "muted small" }, "The message text is shown with the decision on this request.")
+      : el("pre", { class: "email-body" }, email.body_text)
   );
 }
 
 function sectionEnquiry(detail) {
-  return emailCard("Client email", detail.enquiry || detail.latest_email);
+  /* A held message's text is read only through the individually authorised "original message" panel
+     next to the decision; the snapshot carries sender, subject and time but no body. */
+  const mail = detail.enquiry || detail.latest_email;
+  if (mail && mail.body_withheld) return null;
+  return emailCard("Client email", mail);
 }
 
 function sectionReply(detail) {
@@ -1992,8 +2090,38 @@ function unresolvePanel(request) {
     })));
 }
 
+/* "Not an enquiry" is final: a second, explicit step says so before anything is posted. One
+   click posts once — post() ignores clicks while a request is in flight, and the button is
+   disabled while busy; the server still refuses any second decision. */
+function rejectPanel(detail) {
+  const id = `reject-${detail.request_id}`;
+  const confirmBtn = button("Confirm: not an enquiry", "decline", async () => {
+    if (ui.busy) return;
+    await post("request/reject-enquiry", { by: ui.approver, expected_revision: detail.review_revision },
+      "Recording…", detail.request_id);
+    if (!ui.error) {
+      ui.rejecting = null;
+      render();
+    }
+  }, ui.busy || !detail.review_revision);
+  return el("div", { class: "unresolve-panel", role: "group", "aria-labelledby": `${id}-title` },
+    el("h3", { id: `${id}-title` }, "Mark as not an enquiry?"),
+    el("p", { class: "muted small" },
+      `${detail.request_id} is archived as non-quotation correspondence: it is not counted, it leaves ` +
+      "Needs confirmation, and it cannot be reversed or confirmed later from the dashboard. " +
+      "The message and its history are kept. Nothing is sent. Your name is recorded from your own sign-in."),
+    el("div", { class: "decision-actions" },
+      confirmBtn,
+      button("Cancel", "secondary", () => {
+        ui.rejecting = null;
+        render();
+      })));
+}
+
+/* A message held for its intent decision is settled only by Confirm as enquiry
+   or Not an enquiry, never by the generic resolve; the server refuses it too. */
 function canMarkResolved(request) {
-  return !request.awaiting_decision && request.status && [
+  return !request.awaiting_decision && !request.intent_decision_open && request.status && [
     "received", "extracted", "needs_info", "clarification_sent", "validated",
     "rate_selected", "quotation_sent", "no_eligible_rate", "manual_review",
   ].includes(request.status.state);
@@ -2074,6 +2202,75 @@ function sectionAmbiguous(detail) {
     ...rows);
 }
 
+/* ---- the original message behind a held request ----
+   Read on demand, once per opened request, through GET /api/live/original: the server lets only an
+   individually signed-in person of the owning mailbox read it, finds it in Gmail by its Message-ID and
+   keeps it in a small in-memory cache. Everything below is inert text (el() appends text nodes). */
+const GMAIL_LINK = /^https:\/\/mail\.google\.com\/mail\/\?authuser=[^#\s]+#(all|search)\/[A-Za-z0-9%_.-]+$/;
+
+async function loadOriginal(requestId) {
+  ui.original = { id: requestId, status: "loading" };
+  let state;
+  try {
+    const response = await fetch(`/api/live/original?request_id=${encodeURIComponent(requestId)}`);
+    const data = await response.json().catch(() => ({}));
+    state = response.ok
+      ? { id: requestId, status: "done", data }
+      : { id: requestId, status: "error", code: response.status, error: data.error || "" };
+  } catch (err) {
+    state = { id: requestId, status: "error", code: 0, error: "" };
+  }
+  if (ui.original && ui.original.id === requestId) {
+    ui.original = state;
+    if (ui.view === "detail" && ui.selected === requestId && !ui.editing) render();
+  }
+}
+
+function originalLinks(data) {
+  const links = [];
+  if (data.gmail_url && GMAIL_LINK.test(data.gmail_url)) links.push(["Open in Gmail", data.gmail_url]);
+  else if (data.gmail_search_url && GMAIL_LINK.test(data.gmail_search_url)) links.push(["Search for it in Gmail", data.gmail_search_url]);
+  if (!links.length) return null;
+  return el("p", { class: "small" },
+    ...links.map(([label, href]) => el("a", { href, target: "_blank", rel: "noopener noreferrer" }, label)));
+}
+
+function originalBlock(detail) {
+  if (!detail.intent_decision_open) return null;
+  const state = ui.original && ui.original.id === detail.request_id ? ui.original : null;
+  const head = el("h3", { class: "original-head" }, "Original customer message");
+  const wrap = (...children) => el("div", { class: "original-message", role: "region", "aria-label": "Original customer message" }, head, ...children);
+  const retry = el("p", { class: "small" },
+    button("Try again", "decline", () => { loadOriginal(detail.request_id); render(); }, false));
+  if (!state || state.status === "loading") return wrap(el("p", { class: "muted small", role: "status" }, "Loading the original message…"));
+  if (state.status === "error") {
+    const denied = state.code === 403;
+    return wrap(
+      el("p", { class: "banner banner-amber" },
+        denied ? "Sign in with your own account to read the original message. The shared password is not enough."
+          : "The original message could not be loaded. Nothing was changed."),
+      denied ? null : retry);
+  }
+  const data = state.data;
+  if (data.status !== "found") {
+    return wrap(
+      el("p", { class: "banner banner-amber" }, data.message || "The original message is unavailable."),
+      el("p", { class: "muted small" }, "Decide only after reading it in the mailbox; the extracted fields alone do not show the whole message."),
+      originalLinks(data),
+      data.reason === "gmail_unavailable" || data.reason === "auth" ? retry : null);
+  }
+  return wrap(
+    kv([["From", data.from], ["Subject", data.subject], ["Received", fmtStamp(data.received_at) || "—"]]),
+    data.message ? el("p", { class: "muted small" }, data.message) : null,
+    data.body_text ? el("pre", { class: "email-body" }, data.body_text) : null,
+    data.body_truncated ? el("p", { class: "muted small" }, "The message is longer than this view; the rest is in Gmail.") : null,
+    data.attachments && data.attachments.length
+      ? el("div", null, el("p", { class: "muted small" }, "Attachments (names only; they were not opened):"),
+          el("ul", { class: "issue-list" }, ...data.attachments.map((name) => el("li", null, name))))
+      : null,
+    originalLinks(data));
+}
+
 function sectionManualReview(detail) {
   /* Why a person has to take over, in the model's own words. Rendered only
      for a request that was actually escalated; an empty card would imply a
@@ -2108,6 +2305,33 @@ function sectionManualReview(detail) {
       || el("p", { class: "muted small" },
           "The reason was recorded when it was handed over and is not available in this view."),
   ];
+  /* A message held for intent review: a signed-in person may confirm it is a genuine enquiry. That
+     counts it as received and claims no outcome; it stays open. Only offered while it is unconfirmed. */
+  if (detail.intent_confirmation) {
+    const c = detail.intent_confirmation;
+    body.push(el("p", { class: "muted small" },
+      `Confirmed as a genuine enquiry by ${c.by} at ${fmtStamp(c.at)}. It is counted as received and still open.`));
+  }
+  /* The message itself, directly above the decision: the extracted fields alone are not enough to
+     judge whether it is a genuine request. */
+  if (detail.intent_decision_open) body.push(originalBlock(detail));
+  /* Offered only where the server says a decision is still open: never on a reopened
+     conversation (never a new enquiry) or after a confirmation or review. */
+  if (detail.intent_decision_open && !detail.counted && !detail.reconciliation) {
+    body.push(ui.rejecting === detail.request_id ? rejectPanel(detail) : el("div", { class: "decision-actions" },
+      button("Confirm as enquiry", "approve",
+        () => post("request/confirm-enquiry", { by: ui.approver, expected_revision: detail.review_revision },
+          "Confirming…"),
+        ui.busy || !detail.review_revision),
+      button("Not an enquiry", "decline", () => {
+        ui.rejecting = detail.request_id;
+        render();
+      }, ui.busy || !detail.review_revision),
+      el("p", { class: "muted small" },
+        "Confirm counts this message as a received enquiry; Not an enquiry closes it uncounted, " +
+        "findable in Completed as non-quotation correspondence. Either decision is final. Nothing is sent and no quotation is claimed. " +
+        "Your name is recorded from your own sign-in.")));
+  }
   if (handedOver) {
     /* Manual review is a pause, not an abandonment: the operator can email the
        customer directly, in their own thread from the account's mailbox. Sending
@@ -2148,13 +2372,16 @@ function sectionManualReview(detail) {
       placeholder: "Resolution note (optional)", "aria-label": "Resolution note (optional)",
       onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
     });
-    const resolve = button("Mark as resolved", "secondary",
-      () => post("manual-review/resolve", { by: ui.approver, note: note.value || "" },
-        "Marking as resolved…"),
-      !canDecide());
+    const resolvable = canMarkResolved(detail);
+    const resolve = resolvable
+      ? button("Mark as resolved", "secondary",
+        () => post("manual-review/resolve", { by: ui.approver, note: note.value || "" },
+          "Marking as resolved…"),
+        !canDecide())
+      : null;
     /* One shared name field gates both the send and the resolve. */
     body.push(
-      el("div", { class: "decision-actions" }, approverField(sendEmail, resolve)),
+      el("div", { class: "decision-actions" }, approverField(...[sendEmail, resolve].filter(Boolean))),
       el("div", { class: "manual-email" },
         el("h3", null, "Reply to the client"),
         el("p", { class: "muted small" },
@@ -2171,11 +2398,15 @@ function sectionManualReview(detail) {
         el("div", { class: "decision-actions" }, sendEmail),
         el("p", { class: "action-note" },
           "A name is required. A failed send keeps your draft; a repeat of the last send is blocked.")),
-      el("div", { class: "manual-resolve" },
-        el("h3", null, "Finish the case"),
-        el("div", { class: "decision-actions" }, note, resolve),
-        el("p", { class: "action-note" },
-          "Moves the request to History. Nothing is sent to the client. A name is required.")),
+      resolvable
+        ? el("div", { class: "manual-resolve" },
+          el("h3", null, "Finish the case"),
+          el("div", { class: "decision-actions" }, note, resolve),
+          el("p", { class: "action-note" },
+            "Moves the request to History. Nothing is sent to the client. A name is required."))
+        : el("p", { class: "action-note manual-resolve-held" },
+          "This message is settled only by Confirm as enquiry or Not an enquiry above. "
+          + "Once it is confirmed it can be marked resolved like any other request."),
     );
   }
   return card(
@@ -2786,6 +3017,11 @@ function renderDetail() {
   );
   document.getElementById("timeline").hidden = false;
   renderTimeline(detail.timeline);
+  /* Once per opened request, never on the refresh tick: an eligible held message is looked up when a
+     reviewer opens it. Opening another request, or going back, drops what was read. */
+  if (detail.intent_decision_open && !detail.historical && (!ui.original || ui.original.id !== detail.request_id)) {
+    loadOriginal(detail.request_id);
+  }
 
   const sections = [
     detail.historical ? el("div", { class: "banner banner-amber", role: "status" },
@@ -2837,6 +3073,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-back").addEventListener("click", () => {
     ui.view = "dashboard";
     ui.selected = null;
+    ui.original = null;
     ui.archived = false;
     refresh(true);
   });

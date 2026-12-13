@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, timedelta
@@ -54,6 +55,7 @@ from translog_quote.domain.conversation.employee_response import (
 from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
 from translog_quote.domain.conversation.status import CLOSED_STATUSES, rate_result_applies
 from translog_quote.domain.email.facts import NO_FACTS, safe_header_text
+from translog_quote.domain.email.original import OriginalMessage
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
     INTERNAL_SUBJECT_PREFIX,
@@ -115,7 +117,7 @@ from translog_quote.interface.web.demonstration import (
 from translog_quote.interface.web.worker_alert import WorkerAlert
 from translog_quote.observability import get_logger
 from translog_quote.pipeline import RateSearchOutcome, RateSearchStage
-from translog_quote.pipeline.inbound import NEW_ENQUIRY
+from translog_quote.pipeline.inbound import INTENT_REVIEW_PHRASE, NEW_ENQUIRY
 
 if TYPE_CHECKING:
     import datetime
@@ -125,6 +127,7 @@ if TYPE_CHECKING:
     from translog_quote.config import GmailAccount, Settings
     from translog_quote.domain.clarification import ClarificationMessage
     from translog_quote.domain.conversation import Thread
+    from translog_quote.domain.conversation.reconciliation import IntentConfirmation
     from translog_quote.domain.email import RawEmail
     from translog_quote.domain.quotation import ApprovalDecision
     from translog_quote.domain.shipment import ShipmentRecord
@@ -217,6 +220,14 @@ def _namespaced_request_id_for(account_id: str) -> Callable[[RawEmail], str]:
     return _new_id
 
 
+class _OriginalFlight:
+    """One in-progress Gmail lookup that other readers of the same message wait on."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: OriginalMessage | None = None
+
+
 class LiveSequenceError(Exception):
     """An action was requested out of order. A client error, not a system one."""
 
@@ -293,6 +304,8 @@ class LiveRequest:
     final_reply_text: str | None = None
     resolution_note: str | None = None
     reconciliation: Reconciliation | None = None
+    #: A person's confirmation that a held message is a genuine enquiry (counts it, claims nothing).
+    intent_confirmation: IntentConfirmation | None = None
 
     last_manual_email: tuple[str, str, str] | None = None
     """The (recipient, subject, body) of the most recent operator-sent manual
@@ -479,6 +492,33 @@ class LiveRequest:
         }
 
 
+#: Review kinds that take a request out of the desk totals. A message a person confirmed as an
+#: enquiry is never given one: one decision per message.
+_UNCOUNTING_REVIEWS = frozenset({"non_quotation", "followup"})
+
+
+_INTENT_DECISION_ONLY = (
+    "Use Confirm as enquiry or Not an enquiry to decide a message held for intent review"
+)
+
+
+def awaiting_intent_decision(request: LiveRequest) -> bool:
+    """Held for intent review, unpriced, and neither confirmed nor reviewed yet.
+
+    A reopened conversation is excluded: it is the same business as its original and is never
+    counted as a new enquiry (M2-A, G5), so neither decision applies to it."""
+    from translog_quote.domain.conversation.successor import is_reopen_successor
+
+    return (
+        not is_reopen_successor(request.request_id)
+        and request.intent_confirmation is None
+        and request.reconciliation is None
+        and any(INTENT_REVIEW_PHRASE in n for n in request.manual_review_notes)
+        and not request.rate_job_id
+        and not request.packet
+    )
+
+
 def _blocker_of(record: HeldReplyRecord | None) -> str | None:
     return record.request_id if record is not None else None
 
@@ -631,6 +671,12 @@ class LiveSession:
         # Serialises person-driven decisions on ambiguous messages: two reviewers must
         # not apply or record the same message twice.
         self._ambiguous_lock = threading.RLock()
+        # The originals reviewers have opened, newest last. Memory only, bounded: never written to
+        # Redis, the audit log, the store or a metric, and empty after every restart.
+        self._original_cache: OrderedDict[tuple[str, str], dict[str, object]] = OrderedDict()
+        self._original_lock = threading.Lock()
+        self._original_flights: dict[tuple[str, str], _OriginalFlight] = {}
+        self._original_slots = threading.BoundedSemaphore(self.ORIGINAL_CONCURRENCY)
         self._persisted_held: dict[str, HeldReplyRecord] = {}
         self._released: dict[str, HeldReplyRecord] = {}
         self._released_fetched: set[str] = set()
@@ -698,6 +744,7 @@ class LiveSession:
         )
         self._restore()
         self._restore_reconciliations()
+        self._restore_intent_confirmations()
         self._restore_held_replies()
         # The conversation outcome engine (plan M3). ``None`` while
         # ``conversation.mode`` is ``off``, which is the only value production
@@ -2516,6 +2563,233 @@ class LiveSession:
         if isinstance(revision, str) and revision:
             self._reply_checks[request.request_id] = revision
 
+    def _restore_intent_confirmations(self) -> None:
+        load = getattr(self._durable, "all_intent_confirmations", None)
+        for rid, confirmation in (load() if callable(load) else {}).items():
+            if rid in self.requests:
+                self.requests[rid].intent_confirmation = confirmation
+
+    #: How many originals stay in memory. Small on purpose: a reviewer reads a few at a time.
+    ORIGINAL_CACHE_MAX = 24
+
+    _ORIGINAL_WORDS: dict[str, str] = {
+        "no_message_id": "The original cannot be looked up: no usable Message-ID is held.",
+        "not_found": "The original was not found in this mailbox. It may have been moved.",
+        "ambiguous": "More than one message matched, so none is shown rather than guessing.",
+        "unreadable": "The original has no readable text.",
+        "mailbox_mismatch": "The connected Gmail account is not this mailbox, so nothing was read.",
+        "auth": "Gmail refused this mailbox's access, so the original cannot be read.",
+        "gmail_unavailable": "Gmail could not be reached just now. Try again in a moment.",
+        "unsupported": "This mailbox cannot look up the original message.",
+    }
+
+    #: Gmail lookups running at once, per mailbox. More wait (up to ORIGINAL_WAIT_SECONDS), so a
+    #: burst of opens cannot flood Gmail, and a stuck Gmail can hold at most this many threads.
+    ORIGINAL_CONCURRENCY = 2
+    ORIGINAL_WAIT_SECONDS = 45.0
+
+    def original_message(
+        self,
+        request_id: str,
+        *,
+        lock: AbstractContextManager[object],
+        authorize: Callable[[], bool],
+    ) -> dict[str, object]:
+        """The customer message a held request is about, for a reviewer to read before deciding.
+
+        Looks the message up by the Message-ID the request already holds, through this mailbox's own
+        Gmail access, and keeps a found message only in a small in-memory cache (an "unavailable"
+        answer is not cached, so Retry asks again). It changes no request state, writes nothing
+        durable, audits nothing and never goes through the intake path.
+
+        ``lock`` is the desk lock, held only to check the request and the caller's right to read
+        it, before the Gmail call and again after it: the network call itself runs outside it, so a
+        slow or failing Gmail can never stall polling or the desk. ``authorize`` is the caller's own
+        check (person, mailbox, scope), run under the lock both times; if either the request (gone,
+        decided, or about another message) or the caller's right changed, nothing is cached
+        or returned. Concurrent opens of the same message share one Gmail lookup.
+        """
+        with lock:
+            message_id = self._original_plan(request_id)
+            key = (request_id, message_id or "")
+            with self._original_lock:
+                cached = self._original_cache.get(key)
+                if cached is not None:
+                    self._original_cache.move_to_end(key)
+            if not authorize():
+                raise LiveSequenceError("The original message is not available to you")
+            if cached is not None:
+                return cached
+        result = self._original_flight(key, message_id)
+        with lock:
+            if self._original_plan(request_id) != message_id or not authorize():
+                raise LiveSequenceError(
+                    "The request changed while its original was being read; nothing is shown"
+                )
+            view = self._original_view(result)
+            if result.found and message_id is not None:
+                with self._original_lock:
+                    self._original_cache[key] = view
+                    while len(self._original_cache) > self.ORIGINAL_CACHE_MAX:
+                        self._original_cache.popitem(last=False)
+            return view
+
+    def _original_plan(self, request_id: str) -> str | None:
+        """Eligibility, checked under the desk lock: the Message-ID to look up, or None if the
+        request holds none. Raises unless Confirm / Not an enquiry are still open on the request."""
+        request = self.requests.get(request_id)
+        if request is None:
+            raise LiveSequenceError(f"There is no request {request_id}.")
+        if not awaiting_intent_decision(request):
+            raise LiveSequenceError(
+                "The original is shown only for a message awaiting Confirm or Not an enquiry"
+            )
+        return self._original_message_id(request)
+
+    def _original_flight(self, key: tuple[str, str], message_id: str | None) -> OriginalMessage:
+        """One Gmail lookup per message at a time: later callers wait for the first one's answer."""
+        with self._original_lock:
+            flight = self._original_flights.get(key)
+            leader = flight is None
+            if flight is None:
+                flight = self._original_flights[key] = _OriginalFlight()
+        if not leader:
+            if not flight.done.wait(self.ORIGINAL_WAIT_SECONDS) or flight.result is None:
+                return OriginalMessage.unavailable("gmail_unavailable")
+            return flight.result
+        try:
+            flight.result = self._original_lookup(message_id)
+        finally:
+            with self._original_lock:
+                self._original_flights.pop(key, None)
+            flight.done.set()
+        return flight.result
+
+    def _original_lookup(self, message_id: str | None) -> OriginalMessage:
+        lookup = getattr(self._source, "read_original", None)
+        if message_id is None:
+            return OriginalMessage.unavailable("no_message_id")
+        if not callable(lookup):
+            return OriginalMessage.unavailable("unsupported")
+        if not self._original_slots.acquire(timeout=self.ORIGINAL_WAIT_SECONDS):
+            return OriginalMessage.unavailable("gmail_unavailable")
+        try:
+            result = lookup(message_id)
+            return (
+                result
+                if isinstance(result, OriginalMessage)
+                else OriginalMessage.unavailable("gmail_unavailable")
+            )
+        except Exception as exc:  # a lookup must never take the desk down; the type is not content
+            _log.warning("Original message lookup failed: %s", type(exc).__name__)
+            return OriginalMessage.unavailable("gmail_unavailable")
+        finally:
+            self._original_slots.release()
+
+    @staticmethod
+    def _original_message_id(request: LiveRequest) -> str | None:
+        """The one RFC Message-ID the request is about, or None when it cannot be named."""
+        if request.enquiry is not None:
+            return request.enquiry.message_id
+        ids = {m for m in request.messages if m}
+        return next(iter(ids)) if len(ids) == 1 else None
+
+    def _original_view(self, result: OriginalMessage) -> dict[str, object]:
+        """The JSON a reviewer's page gets: only what the Gmail lookup returned. A copy the desk
+        may still hold in memory from intake is never served in its place."""
+        if not result.found:
+            return {
+                "status": "unavailable",
+                "reason": result.reason,
+                "message": self._ORIGINAL_WORDS.get(
+                    result.reason or "", "The original is unavailable."
+                ),
+                "attachments": [],
+                "gmail_url": None,
+                "gmail_search_url": result.gmail_search_url,
+            }
+        readable = bool(result.body_text.strip())
+        return {
+            "status": "found",
+            "source": "gmail",
+            "from": result.from_address,
+            "subject": result.subject,
+            "received_at": result.received_at.isoformat() if result.received_at else None,
+            "body_text": result.body_text,
+            "body_truncated": result.body_truncated,
+            "attachments": list(result.attachments),
+            "message": None
+            if readable
+            else (
+                "This message carries no readable text"
+                + (": it has attachments, listed below." if result.attachments else ".")
+                + " Open it in Gmail to read it."
+            ),
+            "gmail_url": result.gmail_url,
+            "gmail_search_url": result.gmail_search_url,
+        }
+
+    def confirm_enquiry(
+        self, request_id: str, *, by: str, expected_revision: str, note: str = ""
+    ) -> None:
+        """A named person confirms a held message is a genuine quotation enquiry.
+
+        It is then counted as received and stays open and unpriced; no quotation or completion is
+        claimed. Persisted durably first, once, then applied here. Nothing is sent."""
+        from translog_quote.domain.conversation.reconciliation import IntentConfirmation
+
+        request = self.requests.get(request_id)
+        apply = getattr(self._durable, "confirm_intent", None)
+        who = safe_header_text(by.strip(), 200)
+        if request is None or not callable(apply) or not who:
+            raise LiveSequenceError("Request cannot be confirmed")
+        if self.account is not None and not request_id.startswith(self.account.account_id + ":"):
+            raise LiveSequenceError("Mailbox ownership mismatch")
+        if not awaiting_intent_decision(request):
+            raise LiveSequenceError(
+                "Only an unconfirmed message awaiting intent review can be confirmed"
+            )
+        confirmation = IntentConfirmation(
+            by=who,
+            at=self._clock.now(),
+            note=safe_header_text(" ".join(note.split()), 500),
+            evidence_ids=(next(iter(request.messages)),),
+        )
+        try:
+            apply(request_id, expected_revision, confirmation)
+        except IllegalTransition as exc:
+            raise LiveSequenceError(str(exc)) from exc
+        request.intent_confirmation = confirmation
+
+    def reject_enquiry(
+        self, request_id: str, *, by: str, expected_revision: str, note: str = ""
+    ) -> None:
+        """A named person decides a held message is not an enquiry.
+
+        Recorded as a ``non_quotation`` review through :meth:`reconcile_request`, so the message
+        is kept, settled and audited exactly as that review always was, and is never counted.
+        One decision per message: refused after a confirmation or an earlier review."""
+        from translog_quote.domain.conversation.reconciliation import Reconciliation
+
+        request = self.requests.get(request_id)
+        who = safe_header_text(by.strip(), 200)
+        if request is None or not who:
+            raise LiveSequenceError("Request cannot be rejected")
+        if self.account is not None and not request_id.startswith(self.account.account_id + ":"):
+            raise LiveSequenceError("Mailbox ownership mismatch")
+        if not awaiting_intent_decision(request):
+            raise LiveSequenceError(
+                "Only an undecided message awaiting intent review can be rejected"
+            )
+        decision = Reconciliation(
+            kind="non_quotation",
+            by=who,
+            at=self._clock.now(),
+            note=safe_header_text(" ".join(note.split()), 500) or "Not an enquiry.",
+            evidence_ids=(next(iter(request.messages)),),
+        )
+        self._reconcile(request_id, expected_revision=expected_revision, decision=decision)
+
     def _restore_reconciliations(self) -> None:
         load = getattr(self._durable, "all_reconciliations", None)
         reviews = load() if callable(load) else {}
@@ -2567,6 +2841,17 @@ class LiveSession:
     def reconcile_request(
         self, request_id: str, *, expected_revision: str, decision: Reconciliation
     ) -> None:
+        """A backlog review. A message awaiting its intent decision takes no backlog review
+        of any kind: it is settled only by :meth:`confirm_enquiry` or :meth:`reject_enquiry`,
+        each by a signed-in individual."""
+        request = self.requests.get(request_id)
+        if request is not None and awaiting_intent_decision(request):
+            raise LiveSequenceError(_INTENT_DECISION_ONLY)
+        self._reconcile(request_id, expected_revision=expected_revision, decision=decision)
+
+    def _reconcile(
+        self, request_id: str, *, expected_revision: str, decision: Reconciliation
+    ) -> None:
         from translog_quote.errors import IllegalTransition
         from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 
@@ -2576,6 +2861,8 @@ class LiveSession:
             raise LiveSequenceError("Request cannot be reconciled")
         if request.rate_job_id or request.packet or request.clarification_delivery_uncertain:
             raise LiveSequenceError("A job, approval or uncertain delivery requires review first")
+        if request.intent_confirmation is not None and decision.kind in _UNCOUNTING_REVIEWS:
+            raise LiveSequenceError("A confirmed enquiry cannot be reviewed as not counted")
         if self.account is not None and not request_id.startswith(self.account.account_id + ":"):
             raise LiveSequenceError("Mailbox ownership mismatch")
         if not set(request.messages).intersection(decision.evidence_ids):
@@ -2623,6 +2910,7 @@ class LiveSession:
         self.requests[request_id].reconciliation = decision
         self.audit.events.append(event)  # already appended atomically to Redis
         self._restore_reconciliations()
+        self._restore_intent_confirmations()
 
     def mark_unresolved(self, request_id: str, *, by: str, reason: str) -> LiveRequest:
         """A named person reopens a completed enquiry from the desk.
@@ -2719,7 +3007,14 @@ class LiveSession:
         return self.requests[successor]
 
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
-        """An operator marked an eligible request complete."""
+        """An operator marked an eligible request complete.
+
+        Never a message awaiting its intent decision: that is settled only by
+        :meth:`confirm_enquiry` or :meth:`reject_enquiry`, each by a signed-in individual.
+        Once confirmed, it resolves like any other request."""
+        request = self.requests.get(request_id)
+        if request is not None and awaiting_intent_decision(request):
+            raise LiveSequenceError(_INTENT_DECISION_ONLY)
         return self._resolve(request_id, by=by, note=note)
 
     def _resolve(

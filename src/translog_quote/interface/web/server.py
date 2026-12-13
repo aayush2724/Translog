@@ -396,6 +396,35 @@ def _live_reconcile_request(
     )
 
 
+def _live_confirm_enquiry(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Confirm a held message as a genuine enquiry. ``by`` was set by the handler from the signed-in
+    individual's session, never from the body."""
+    session.confirm_enquiry(
+        str(body.get("request_id", "")),
+        by=str(body.get("by", "")),
+        expected_revision=str(body.get("expected_revision", "")),
+        note=str(body.get("note", "") or ""),
+    )
+
+
+#: Decisions about a held message's intent: only a signed-in individual may take them.
+_INTENT_DECISIONS = frozenset({"request/confirm-enquiry", "request/reject-enquiry"})
+
+
+def _live_reject_enquiry(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Record a held message as not an enquiry. ``by`` comes from the signed-in individual."""
+    session.reject_enquiry(
+        str(body.get("request_id", "")),
+        by=str(body.get("by", "")),
+        expected_revision=str(body.get("expected_revision", "")),
+        note=str(body.get("note", "") or ""),
+    )
+
+
 def _live_resolve_manual_review(
     session: LiveSession | MultiAccountSession, body: dict[str, object]
 ) -> None:
@@ -571,6 +600,8 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
     "goods-type/decline": _live_decline_goods_type,
     "manual-review/resolve": _live_resolve_manual_review,
     "request/reconcile": _live_reconcile_request,
+    "request/confirm-enquiry": _live_confirm_enquiry,
+    "request/reject-enquiry": _live_reject_enquiry,
     "request/mark-unresolved": _live_mark_unresolved,
     "manual-review/send-email": _live_send_manual_email,
     "ambiguous/resolve": _live_resolve_ambiguous,
@@ -1400,6 +1431,10 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             snap["is_admin"] = is_admin
             self._annotate_history(snap, live, slot)
             self._send_json(snap)
+            return
+
+        if path == "/api/live/original":
+            self._do_live_original(query)
             return
 
         if path == "/api/live/archive":
@@ -2296,6 +2331,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if name.startswith("ambiguous/") and not self._authorize_ambiguous(live, slot, body):
             return
 
+        if name in _INTENT_DECISIONS and not self._require_individual(body):
+            return
+
         poller = self._demo.poller
         try:
             with self._demo.lock:
@@ -2346,18 +2384,14 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             _log.exception("Unhandled failure in live action %s", name)
             self._send_json({"error": type(exc).__name__}, status=500)
 
-    def _authorize_ambiguous(
-        self, live: LiveSession | MultiAccountSession, slot: str | None, body: dict[str, object]
+    def _require_individual(
+        self, body: dict[str, object], what: str = "decide on this message"
     ) -> bool:
-        """Individual and mailbox-level authorization for deciding on an ambiguous message.
+        """Set ``body["by"]`` from the signed-in individual's session, whatever the body claims.
 
-        Only a signed-in individual may decide (a per-user session; never the shared
-        dashboard token, which proves neither a person nor a mailbox). They are
-        recorded under their own username, whatever the body claims, so the audit names
-        who really decided. With authentication switched off (local development) the
-        typed name is used, as for every other action. A mailbox-scoped operator may
-        act only on messages of their own mailbox, and may attach only to a request
-        of that mailbox. Returns False after sending the refusal."""
+        The shared dashboard token proves neither a person nor a mailbox, so it is refused; with
+        authentication off (loopback development) the typed name stands. Returns False after
+        sending the refusal."""
         credential = self._dashboard_credential()
         if credential is None and _binds_publicly(str(self._demo.server_address[0])):
             # Authentication off is only ever meant for loopback development (startup
@@ -2374,13 +2408,29 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 # needs both, so it is refused rather than accepted under a typed name.
                 self._send_json(
                     {
-                        "error": "Sign in with your own account to decide on this message. "
+                        "error": f"Sign in with your own account to {what}. "
                         "The shared password is not enough."
                     },
                     status=403,
                 )
                 return False
             body["by"] = username
+        return True
+
+    def _authorize_ambiguous(
+        self, live: LiveSession | MultiAccountSession, slot: str | None, body: dict[str, object]
+    ) -> bool:
+        """Individual and mailbox-level authorization for deciding on an ambiguous message.
+
+        Only a signed-in individual may decide (a per-user session; never the shared
+        dashboard token, which proves neither a person nor a mailbox). They are
+        recorded under their own username, whatever the body claims, so the audit names
+        who really decided. With authentication switched off (local development) the
+        typed name is used, as for every other action. A mailbox-scoped operator may
+        act only on messages of their own mailbox, and may attach only to a request
+        of that mailbox. Returns False after sending the refusal."""
+        if not self._require_individual(body):
+            return False
         if slot is None:
             return True
         ref = _str_or_none(body.get("ref"))
@@ -2394,6 +2444,54 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "unauthorized"}, status=403)
             return False
         return True
+
+    def _individual_session_ok(self) -> bool:
+        """The quiet form of ``_require_individual``: whether the caller is still an individual."""
+        credential = self._dashboard_credential()
+        if credential is None:
+            return not _binds_publicly(str(self._demo.server_address[0]))
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        return _session_username(cookie, credential.key) is not None
+
+    def _do_live_original(self, query: str) -> None:
+        """The customer message behind a held request, for the person deciding on it.
+
+        A read, but of customer correspondence, so it follows the rule for deciding on it: only an
+        individually signed-in person (never the shared dashboard password, which proves neither a
+        person nor a mailbox), and only for a request of their own mailbox. Nothing is stored,
+        audited or counted; the browser may not cache it (``Cache-Control: no-store``)."""
+        live = self._demo.live
+        if live is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        request_id = _str_or_none(parse_qs(query).get("request_id", [""])[0])
+        if request_id is None:
+            self._send_json({"error": "A request id is required."}, status=400)
+            return
+        if not self._require_individual({}, "read the original message"):
+            return
+        slot = self._session_slot()
+        if slot is not None and not request_id.startswith(slot + ":"):
+            self._send_json({"error": "unauthorized"}, status=403)
+            return
+
+        def authorize() -> bool:
+            # Run by the session under the desk lock, before the Gmail call and again after it:
+            # still an individual, still this mailbox's request, still a live (not historical) one.
+            now_slot = self._session_slot()
+            return (
+                self._individual_session_ok()
+                and (now_slot is None or request_id.startswith(now_slot + ":"))
+                and self._live_history_scope_allows(live, now_slot, request_id)
+            )
+
+        try:
+            # The desk lock is NOT held here: the session takes it only to check, and runs the
+            # Gmail call outside it.
+            original = live.original_message(request_id, lock=self._demo.lock, authorize=authorize)
+            self._send_json({**original})
+        except LiveSequenceError as exc:
+            self._send_json({"error": str(exc)}, status=409)
 
     def _do_live_preview(self) -> None:
         """The client email APPROVE would send for the given choice and note.
