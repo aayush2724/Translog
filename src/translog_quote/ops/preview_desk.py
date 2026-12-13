@@ -26,6 +26,7 @@ from translog_quote.domain.conversation.reconciliation import (
     review_revision,
 )
 from translog_quote.domain.email.model import RawEmail
+from translog_quote.domain.email.original import OriginalMessage
 from translog_quote.domain.extraction import ExtractedValue, ExtractionResult
 from translog_quote.domain.workflow import RequestState
 from translog_quote.errors import IllegalTransition
@@ -48,12 +49,71 @@ _BODIES = {
 }
 
 
+#: Extra held messages for the original-email scenarios; only `serve` adds them.
+#: `check` and the default desk keep the three-message lifecycle.
+_ORIGINAL_SCENARIOS = ("attach", "missing", "ambiguous-match", "unreadable", "flaky", "auth")
+_PREVIEW_MAILBOX = "desk@preview.invalid"
+_HOSTILE_TEXT = (
+    "Hi team,\n\nPlease quote 500 kg Chennai to Singapore.\n"
+    "<script>alert('xss')</script>\n<img src=x onerror=alert(2)>\n"
+    '<b>bold?</b> <a href="javascript:alert(3)">click</a>\n\nRegards,\nA. Client'
+)
+
+
 class _Source:
+    """The synthetic mailbox. ``read_original`` answers from a fixed script: it makes no network
+    call, reads no credential and is inert unless ``TRANSLOG_PREVIEW=true`` (production's source is
+    the Gmail adapter, and nothing in production imports this module)."""
+
     def __init__(self, emails: list[RawEmail]) -> None:
         self.emails = emails
+        self._flaky_calls = 0
 
     def fetch_new(self, *, since: object = None) -> tuple[RawEmail, ...]:
         return tuple(self.emails)
+
+    def read_original(self, message_id: str) -> OriginalMessage:
+        if not preview_guard.preview_enabled(os.environ):
+            return OriginalMessage.unavailable("unsupported")
+        search = f"https://mail.google.com/mail/?authuser={_PREVIEW_MAILBOX}#search/preview"
+        mail = next((e for e in self.emails if e.message_id == message_id), None)
+        if mail is None:
+            return OriginalMessage.unavailable("not_found", search_url=search)
+        name = message_id[1:].split("@", 1)[0]
+        found = OriginalMessage(
+            found=True,
+            from_address=mail.from_address,
+            subject=mail.subject,
+            received_at=mail.received_at,
+            body_text=_HOSTILE_TEXT,
+            gmail_url=f"https://mail.google.com/mail/?authuser={_PREVIEW_MAILBOX}#all/18f0a1b2c3d4e5f6",
+            gmail_search_url=search,
+        )
+        if name == "orig-attach":
+            return OriginalMessage(
+                found=True,
+                from_address=mail.from_address,
+                subject=mail.subject,
+                received_at=mail.received_at,
+                attachments=("rfq-march.pdf", "packing list.xlsx"),
+                gmail_search_url=search,
+            )
+        if name == "orig-missing":
+            return OriginalMessage.unavailable("not_found", search_url=search)
+        if name == "orig-ambiguous-match":
+            return OriginalMessage.unavailable("ambiguous", search_url=search)
+        if name == "orig-unreadable":
+            return OriginalMessage.unavailable("unreadable", search_url=search)
+        if name == "orig-auth":
+            return OriginalMessage.unavailable("auth", search_url=search)
+        if name == "orig-flaky":
+            self._flaky_calls += 1
+            return (
+                found
+                if self._flaky_calls > 1
+                else OriginalMessage.unavailable("gmail_unavailable", search_url=search)
+            )
+        return found
 
 
 class _Extractor:
@@ -160,13 +220,13 @@ class _Users:
         self.records.pop(username, None)
 
 
-def _emails(now: datetime) -> list[RawEmail]:
+def _emails(now: datetime, *, originals: bool = False) -> list[RawEmail]:
     rows = (
         ("legit", "Rate request: Chennai to Singapore", 4),
         ("ambiguous", "Need a quote", 3),
         ("irrelevant", "Thanks", 2),
     )
-    return [
+    emails = [
         RawEmail(
             message_id=f"<{k}@client.example>",
             from_address=_CLIENT,
@@ -176,15 +236,27 @@ def _emails(now: datetime) -> list[RawEmail]:
         )
         for k, s, h in rows
     ]
+    if originals and preview_guard.preview_enabled(os.environ):
+        emails += [
+            RawEmail(
+                message_id=f"<orig-{name}@other{i}.example>",
+                from_address=f"someone{i}@other{i}.example",
+                subject=f"Need a quote ({name})",
+                body_text="ambiguous",
+                received_at=now - timedelta(minutes=20 + i),
+            )
+            for i, name in enumerate(_ORIGINAL_SCENARIOS)
+        ]
+    return emails
 
 
-def build() -> tuple[LiveSession, _Source]:
+def build(*, originals: bool = False) -> tuple[LiveSession, _Source]:
     now = datetime.now(UTC)
     settings = load_settings()
     demo = settings.demo.model_copy(
         update={"startup_mode": "operations", "operations_since": now - timedelta(days=1)}
     )
-    source = _Source(_emails(now))
+    source = _Source(_emails(now, originals=originals))
     session = LiveSession(
         settings.model_copy(
             update={
@@ -206,6 +278,13 @@ def build() -> tuple[LiveSession, _Source]:
         ),
     )
     session.poll()
+    if originals:
+        # The session takes a few messages a poll; settle until every scenario message is in.
+        for _ in range(20):
+            before = len(session.requests)
+            session.poll()
+            if len(session.requests) == before:
+                break
     return session, source
 
 
@@ -260,7 +339,7 @@ def main(argv: list[str]) -> int:
     if mode == "serve":
         from translog_quote.interface.web.server import DemoServer
 
-        session, _ = build()
+        session, _ = build(originals=True)
         port = int(env.get("PORT", "8765"))
         server = DemoServer(
             (env.get("HOST", "127.0.0.1"), port), session._settings, live_session=session
