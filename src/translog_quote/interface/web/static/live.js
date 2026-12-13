@@ -43,6 +43,7 @@ const ui = {
   /* "Mark as unresolved": the completed card whose confirmation is open, and
      the reason being typed, kept here because every refresh rebuilds cards. */
   unresolving: null,
+  rejecting: null,
   unresolveReason: "",
   /* Below the two-column width the desk shows one list at a time, chosen by
      tabs; and on a phone the filter panel folds behind a Filters button. */
@@ -1992,6 +1993,34 @@ function unresolvePanel(request) {
     })));
 }
 
+/* "Not an enquiry" is final: a second, explicit step says so before anything is posted. One
+   click posts once — post() ignores clicks while a request is in flight, and the button is
+   disabled while busy; the server still refuses any second decision. */
+function rejectPanel(detail) {
+  const id = `reject-${detail.request_id}`;
+  const confirmBtn = button("Confirm: not an enquiry", "decline", async () => {
+    if (ui.busy) return;
+    await post("request/reject-enquiry", { by: ui.approver, expected_revision: detail.review_revision },
+      "Recording…", detail.request_id);
+    if (!ui.error) {
+      ui.rejecting = null;
+      render();
+    }
+  }, ui.busy || !detail.review_revision);
+  return el("div", { class: "unresolve-panel", role: "group", "aria-labelledby": `${id}-title` },
+    el("h3", { id: `${id}-title` }, "Mark as not an enquiry?"),
+    el("p", { class: "muted small" },
+      `${detail.request_id} is archived as non-quotation correspondence: it is not counted, it leaves ` +
+      "Needs confirmation, and it cannot be reversed or confirmed later from the dashboard. " +
+      "The message and its history are kept. Nothing is sent. Your name is recorded from your own sign-in."),
+    el("div", { class: "decision-actions" },
+      confirmBtn,
+      button("Cancel", "secondary", () => {
+        ui.rejecting = null;
+        render();
+      })));
+}
+
 function canMarkResolved(request) {
   return !request.awaiting_decision && request.status && [
     "received", "extracted", "needs_info", "clarification_sent", "validated",
@@ -2108,6 +2137,30 @@ function sectionManualReview(detail) {
       || el("p", { class: "muted small" },
           "The reason was recorded when it was handed over and is not available in this view."),
   ];
+  /* A message held for intent review: a signed-in person may confirm it is a genuine enquiry. That
+     counts it as received and claims no outcome; it stays open. Only offered while it is unconfirmed. */
+  if (detail.intent_confirmation) {
+    const c = detail.intent_confirmation;
+    body.push(el("p", { class: "muted small" },
+      `Confirmed as a genuine enquiry by ${c.by} at ${fmtStamp(c.at)}. It is counted as received and still open.`));
+  }
+  /* Offered only where the server says a decision is still open: never on a reopened
+     conversation (never a new enquiry) or after a confirmation or review. */
+  if (detail.intent_decision_open && !detail.counted && !detail.reconciliation) {
+    body.push(ui.rejecting === detail.request_id ? rejectPanel(detail) : el("div", { class: "decision-actions" },
+      button("Confirm as enquiry", "approve",
+        () => post("request/confirm-enquiry", { by: ui.approver, expected_revision: detail.review_revision },
+          "Confirming…"),
+        ui.busy || !detail.review_revision),
+      button("Not an enquiry", "decline", () => {
+        ui.rejecting = detail.request_id;
+        render();
+      }, ui.busy || !detail.review_revision),
+      el("p", { class: "muted small" },
+        "Confirm counts this message as a received enquiry; Not an enquiry closes it uncounted, " +
+        "findable in Completed as non-quotation correspondence. Either decision is final. Nothing is sent and no quotation is claimed. " +
+        "Your name is recorded from your own sign-in.")));
+  }
   if (handedOver) {
     /* Manual review is a pause, not an abandonment: the operator can email the
        customer directly, in their own thread from the account's mailbox. Sending

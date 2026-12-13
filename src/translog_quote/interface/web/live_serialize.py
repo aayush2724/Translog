@@ -866,6 +866,9 @@ def counts_as_enquiry(request: LiveRequest) -> bool:
     review = request.reconciliation
     if review is not None and review.kind in {"non_quotation", "followup"}:
         return False
+    # A person confirmed a held message is a genuine enquiry: it counts, whatever its state.
+    if getattr(request, "intent_confirmation", None) is not None:
+        return True
     if review is None and any(
         "Quotation intent or original conversation requires review" in n
         for n in getattr(request, "manual_review_notes", ())
@@ -927,6 +930,13 @@ def desk_chains(requests: Iterable[LiveRequest]) -> DeskChains:
         ):
             person[root] = (n, r.request_id)
     carriers = {rid for _, rid in person.values()}
+    # Reviewed as not an enquiry: never reopened from the desk, nor any later link of its
+    # conversation, since a person-reopened link is counted (rejections never count).
+    rejected = {
+        r.request_id
+        for r in rows
+        if r.reconciliation is not None and r.reconciliation.kind == "non_quotation"
+    }
     counted: set[str] = set()
     markable: set[str] = set()
     for r in rows:
@@ -939,9 +949,17 @@ def desk_chains(requests: Iterable[LiveRequest]) -> DeskChains:
             and root not in open_roots
             and r.state in REOPENABLE_STATES
             and not is_shipment_status(r.subject)
+            and rid not in rejected
+            and root not in rejected
         ):
             markable.add(rid)
     return DeskChains(frozenset(counted), frozenset(person), frozenset(markable))
+
+
+def _intent_decision_open(request: LiveRequest) -> bool:
+    from translog_quote.interface.web.live_session import awaiting_intent_decision
+
+    return awaiting_intent_decision(request)
 
 
 def uncertain_correspondence(request: LiveRequest, counted: bool | None = None) -> bool:
@@ -1693,10 +1711,15 @@ def request_summary(
             "Quotation intent or original conversation requires review" in n
             for n in request.manual_review_notes
         ),
+        # Whether Confirm / Not an enquiry may be offered: the rule the session enforces.
+        "intent_decision_open": _intent_decision_open(request),
         # The desk's two eligibility predicates, so the page never re-derives
         # them: `counted` rows are what the totals count (per mailbox), and
         # `uncertain` rows are listed in their own group, never counted.
         **_chain_flags(session, request, chains),
+        "intent_confirmation": request.intent_confirmation.model_dump(mode="json")
+        if request.intent_confirmation
+        else None,
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )
@@ -1812,10 +1835,15 @@ def request_detail(session: LiveSession | HistoricalMailbox, request: LiveReques
             "Quotation intent or original conversation requires review" in n
             for n in request.manual_review_notes
         ),
+        # Whether Confirm / Not an enquiry may be offered: the rule the session enforces.
+        "intent_decision_open": _intent_decision_open(request),
         # The desk's two eligibility predicates, so the page never re-derives
         # them: `counted` rows are what the totals count (per mailbox), and
         # `uncertain` rows are listed in their own group, never counted.
         **_chain_flags(session, request, None),
+        "intent_confirmation": request.intent_confirmation.model_dump(mode="json")
+        if request.intent_confirmation
+        else None,
         "reconciliation": request.reconciliation.model_dump(
             mode="json", exclude={"employee_response"}
         )
