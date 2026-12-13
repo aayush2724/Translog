@@ -214,6 +214,14 @@ def _namespaced_request_id_for(account_id: str) -> Callable[[RawEmail], str]:
     return _new_id
 
 
+class _OriginalFlight:
+    """One in-progress Gmail lookup that other readers of the same message wait on."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: OriginalMessage | None = None
+
+
 class LiveSequenceError(Exception):
     """An action was requested out of order. A client error, not a system one."""
 
@@ -661,6 +669,8 @@ class LiveSession:
         # Redis, the audit log, the store or a metric, and empty after every restart.
         self._original_cache: OrderedDict[tuple[str, str], dict[str, object]] = OrderedDict()
         self._original_lock = threading.Lock()
+        self._original_flights: dict[tuple[str, str], _OriginalFlight] = {}
+        self._original_slots = threading.BoundedSemaphore(self.ORIGINAL_CONCURRENCY)
         self._persisted_held: dict[str, HeldReplyRecord] = {}
         self._released: dict[str, HeldReplyRecord] = {}
         self._released_fetched: set[str] = set()
@@ -2371,16 +2381,60 @@ class LiveSession:
         "unsupported": "This mailbox cannot look up the original message.",
     }
 
-    def original_message(self, request_id: str) -> dict[str, object]:
+    #: Gmail lookups running at once, per mailbox. More wait (up to ORIGINAL_WAIT_SECONDS), so a
+    #: burst of opens cannot flood Gmail, and a stuck Gmail can hold at most this many threads.
+    ORIGINAL_CONCURRENCY = 2
+    ORIGINAL_WAIT_SECONDS = 45.0
+
+    def original_message(
+        self,
+        request_id: str,
+        *,
+        lock: AbstractContextManager[object],
+        authorize: Callable[[], bool],
+    ) -> dict[str, object]:
         """The customer message a held request is about, for a reviewer to read before deciding.
 
-        Read-only and content-light: it looks the message up by the Message-ID the request already
-        holds, through this mailbox's own Gmail access, and keeps the answer only in a small
-        in-memory cache (a found message; an "unavailable" answer is not cached, so Retry asks
-        again). It changes no request state, writes nothing durable, audits nothing, and never goes
-        through the intake path. Offered only while Confirm / Not an enquiry are open.
-        The caller authorises the person and the mailbox; this checks the request.
+        Looks the message up by the Message-ID the request already holds, through this mailbox's own
+        Gmail access, and keeps a found message only in a small in-memory cache (an "unavailable"
+        answer is not cached, so Retry asks again). It changes no request state, writes nothing
+        durable, audits nothing and never goes through the intake path.
+
+        ``lock`` is the desk lock, held only to check the request and the caller's right to read
+        it, before the Gmail call and again after it: the network call itself runs outside it, so a
+        slow or failing Gmail can never stall polling or the desk. ``authorize`` is the caller's own
+        check (person, mailbox, scope), run under the lock both times; if either the request (gone,
+        decided, or about another message) or the caller's right changed, nothing is cached
+        or returned. Concurrent opens of the same message share one Gmail lookup.
         """
+        with lock:
+            message_id = self._original_plan(request_id)
+            key = (request_id, message_id or "")
+            with self._original_lock:
+                cached = self._original_cache.get(key)
+                if cached is not None:
+                    self._original_cache.move_to_end(key)
+            if not authorize():
+                raise LiveSequenceError("The original message is not available to you")
+            if cached is not None:
+                return cached
+        result = self._original_flight(key, message_id)
+        with lock:
+            if self._original_plan(request_id) != message_id or not authorize():
+                raise LiveSequenceError(
+                    "The request changed while its original was being read; nothing is shown"
+                )
+            view = self._original_view(result)
+            if result.found and message_id is not None:
+                with self._original_lock:
+                    self._original_cache[key] = view
+                    while len(self._original_cache) > self.ORIGINAL_CACHE_MAX:
+                        self._original_cache.popitem(last=False)
+            return view
+
+    def _original_plan(self, request_id: str) -> str | None:
+        """Eligibility, checked under the desk lock: the Message-ID to look up, or None if the
+        request holds none. Raises unless Confirm / Not an enquiry are still open on the request."""
         request = self.requests.get(request_id)
         if request is None:
             raise LiveSequenceError(f"There is no request {request_id}.")
@@ -2388,26 +2442,47 @@ class LiveSession:
             raise LiveSequenceError(
                 "The original is shown only for a message awaiting Confirm or Not an enquiry"
             )
-        message_id = self._original_message_id(request)
+        return self._original_message_id(request)
+
+    def _original_flight(self, key: tuple[str, str], message_id: str | None) -> OriginalMessage:
+        """One Gmail lookup per message at a time: later callers wait for the first one's answer."""
         with self._original_lock:
-            cached = self._original_cache.get((request_id, message_id or ""))
-            if cached is not None:
-                self._original_cache.move_to_end((request_id, message_id or ""))
-                return cached
+            flight = self._original_flights.get(key)
+            leader = flight is None
+            if flight is None:
+                flight = self._original_flights[key] = _OriginalFlight()
+        if not leader:
+            if not flight.done.wait(self.ORIGINAL_WAIT_SECONDS) or flight.result is None:
+                return OriginalMessage.unavailable("gmail_unavailable")
+            return flight.result
+        try:
+            flight.result = self._original_lookup(message_id)
+        finally:
+            with self._original_lock:
+                self._original_flights.pop(key, None)
+            flight.done.set()
+        return flight.result
+
+    def _original_lookup(self, message_id: str | None) -> OriginalMessage:
         lookup = getattr(self._source, "read_original", None)
         if message_id is None:
-            result = OriginalMessage.unavailable("no_message_id")
-        elif not callable(lookup):
-            result = OriginalMessage.unavailable("unsupported")
-        else:
+            return OriginalMessage.unavailable("no_message_id")
+        if not callable(lookup):
+            return OriginalMessage.unavailable("unsupported")
+        if not self._original_slots.acquire(timeout=self.ORIGINAL_WAIT_SECONDS):
+            return OriginalMessage.unavailable("gmail_unavailable")
+        try:
             result = lookup(message_id)
-        view = self._original_view(result)
-        if result.found and message_id is not None:
-            with self._original_lock:
-                self._original_cache[(request_id, message_id)] = view
-                while len(self._original_cache) > self.ORIGINAL_CACHE_MAX:
-                    self._original_cache.popitem(last=False)
-        return view
+            return (
+                result
+                if isinstance(result, OriginalMessage)
+                else OriginalMessage.unavailable("gmail_unavailable")
+            )
+        except Exception as exc:  # a lookup must never take the desk down; the type is not content
+            _log.warning("Original message lookup failed: %s", type(exc).__name__)
+            return OriginalMessage.unavailable("gmail_unavailable")
+        finally:
+            self._original_slots.release()
 
     @staticmethod
     def _original_message_id(request: LiveRequest) -> str | None:

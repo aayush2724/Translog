@@ -2445,6 +2445,14 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _individual_session_ok(self) -> bool:
+        """The quiet form of ``_require_individual``: whether the caller is still an individual."""
+        credential = self._dashboard_credential()
+        if credential is None:
+            return not _binds_publicly(str(self._demo.server_address[0]))
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        return _session_username(cookie, credential.key) is not None
+
     def _do_live_original(self, query: str) -> None:
         """The customer message behind a held request, for the person deciding on it.
 
@@ -2466,12 +2474,21 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if slot is not None and not request_id.startswith(slot + ":"):
             self._send_json({"error": "unauthorized"}, status=403)
             return
+
+        def authorize() -> bool:
+            # Run by the session under the desk lock, before the Gmail call and again after it:
+            # still an individual, still this mailbox's request, still a live (not historical) one.
+            now_slot = self._session_slot()
+            return (
+                self._individual_session_ok()
+                and (now_slot is None or request_id.startswith(now_slot + ":"))
+                and self._live_history_scope_allows(live, now_slot, request_id)
+            )
+
         try:
-            with self._demo.lock:
-                if not self._live_history_scope_allows(live, slot, request_id):
-                    self._send_json({"error": "Historical mailbox is read-only."}, status=409)
-                    return
-                original = live.original_message(request_id)
+            # The desk lock is NOT held here: the session takes it only to check, and runs the
+            # Gmail call outside it.
+            original = live.original_message(request_id, lock=self._demo.lock, authorize=authorize)
             self._send_json({**original})
         except LiveSequenceError as exc:
             self._send_json({"error": str(exc)}, status=409)
