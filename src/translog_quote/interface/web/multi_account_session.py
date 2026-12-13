@@ -34,6 +34,7 @@ from translog_quote.observability import get_logger
 if TYPE_CHECKING:
     import datetime
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
 
     from translog_quote.config import Settings
     from translog_quote.domain.conversation.reconciliation import Reconciliation
@@ -477,12 +478,18 @@ class MultiAccountSession:
             request_id, expected_revision=expected_revision, decision=decision
         )
 
-    def original_message(self, request_id: str) -> dict[str, object]:
+    def original_message(
+        self,
+        request_id: str,
+        *,
+        lock: AbstractContextManager[object],
+        authorize: Callable[[], bool],
+    ) -> dict[str, object]:
         owner = self._owner(request_id)
         read = getattr(owner, "original_message", None)
         if not callable(read):
             raise LiveSequenceError("This mailbox is read-only; the original is not available.")
-        result: dict[str, object] = read(request_id)
+        result: dict[str, object] = read(request_id, lock=lock, authorize=authorize)
         return result
 
     def confirm_enquiry(

@@ -8,6 +8,7 @@ comparison of the store before and after.
 from __future__ import annotations
 
 import json
+import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -316,6 +317,15 @@ def snapshot(store: InMemoryStore) -> str:
     )
 
 
+DESK = threading.Lock()
+
+
+def read_view(
+    session: Any, rid: str = RID, *, authorize: Any = None, lock: Any = None
+) -> dict[str, Any]:
+    return session.original_message(rid, lock=lock or DESK, authorize=authorize or (lambda: True))  # type: ignore[no-any-return]
+
+
 def held_session(source: LookupSource | None = None, *rids: str, note: bool = True):  # type: ignore[no-untyped-def]
     store = InMemoryStore()
     for rid in rids or (RID,):
@@ -334,7 +344,7 @@ def held_session(source: LookupSource | None = None, *rids: str, note: bool = Tr
 def test_a_held_request_shows_the_original_found_by_its_message_id() -> None:
     source = LookupSource()
     session, _, _ = held_session(source)
-    view = session.original_message(RID)
+    view = read_view(session, RID)
     assert source.lookups == [MID]
     assert view["status"] == "found" and view["source"] == "gmail"
     assert view["from"] == "client@example.com" and view["subject"] == "Quote please"
@@ -348,8 +358,8 @@ def test_viewing_is_read_only_and_changes_nothing_anywhere() -> None:
     source = LookupSource()
     session, store, sink = held_session(source)
     before = (snapshot(store), len(session.audit.events), session.requests[RID].state)
-    session.original_message(RID)
-    session.original_message(RID)
+    read_view(session, RID)
+    read_view(session, RID)
     assert snapshot(store) == before[0]  # no write of any kind to the store
     assert len(session.audit.events) == before[1]  # nothing audited
     assert session.requests[RID].state is before[2]
@@ -362,8 +372,8 @@ def test_viewing_is_read_only_and_changes_nothing_anywhere() -> None:
 def test_a_second_open_is_served_from_memory_not_fetched_again() -> None:
     source = LookupSource()
     session, _, _ = held_session(source)
-    first = session.original_message(RID)
-    assert session.original_message(RID) == first
+    first = read_view(session, RID)
+    assert read_view(session, RID) == first
     assert source.lookups == [MID]
 
 
@@ -373,24 +383,24 @@ def test_the_cache_is_bounded_and_drops_the_oldest() -> None:
     session, _, _ = held_session(source, *rids)
     session.ORIGINAL_CACHE_MAX = 2
     for rid in rids:
-        session.original_message(rid)
+        read_view(session, rid)
     assert len(session._original_cache) == 2
     assert [k[0] for k in session._original_cache] == ["f:held2", "f:held3"]
     source.lookups.clear()
-    session.original_message("f:held3")  # still cached
+    read_view(session, "f:held3")  # still cached
     assert source.lookups == []
-    session.original_message("f:held0")  # evicted: asked again
+    read_view(session, "f:held0")  # evicted: asked again
     assert source.lookups == [MID]
 
 
 def test_an_unavailable_answer_is_not_cached_so_retry_asks_again() -> None:
     source = LookupSource(OriginalMessage.unavailable("gmail_unavailable"))
     session, _, _ = held_session(source)
-    view = session.original_message(RID)
+    view = read_view(session, RID)
     assert view["status"] == "unavailable" and view["reason"] == "gmail_unavailable"
     assert "body_text" not in view and "try again" in str(view["message"]).lower()
     assert not session._original_cache
-    session.original_message(RID)
+    read_view(session, RID)
     assert len(source.lookups) == 2
 
 
@@ -399,14 +409,14 @@ def test_an_unavailable_answer_is_not_cached_so_retry_asks_again() -> None:
 )
 def test_every_unavailable_reason_is_explained_without_inventing_content(reason: str) -> None:
     session, _, _ = held_session(LookupSource(OriginalMessage.unavailable(reason)))  # type: ignore[arg-type]
-    view = session.original_message(RID)
+    view = read_view(session, RID)
     assert view["status"] == "unavailable" and view["reason"] == reason
     assert view["message"] and "body_text" not in view and view["attachments"] == []
 
 
 def test_a_source_that_cannot_look_up_says_so() -> None:
     session, _, _ = held_session(SimpleNamespace())  # type: ignore[arg-type]
-    view = session.original_message(RID)
+    view = read_view(session, RID)
     assert view["status"] == "unavailable" and view["reason"] == "unsupported"
 
 
@@ -418,7 +428,7 @@ def test_an_attachment_only_original_says_the_body_is_unavailable_and_lists_file
         received_at=datetime(2026, 12, 1, tzinfo=UTC),
         attachments=("rfq.pdf",),
     )
-    view = held_session(LookupSource(answer))[0].original_message(RID)
+    view = read_view(held_session(LookupSource(answer))[0])
     assert view["status"] == "found" and view["body_text"] == ""
     assert view["attachments"] == ["rfq.pdf"]
     assert "no readable text" in str(view["message"]) and "Open it in Gmail" in str(view["message"])
@@ -434,7 +444,7 @@ def test_a_copy_the_desk_holds_in_memory_is_never_served_in_gmails_place(reason:
         body_text=SECRET,
         received_at=datetime(2026, 12, 1, tzinfo=UTC),
     )
-    view = session.original_message(RID)
+    view = read_view(session, RID)
     assert view["status"] == "unavailable" and SECRET not in json.dumps(view)
 
 
@@ -448,7 +458,7 @@ def test_only_a_message_awaiting_its_decision_can_be_read(settled: str) -> None:
         )
     rid = "f:nope" if settled == "unknown" else RID
     with pytest.raises(LiveSequenceError):
-        session.original_message(rid)
+        read_view(session, rid)
     assert source.lookups == []
 
 
@@ -459,8 +469,9 @@ def handler(username: str | None, *, slot: str | None = None, live: Any = None):
     sent: list[tuple[dict[str, object], int]] = []
     calls: list[str] = []
 
-    def original_message(rid: str) -> dict[str, object]:
+    def original_message(rid: str, *, lock: Any, authorize: Any) -> dict[str, object]:
         calls.append(rid)
+        assert authorize() is True
         return {"status": "found", "body_text": SECRET}
 
     cookie = (
@@ -480,6 +491,7 @@ def handler(username: str | None, *, slot: str | None = None, live: Any = None):
         _live_history_scope_allows=lambda *a: True,
         _send_json=lambda payload, status=200: sent.append((payload, status)),
     )
+    stub._individual_session_ok = lambda: server.DemoRequestHandler._individual_session_ok(stub)
     stub._require_individual = lambda body, what="decide on this message": (
         server.DemoRequestHandler._require_individual(stub, body, what)
     )
@@ -519,7 +531,7 @@ def test_a_missing_request_id_and_an_ineligible_request_are_refused_in_words() -
     server.DemoRequestHandler._do_live_original(stub, "")
     assert sent[0][1] == 400 and calls == []
 
-    def refuse(rid: str) -> dict[str, object]:
+    def refuse(rid: str, **_: object) -> dict[str, object]:
         raise LiveSequenceError("The original is shown only for a message awaiting Confirm")
 
     stub2, sent2, _ = handler(
@@ -614,3 +626,236 @@ def test_other_notes_are_untouched_and_stored_records_are_not_rewritten() -> Non
     assert "unreadable" in str(summary["not_enquiry_reason"]) and "Read the original" in str(
         summary["not_enquiry_reason"]
     )
+
+
+# --- the Gmail call runs outside the desk lock; concurrency; state changes ----------------------
+
+
+class Gate(LookupSource):
+    """A lookup that blocks until released, and records how many ran at once."""
+
+    def __init__(self, answer: OriginalMessage | None = None) -> None:
+        super().__init__(answer)
+        self.release = threading.Event()
+        self.entered = threading.Event()
+        self.running = 0
+        self.peak = 0
+        self.guard = threading.Lock()
+        self.lock_was_held: list[bool] = []
+
+    def read_original(self, message_id: str) -> OriginalMessage:
+        with self.guard:
+            self.running += 1
+            self.peak = max(self.peak, self.running)
+            self.lookups.append(message_id)
+            self.lock_was_held.append(DESK.locked())
+        self.entered.set()
+        self.release.wait(10)
+        with self.guard:
+            self.running -= 1
+        return self.answer
+
+
+def run_threads(n: int, target: Any) -> list[Any]:
+    out: list[Any] = [None] * n
+
+    def work(i: int) -> None:
+        try:
+            out[i] = target(i)
+        except Exception as exc:  # collected for the assertions
+            out[i] = exc
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    return out, threads  # type: ignore[return-value]
+
+
+def test_a_slow_gmail_never_holds_the_desk_lock() -> None:
+    gate = Gate()
+    session, _, _ = held_session(gate)
+    out, threads = run_threads(1, lambda i: read_view(session))
+    assert gate.entered.wait(5)
+    # While Gmail is "slow", the desk lock is free: a poll or another action can take it at once.
+    assert DESK.acquire(timeout=1), "the desk lock was held during the Gmail call"
+    DESK.release()
+    assert gate.lock_was_held == [False]
+    gate.release.set()
+    for t in threads:
+        t.join(5)
+    assert out[0]["status"] == "found"
+
+
+def test_concurrent_opens_of_one_message_share_a_single_gmail_lookup() -> None:
+    gate = Gate()
+    session, _, _ = held_session(gate)
+    out, threads = run_threads(8, lambda i: read_view(session))
+    assert gate.entered.wait(5)
+    gate.release.set()
+    for t in threads:
+        t.join(5)
+    assert len(gate.lookups) == 1
+    assert all(isinstance(o, dict) and o["status"] == "found" for o in out)
+    assert len(session._original_cache) == 1 and not session._original_flights
+
+
+def test_a_burst_across_many_messages_is_bounded_and_the_cache_stays_consistent() -> None:
+    gate = Gate()
+    rids = tuple(f"f:held{i}" for i in range(6))
+    session, _, _ = held_session(gate, *rids)
+    session.ORIGINAL_CACHE_MAX = 4
+    out, threads = run_threads(6, lambda i, s=session: read_view(s, rids[i]))
+    assert gate.entered.wait(5)
+    import time
+
+    time.sleep(0.2)
+    assert gate.peak <= session.ORIGINAL_CONCURRENCY  # never more than two at Gmail at once
+    gate.release.set()
+    for t in threads:
+        t.join(10)
+    assert all(isinstance(o, dict) and o["status"] == "found" for o in out)
+    assert len(session._original_cache) <= 4 and not session._original_flights
+
+
+def test_followers_give_up_with_unavailable_if_the_first_lookup_hangs() -> None:
+    gate = Gate()
+    session, _, _ = held_session(gate)
+    session.ORIGINAL_WAIT_SECONDS = 0.2
+    out, threads = run_threads(1, lambda i: read_view(session))
+    assert gate.entered.wait(5)
+    follower = read_view(session)
+    assert follower["status"] == "unavailable" and follower["reason"] == "gmail_unavailable"
+    gate.release.set()
+    for t in threads:
+        t.join(5)
+    assert len(gate.lookups) == 1
+
+
+class Raising(LookupSource):
+    def __init__(self, exc: Exception) -> None:
+        super().__init__()
+        self.exc = exc
+
+    def read_original(self, message_id: str) -> OriginalMessage:
+        self.lookups.append(message_id)
+        raise self.exc
+
+
+@pytest.mark.parametrize(
+    "exc", [TimeoutError("t"), ConnectionError("c"), RuntimeError("SECRET-ERR")]
+)
+def test_a_lookup_that_raises_is_unavailable_and_leaks_nothing(exc: Exception) -> None:
+    session, _, _ = held_session(Raising(exc))
+    result = read_view(session)
+    assert result["status"] == "unavailable" and result["reason"] == "gmail_unavailable"
+    assert "SECRET-ERR" not in json.dumps(result)
+    assert not session._original_cache and not session._original_flights
+    assert DESK.acquire(timeout=1)
+    DESK.release()  # the desk lock was never left held
+    assert session._original_slots.acquire(timeout=1)  # nor the lookup slot
+    session._original_slots.release()
+
+
+def test_the_lookup_gives_up_between_gmail_calls_after_its_deadline() -> None:
+    from translog_quote.adapters.email import gmail as gmail_module
+
+    clock = iter([0.0, 0.0, gmail_module.ORIGINAL_LOOKUP_SECONDS + 1, 999.0, 999.0])
+    transport = FakeTransport(found())
+    source = GmailEmailSource(
+        transport, mailbox_address=MAILBOX, query="in:inbox", monotonic=lambda: next(clock)
+    )
+    original = source.read_original(MID)
+    assert not original.found and original.reason == "gmail_unavailable"
+    assert [c[0] for c in transport.calls] == ["profile", "messages"]  # no fetch once out of time
+
+
+def test_the_token_is_refreshed_once_however_many_threads_ask() -> None:
+    import time
+
+    from translog_quote.adapters.email.gmail import HttpxGmailTransport
+
+    transport = HttpxGmailTransport(token_provider=lambda: None, timeout_seconds=5, max_retries=0)  # type: ignore[arg-type,return-value]
+    refreshes: list[int] = []
+
+    def slow_refresh() -> str:
+        refreshes.append(1)
+        time.sleep(0.1)
+        return "token"
+
+    transport._refresh_access_token = slow_refresh  # type: ignore[method-assign]
+    out, threads = run_threads(8, lambda i: transport._ensure_access_token())
+    for t in threads:
+        t.join(5)
+    assert out == ["token"] * 8 and len(refreshes) == 1
+
+
+def test_a_request_decided_while_gmail_is_read_shows_and_caches_nothing() -> None:
+    gate = Gate()
+    session, _, _ = held_session(gate)
+    out, threads = run_threads(1, lambda i: read_view(session))
+    assert gate.entered.wait(5)
+    session.requests[RID].intent_confirmation = IntentConfirmation(
+        by="sam@example.test", at=datetime.now(UTC), evidence_ids=(MID,)
+    )
+    gate.release.set()
+    for t in threads:
+        t.join(5)
+    assert isinstance(out[0], LiveSequenceError)
+    assert not session._original_cache and SECRET not in repr(out[0])
+
+
+def test_a_request_removed_or_repointed_while_gmail_is_read_shows_nothing() -> None:
+    for change in ("removed", "repointed"):
+        gate = Gate()
+        session, _, _ = held_session(gate)
+        out, threads = run_threads(1, lambda i, s=session: read_view(s))
+        assert gate.entered.wait(5)
+        if change == "removed":
+            del session.requests[RID]
+        else:
+            session.requests[RID].messages = ["<another@x>"]
+            session.requests[RID].enquiry = None
+        gate.release.set()
+        for t in threads:
+            t.join(5)
+        assert isinstance(out[0], LiveSequenceError), change
+        assert not session._original_cache, change
+
+
+def test_authority_withdrawn_before_or_during_the_lookup_shows_nothing() -> None:
+    gate = Gate()
+    session, _, _ = held_session(gate)
+    with pytest.raises(LiveSequenceError):
+        read_view(session, authorize=lambda: False)
+    assert gate.lookups == []  # refused before any Gmail call
+    gate.release.set()
+    answers = iter([True, False])  # allowed at the start, withdrawn by the time Gmail answered
+    with pytest.raises(LiveSequenceError):
+        read_view(session, authorize=lambda: next(answers))
+    assert len(gate.lookups) == 1 and not session._original_cache
+    # A cached message is also behind the check: a caller who lost their right gets nothing.
+    session2, _, _ = held_session(Gate())
+    session2._source.release.set()
+    read_view(session2)
+    with pytest.raises(LiveSequenceError):
+        read_view(session2, authorize=lambda: False)
+
+
+def test_the_handler_reruns_its_own_checks_and_refuses_a_changed_caller() -> None:
+    stub, sent, calls = handler("sam@example.test", slot="g")
+    seen: list[bool] = []
+
+    def original_message(rid: str, *, lock: Any, authorize: Any) -> dict[str, object]:
+        seen.append(authorize())  # before the Gmail call
+        stub._session_slot = lambda: "f"  # the roster changed meanwhile
+        seen.append(authorize())  # after it
+        if not seen[-1]:
+            raise LiveSequenceError("The request changed while its original was being read")
+        return {"status": "found"}
+
+    stub._demo.live = SimpleNamespace(original_message=original_message)
+    read(stub)
+    assert seen == [True, False] and sent[0][1] == 409 and calls == []
+    shared, sent2, _ = handler(None, slot="g")
+    read(shared)
+    assert sent2[0][1] == 403
