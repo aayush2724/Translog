@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -52,6 +53,7 @@ from translog_quote.domain.conversation.employee_response import (
 )
 from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
 from translog_quote.domain.email.facts import NO_FACTS, safe_header_text
+from translog_quote.domain.email.original import OriginalMessage
 from translog_quote.domain.quotation import (
     EDITED_BODY_MAX_CHARS,
     INTERNAL_SUBJECT_PREFIX,
@@ -655,6 +657,10 @@ class LiveSession:
         # Serialises person-driven decisions on ambiguous messages: two reviewers must
         # not apply or record the same message twice.
         self._ambiguous_lock = threading.RLock()
+        # The originals reviewers have opened, newest last. Memory only, bounded: never written to
+        # Redis, the audit log, the store or a metric, and empty after every restart.
+        self._original_cache: OrderedDict[tuple[str, str], dict[str, object]] = OrderedDict()
+        self._original_lock = threading.Lock()
         self._persisted_held: dict[str, HeldReplyRecord] = {}
         self._released: dict[str, HeldReplyRecord] = {}
         self._released_fetched: set[str] = set()
@@ -2350,6 +2356,101 @@ class LiveSession:
         for rid, confirmation in (load() if callable(load) else {}).items():
             if rid in self.requests:
                 self.requests[rid].intent_confirmation = confirmation
+
+    #: How many originals stay in memory. Small on purpose: a reviewer reads a few at a time.
+    ORIGINAL_CACHE_MAX = 24
+
+    _ORIGINAL_WORDS: dict[str, str] = {
+        "no_message_id": "The original cannot be looked up: no usable Message-ID is held.",
+        "not_found": "The original was not found in this mailbox. It may have been moved.",
+        "ambiguous": "More than one message matched, so none is shown rather than guessing.",
+        "unreadable": "The original has no readable text.",
+        "mailbox_mismatch": "The connected Gmail account is not this mailbox, so nothing was read.",
+        "auth": "Gmail refused this mailbox's access, so the original cannot be read.",
+        "gmail_unavailable": "Gmail could not be reached just now. Try again in a moment.",
+        "unsupported": "This mailbox cannot look up the original message.",
+    }
+
+    def original_message(self, request_id: str) -> dict[str, object]:
+        """The customer message a held request is about, for a reviewer to read before deciding.
+
+        Read-only and content-light: it looks the message up by the Message-ID the request already
+        holds, through this mailbox's own Gmail access, and keeps the answer only in a small
+        in-memory cache (a found message; an "unavailable" answer is not cached, so Retry asks
+        again). It changes no request state, writes nothing durable, audits nothing, and never goes
+        through the intake path. Offered only while Confirm / Not an enquiry are open.
+        The caller authorises the person and the mailbox; this checks the request.
+        """
+        request = self.requests.get(request_id)
+        if request is None:
+            raise LiveSequenceError(f"There is no request {request_id}.")
+        if not awaiting_intent_decision(request):
+            raise LiveSequenceError(
+                "The original is shown only for a message awaiting Confirm or Not an enquiry"
+            )
+        message_id = self._original_message_id(request)
+        with self._original_lock:
+            cached = self._original_cache.get((request_id, message_id or ""))
+            if cached is not None:
+                self._original_cache.move_to_end((request_id, message_id or ""))
+                return cached
+        lookup = getattr(self._source, "read_original", None)
+        if message_id is None:
+            result = OriginalMessage.unavailable("no_message_id")
+        elif not callable(lookup):
+            result = OriginalMessage.unavailable("unsupported")
+        else:
+            result = lookup(message_id)
+        view = self._original_view(result)
+        if result.found and message_id is not None:
+            with self._original_lock:
+                self._original_cache[(request_id, message_id)] = view
+                while len(self._original_cache) > self.ORIGINAL_CACHE_MAX:
+                    self._original_cache.popitem(last=False)
+        return view
+
+    @staticmethod
+    def _original_message_id(request: LiveRequest) -> str | None:
+        """The one RFC Message-ID the request is about, or None when it cannot be named."""
+        if request.enquiry is not None:
+            return request.enquiry.message_id
+        ids = {m for m in request.messages if m}
+        return next(iter(ids)) if len(ids) == 1 else None
+
+    def _original_view(self, result: OriginalMessage) -> dict[str, object]:
+        """The JSON a reviewer's page gets: only what the Gmail lookup returned. A copy the desk
+        may still hold in memory from intake is never served in its place."""
+        if not result.found:
+            return {
+                "status": "unavailable",
+                "reason": result.reason,
+                "message": self._ORIGINAL_WORDS.get(
+                    result.reason or "", "The original is unavailable."
+                ),
+                "attachments": [],
+                "gmail_url": None,
+                "gmail_search_url": result.gmail_search_url,
+            }
+        readable = bool(result.body_text.strip())
+        return {
+            "status": "found",
+            "source": "gmail",
+            "from": result.from_address,
+            "subject": result.subject,
+            "received_at": result.received_at.isoformat() if result.received_at else None,
+            "body_text": result.body_text,
+            "body_truncated": result.body_truncated,
+            "attachments": list(result.attachments),
+            "message": None
+            if readable
+            else (
+                "This message carries no readable text"
+                + (": it has attachments, listed below." if result.attachments else ".")
+                + " Open it in Gmail to read it."
+            ),
+            "gmail_url": result.gmail_url,
+            "gmail_search_url": result.gmail_search_url,
+        }
 
     def confirm_enquiry(
         self, request_id: str, *, by: str, expected_revision: str, note: str = ""

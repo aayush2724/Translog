@@ -14,6 +14,9 @@
 "use strict";
 
 const ui = {
+  /* The original customer message behind the open held request. In memory only: never written to
+     browser storage or the URL, fetched once per open request (not on the refresh tick). */
+  original: null,
   snap: null,
   snapKey: null,
   view: "dashboard",
@@ -1461,6 +1464,7 @@ function requestCard(request, archived) {
             : null,
           button("Open request", "primary", () => {
             ui.selected = request.request_id;
+            ui.original = null;
             ui.archived = Boolean(archived);
             ui.view = "detail";
             window.scrollTo(0, 0);
@@ -1568,12 +1572,18 @@ function emailCard(title, email) {
       ["Subject", email.subject],
       ["Received", fmtStamp(email.received_at) || "—"],
     ]),
-    el("pre", { class: "email-body" }, email.body_text)
+    email.body_withheld
+      ? el("p", { class: "muted small" }, "The message text is shown with the decision on this request.")
+      : el("pre", { class: "email-body" }, email.body_text)
   );
 }
 
 function sectionEnquiry(detail) {
-  return emailCard("Client email", detail.enquiry || detail.latest_email);
+  /* A held message's text is read only through the individually authorised "original message" panel
+     next to the decision; the snapshot carries sender, subject and time but no body. */
+  const mail = detail.enquiry || detail.latest_email;
+  if (mail && mail.body_withheld) return null;
+  return emailCard("Client email", mail);
 }
 
 function sectionReply(detail) {
@@ -2192,6 +2202,75 @@ function sectionAmbiguous(detail) {
     ...rows);
 }
 
+/* ---- the original message behind a held request ----
+   Read on demand, once per opened request, through GET /api/live/original: the server lets only an
+   individually signed-in person of the owning mailbox read it, finds it in Gmail by its Message-ID and
+   keeps it in a small in-memory cache. Everything below is inert text (el() appends text nodes). */
+const GMAIL_LINK = /^https:\/\/mail\.google\.com\/mail\/\?authuser=[^#\s]+#(all|search)\/[A-Za-z0-9%_.-]+$/;
+
+async function loadOriginal(requestId) {
+  ui.original = { id: requestId, status: "loading" };
+  let state;
+  try {
+    const response = await fetch(`/api/live/original?request_id=${encodeURIComponent(requestId)}`);
+    const data = await response.json().catch(() => ({}));
+    state = response.ok
+      ? { id: requestId, status: "done", data }
+      : { id: requestId, status: "error", code: response.status, error: data.error || "" };
+  } catch (err) {
+    state = { id: requestId, status: "error", code: 0, error: "" };
+  }
+  if (ui.original && ui.original.id === requestId) {
+    ui.original = state;
+    if (ui.view === "detail" && ui.selected === requestId && !ui.editing) render();
+  }
+}
+
+function originalLinks(data) {
+  const links = [];
+  if (data.gmail_url && GMAIL_LINK.test(data.gmail_url)) links.push(["Open in Gmail", data.gmail_url]);
+  else if (data.gmail_search_url && GMAIL_LINK.test(data.gmail_search_url)) links.push(["Search for it in Gmail", data.gmail_search_url]);
+  if (!links.length) return null;
+  return el("p", { class: "small" },
+    ...links.map(([label, href]) => el("a", { href, target: "_blank", rel: "noopener noreferrer" }, label)));
+}
+
+function originalBlock(detail) {
+  if (!detail.intent_decision_open) return null;
+  const state = ui.original && ui.original.id === detail.request_id ? ui.original : null;
+  const head = el("h3", { class: "original-head" }, "Original customer message");
+  const wrap = (...children) => el("div", { class: "original-message", role: "region", "aria-label": "Original customer message" }, head, ...children);
+  const retry = el("p", { class: "small" },
+    button("Try again", "decline", () => { loadOriginal(detail.request_id); render(); }, false));
+  if (!state || state.status === "loading") return wrap(el("p", { class: "muted small", role: "status" }, "Loading the original message…"));
+  if (state.status === "error") {
+    const denied = state.code === 403;
+    return wrap(
+      el("p", { class: "banner banner-amber" },
+        denied ? "Sign in with your own account to read the original message. The shared password is not enough."
+          : "The original message could not be loaded. Nothing was changed."),
+      denied ? null : retry);
+  }
+  const data = state.data;
+  if (data.status !== "found") {
+    return wrap(
+      el("p", { class: "banner banner-amber" }, data.message || "The original message is unavailable."),
+      el("p", { class: "muted small" }, "Decide only after reading it in the mailbox; the extracted fields alone do not show the whole message."),
+      originalLinks(data),
+      data.reason === "gmail_unavailable" || data.reason === "auth" ? retry : null);
+  }
+  return wrap(
+    kv([["From", data.from], ["Subject", data.subject], ["Received", fmtStamp(data.received_at) || "—"]]),
+    data.message ? el("p", { class: "muted small" }, data.message) : null,
+    data.body_text ? el("pre", { class: "email-body" }, data.body_text) : null,
+    data.body_truncated ? el("p", { class: "muted small" }, "The message is longer than this view; the rest is in Gmail.") : null,
+    data.attachments && data.attachments.length
+      ? el("div", null, el("p", { class: "muted small" }, "Attachments (names only; they were not opened):"),
+          el("ul", { class: "issue-list" }, ...data.attachments.map((name) => el("li", null, name))))
+      : null,
+    originalLinks(data));
+}
+
 function sectionManualReview(detail) {
   /* Why a person has to take over, in the model's own words. Rendered only
      for a request that was actually escalated; an empty card would imply a
@@ -2233,6 +2312,9 @@ function sectionManualReview(detail) {
     body.push(el("p", { class: "muted small" },
       `Confirmed as a genuine enquiry by ${c.by} at ${fmtStamp(c.at)}. It is counted as received and still open.`));
   }
+  /* The message itself, directly above the decision: the extracted fields alone are not enough to
+     judge whether it is a genuine request. */
+  if (detail.intent_decision_open) body.push(originalBlock(detail));
   /* Offered only where the server says a decision is still open: never on a reopened
      conversation (never a new enquiry) or after a confirmation or review. */
   if (detail.intent_decision_open && !detail.counted && !detail.reconciliation) {
@@ -2935,6 +3017,11 @@ function renderDetail() {
   );
   document.getElementById("timeline").hidden = false;
   renderTimeline(detail.timeline);
+  /* Once per opened request, never on the refresh tick: an eligible held message is looked up when a
+     reviewer opens it. Opening another request, or going back, drops what was read. */
+  if (detail.intent_decision_open && !detail.historical && (!ui.original || ui.original.id !== detail.request_id)) {
+    loadOriginal(detail.request_id);
+  }
 
   const sections = [
     detail.historical ? el("div", { class: "banner banner-amber", role: "status" },
@@ -2986,6 +3073,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-back").addEventListener("click", () => {
     ui.view = "dashboard";
     ui.selected = null;
+    ui.original = null;
     ui.archived = false;
     refresh(true);
   });

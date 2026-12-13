@@ -477,6 +477,14 @@ class MultiAccountSession:
             request_id, expected_revision=expected_revision, decision=decision
         )
 
+    def original_message(self, request_id: str) -> dict[str, object]:
+        owner = self._owner(request_id)
+        read = getattr(owner, "original_message", None)
+        if not callable(read):
+            raise LiveSequenceError("This mailbox is read-only; the original is not available.")
+        result: dict[str, object] = read(request_id)
+        return result
+
     def confirm_enquiry(
         self, request_id: str, *, by: str, expected_revision: str, note: str = ""
     ) -> None:
