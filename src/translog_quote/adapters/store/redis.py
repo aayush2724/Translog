@@ -34,7 +34,11 @@ from typing import TYPE_CHECKING, Any
 
 from translog_quote.domain.clarification.pending import DraftSnapshot
 from translog_quote.domain.conversation import Thread
-from translog_quote.domain.conversation.reconciliation import Reconciliation, review_revision
+from translog_quote.domain.conversation.reconciliation import (
+    IntentConfirmation,
+    Reconciliation,
+    review_revision,
+)
 from translog_quote.domain.workflow import QuotationRequest
 from translog_quote.errors import IllegalTransition
 from translog_quote.observability import get_logger
@@ -73,6 +77,7 @@ class RedisStore:
         self._delivery_key = f"{STORE_NAMESPACE}:{account}:delivery-intents"
         self._drafts_key = f"{STORE_NAMESPACE}:{account}:clarification-drafts"
         self._claims_key = f"{STORE_NAMESPACE}:{account}:clarification-claims"
+        self._intent_key = f"{STORE_NAMESPACE}:{account}:intent-confirmations"
         self._requests_key = f"{STORE_NAMESPACE}:{account}:requests"
         self._threads_key = f"{STORE_NAMESPACE}:{account}:threads"
         # ci:* (plan §13.2). Never read at construction: with the engine's mode
@@ -174,6 +179,57 @@ class RedisStore:
             )
         }
 
+    def all_intent_confirmations(self) -> dict[str, IntentConfirmation]:
+        return {
+            _text(k): IntentConfirmation.model_validate_json(_text(v))
+            for k, v in self._client.hgetall(self._intent_key).items()
+        }
+
+    def confirm_intent(
+        self, request_id: str, expected: str, confirmation: IntentConfirmation
+    ) -> None:
+        """Record, once, that a held request is a genuine enquiry.
+
+        Writes only the ledger: the request, thread, review and audit keys are untouched, so older
+        releases read exactly what they did before."""
+        from redis.exceptions import WatchError
+
+        from translog_quote.domain.workflow import RequestState
+
+        pipe = self._client.pipeline()
+        try:
+            reviews = self._requests_key + ":reviews"
+            pipe.watch(
+                self._requests_key, self._threads_key, self._drafts_key, self._claims_key, reviews
+            )
+            raw = pipe.hget(self._requests_key, request_id)
+            current = {
+                "request": json.loads(_text(raw)) if raw else None,
+                "thread": None,
+                "draft": None,
+            }
+            thread_raw = pipe.hget(self._threads_key, request_id)
+            draft_raw = pipe.hget(self._drafts_key, request_id)
+            current["thread"] = json.loads(_text(thread_raw)) if thread_raw else None
+            current["draft"] = json.loads(_text(draft_raw)) if draft_raw else None
+            if review_revision(current) != expected or pipe.hget(self._claims_key, request_id):
+                raise IllegalTransition("The request changed or delivery is claimed")
+            if current["request"] is None or QuotationRequest.model_validate(
+                current["request"]
+            ).state not in {RequestState.NEEDS_INFO, RequestState.MANUAL_REVIEW}:
+                raise IllegalTransition("Only a held, unpriced request can be confirmed")
+            if pipe.hget(reviews, request_id):
+                raise IllegalTransition("This request already has a review decision")
+            pipe.multi()
+            # HSETNX: a second confirmation, even a concurrent one, writes nothing.
+            pipe.hsetnx(self._intent_key, request_id, confirmation.model_dump_json())
+            if not pipe.execute()[0]:
+                raise IllegalTransition("This request is already confirmed")
+        except WatchError as exc:
+            raise IllegalTransition("Concurrent state change; review the request again") from exc
+        finally:
+            pipe.reset()
+
     def reconcile_request(
         self, request_id: str, expected: str, decision: Reconciliation, event: str
     ) -> tuple[QuotationRequest, Thread | None]:
@@ -220,6 +276,7 @@ class RedisStore:
             self._requests_key + ":reviews",
             self._requests_key + ":review-history",
             self._audit_key,
+            self._intent_key,
         ]
         try:
             pipe.watch(*keys)
@@ -239,6 +296,9 @@ class RedisStore:
                 raise IllegalTransition("The reviewed record changed or delivery is claimed")
             if pipe.hget(keys[4], request_id) or pipe.hget(keys[5], request_id):
                 raise IllegalTransition("This request already has a review decision")
+            # One decision per message: a confirmed enquiry is never reviewed out of the totals.
+            if decision.kind in {"non_quotation", "followup"} and pipe.hget(keys[7], request_id):
+                raise IllegalTransition("A confirmed enquiry cannot be reviewed as not counted")
             pipe.multi()
             pipe.hset(
                 self._requests_key + ":review-history",
