@@ -48,6 +48,12 @@ const ui = {
   /* Below the two-column width the desk shows one list at a time, chosen by
      tabs; and on a phone the filter panel folds behind a Filters button. */
   deskTab: "pending",
+  /* The page each on-desk list is showing, five cards at a time like Completed.
+     A view setting only: it reads the snapshot and changes nothing. `listKey`
+     is what the lists were filtered by, so a new filter starts again at page 1. */
+  listPage: { pending: 1, uncertain: 1 },
+  listKey: null,
+  listScroll: null,
   filtersOpen: false,
   expandedFamilies: {},
   busy: false,
@@ -644,12 +650,18 @@ function renderDashboard() {
      newest received first, within each group. An empty desk shows the empty
      state inside the band, so the skeleton of the page never changes. */
   const attention = pendingShown.filter((r) => pendingGroup(r) === "you").length;
+  const listKey = JSON.stringify([ui.filter, ui.mailboxPending, ui.archive.query]);
+  if (ui.listKey !== null && listKey !== ui.listKey) ui.listPage = { pending: 1, uncertain: 1 };
+  ui.listKey = listKey;
+  const pendingOrdered = byPendingGroup(pendingShown);
+  const pendingPage = pageOf("pending", pendingOrdered);
   let body;
   if (!pendingRows.length) body = [emptyState()];
   else if (!pendingShown.length) {
     body = [el("p", { class: "muted small" },
       "No pending request matches the filters. Completed ones that do are listed below.")];
-  } else body = pendingGroups(pendingShown);
+  } else body = [...pendingGroups(pendingPage.rows, pendingShown), listPager("pending", "Pending pages", pendingPage)];
+  const uncertainPage = pageOf("uncertain", uncertainShown);
   const pendingSection = el("section", { class: "active-band", "aria-label": "Pending requests" },
     el("div", { class: "active-head" },
       el("h2", { class: "group-head" }, "Pending"),
@@ -657,6 +669,17 @@ function renderDashboard() {
         filtering && pendingRows.length ? `${pendingCount} of ${pendingTotal}` : String(pendingTotal)),
       attention
         ? el("span", { class: "active-attention" }, `${attention} waiting on you`)
+        : null,
+      /* On a wide screen every list is on the page at once, Needs confirmation
+         under Pending: one click takes a person there. */
+      uncertainShown.length
+        ? el("a", { class: "uncertain-jump", href: "#list-panel-uncertain",
+          onClick: (event) => {
+            if (event && event.preventDefault) event.preventDefault();
+            ui.deskTab = "uncertain";
+            ui.listScroll = "uncertain";
+            render();
+          } }, `${uncertainShown.length} need${uncertainShown.length === 1 ? "s" : ""} confirmation`)
         : null),
     copies
       ? el("p", { class: "muted small pending-copies" },
@@ -673,7 +696,8 @@ function renderDashboard() {
         "Correspondence a person must confirm before it counts as an enquiry, such as "
         + "an attachment-only message, a reply whose original is missing, or a reopened "
         + "conversation. Not included in the totals above."),
-      el("div", { class: "request-list" }, ...uncertainShown.map((r) => requestCard(r))))
+      el("div", { class: "request-list" }, ...uncertainPage.rows.map((r) => requestCard(r))),
+      listPager("uncertain", "Needs confirmation pages", uncertainPage))
     : null;
 
   const tabs = [
@@ -697,6 +721,11 @@ function renderDashboard() {
     el("div", { class: "work-column" }, pendingSection, uncertainSection),
     archive,
   ].filter(Boolean));
+  if (ui.listScroll) {
+    const target = ui.listScroll === "pending" ? pendingSection : uncertainSection;
+    ui.listScroll = null;
+    if (target && target.scrollIntoView) target.scrollIntoView({ block: "start" });
+  }
   if (ui.focusTab) {
     const focused = document.getElementById(`list-tab-${ui.focusTab}`);
     ui.focusTab = null;
@@ -927,13 +956,61 @@ function pendingGroup(row) {
   return "desk";
 }
 
-function pendingGroups(rows) {
+function groupRows(rows) {
   const by = { you: [], client: [], desk: [] };
   rows.forEach((row) => by[pendingGroup(row)].push(row));
+  return by;
+}
+
+/* The list in the order it is read: group by group, the server's order inside
+   each. A page is a slice of this, so paging never reorders anything. */
+function byPendingGroup(rows) {
+  const by = groupRows(rows);
+  return PENDING_GROUPS.flatMap(([key]) => by[key]);
+}
+
+/* `rows` are this page's cards; `all` the whole list, whose sizes the group
+   headings keep, so a heading reads the same on every page. */
+function pendingGroups(rows, all) {
+  const by = groupRows(rows);
+  const total = groupRows(all || rows);
   return PENDING_GROUPS.map(([key, label]) =>
-    el("section", { class: `pending-group pending-${key}${by[key].length ? "" : " pending-empty"}`, "aria-label": label },
-      el("h3", { class: "pending-sub-head" }, label, el("span", { class: "outcome-count" }, String(by[key].length))),
+    el("section", { class: `pending-group pending-${key}${total[key].length ? "" : " pending-empty"}`, "aria-label": label },
+      el("h3", { class: "pending-sub-head" }, label, el("span", { class: "outcome-count" }, String(total[key].length))),
       by[key].length ? el("div", { class: "request-list" }, ...by[key].map((r) => requestCard(r))) : null));
+}
+
+/* One page of an on-desk list, the page clamped when the list has shrunk (a
+   decision took a card away, or a filter narrowed it). */
+const LIST_PAGE_SIZE = 5;
+
+function pageOf(key, rows) {
+  const pages = Math.max(1, Math.ceil(rows.length / LIST_PAGE_SIZE));
+  const page = Math.min(Math.max(1, ui.listPage[key] || 1), pages);
+  ui.listPage[key] = page;
+  return { rows: rows.slice((page - 1) * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE), page, pages, total: rows.length };
+}
+
+function listPager(key, label, p) {
+  if (p.total <= LIST_PAGE_SIZE) return null;
+  const go = (page) => {
+    ui.listPage[key] = page;
+    ui.listScroll = key;
+    render();
+  };
+  return pagerNav(label, p.page, p.total, LIST_PAGE_SIZE,
+    () => go(p.page - 1), () => go(p.page + 1));
+}
+
+/* The pager Completed and the on-desk lists share. */
+function pagerNav(label, page, total, size, previous, next) {
+  const pages = Math.max(1, Math.ceil(total / size));
+  const first = (page - 1) * size + 1;
+  const last = Math.min(total, page * size);
+  return el("nav", { class: "pager", "aria-label": label },
+    button("Previous", "secondary", previous, page <= 1),
+    el("span", { class: "pager-status muted small" }, `${first}–${last} of ${total} · Page ${page} of ${pages}`),
+    button("Next", "secondary", next, page >= pages));
 }
 
 /* ------------------------------------------------------------ past requests */
@@ -1044,13 +1121,8 @@ function outcomeSummary() {
 
 function pager() {
   const a = ui.archive;
-  const pages = Math.max(1, Math.ceil(a.total / ARCHIVE_PAGE_SIZE));
-  const first = (a.page - 1) * ARCHIVE_PAGE_SIZE + 1;
-  const last = Math.min(a.total, a.page * ARCHIVE_PAGE_SIZE);
-  return el("nav", { class: "pager", "aria-label": "Completed pages" },
-    button("Previous", "secondary", () => loadArchive(a.page - 1), a.page <= 1),
-    el("span", { class: "pager-status muted small" }, `${first}–${last} of ${a.total} · Page ${a.page} of ${pages}`),
-    button("Next", "secondary", () => loadArchive(a.page + 1), a.page >= pages));
+  return pagerNav("Completed pages", a.page, a.total, ARCHIVE_PAGE_SIZE,
+    () => loadArchive(a.page - 1), () => loadArchive(a.page + 1));
 }
 
 function archiveResults() {
@@ -2021,8 +2093,10 @@ function rejectPanel(detail) {
       })));
 }
 
+/* A message held for its intent decision is settled only by Confirm as enquiry
+   or Not an enquiry, never by the generic resolve; the server refuses it too. */
 function canMarkResolved(request) {
-  return !request.awaiting_decision && request.status && [
+  return !request.awaiting_decision && !request.intent_decision_open && request.status && [
     "received", "extracted", "needs_info", "clarification_sent", "validated",
     "rate_selected", "quotation_sent", "no_eligible_rate", "manual_review",
   ].includes(request.status.state);
@@ -2201,13 +2275,16 @@ function sectionManualReview(detail) {
       placeholder: "Resolution note (optional)", "aria-label": "Resolution note (optional)",
       onFocus: () => { ui.editing = true; }, onBlur: () => { ui.editing = false; },
     });
-    const resolve = button("Mark as resolved", "secondary",
-      () => post("manual-review/resolve", { by: ui.approver, note: note.value || "" },
-        "Marking as resolved…"),
-      !canDecide());
+    const resolvable = canMarkResolved(detail);
+    const resolve = resolvable
+      ? button("Mark as resolved", "secondary",
+        () => post("manual-review/resolve", { by: ui.approver, note: note.value || "" },
+          "Marking as resolved…"),
+        !canDecide())
+      : null;
     /* One shared name field gates both the send and the resolve. */
     body.push(
-      el("div", { class: "decision-actions" }, approverField(sendEmail, resolve)),
+      el("div", { class: "decision-actions" }, approverField(...[sendEmail, resolve].filter(Boolean))),
       el("div", { class: "manual-email" },
         el("h3", null, "Reply to the client"),
         el("p", { class: "muted small" },
@@ -2224,11 +2301,15 @@ function sectionManualReview(detail) {
         el("div", { class: "decision-actions" }, sendEmail),
         el("p", { class: "action-note" },
           "A name is required. A failed send keeps your draft; a repeat of the last send is blocked.")),
-      el("div", { class: "manual-resolve" },
-        el("h3", null, "Finish the case"),
-        el("div", { class: "decision-actions" }, note, resolve),
-        el("p", { class: "action-note" },
-          "Moves the request to History. Nothing is sent to the client. A name is required.")),
+      resolvable
+        ? el("div", { class: "manual-resolve" },
+          el("h3", null, "Finish the case"),
+          el("div", { class: "decision-actions" }, note, resolve),
+          el("p", { class: "action-note" },
+            "Moves the request to History. Nothing is sent to the client. A name is required."))
+        : el("p", { class: "action-note manual-resolve-held" },
+          "This message is settled only by Confirm as enquiry or Not an enquiry above. "
+          + "Once it is confirmed it can be marked resolved like any other request."),
     );
   }
   return card(

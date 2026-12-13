@@ -481,6 +481,11 @@ class LiveRequest:
 _UNCOUNTING_REVIEWS = frozenset({"non_quotation", "followup"})
 
 
+_INTENT_DECISION_ONLY = (
+    "Use Confirm as enquiry or Not an enquiry to decide a message held for intent review"
+)
+
+
 def awaiting_intent_decision(request: LiveRequest) -> bool:
     """Held for intent review, unpriced, and neither confirmed nor reviewed yet.
 
@@ -2445,15 +2450,12 @@ class LiveSession:
     def reconcile_request(
         self, request_id: str, *, expected_revision: str, decision: Reconciliation
     ) -> None:
-        """A backlog review. "Not an enquiry" on a message awaiting its intent decision is
-        :meth:`reject_enquiry`'s alone, so it is always taken by a signed-in individual."""
+        """A backlog review. A message awaiting its intent decision takes no backlog review
+        of any kind: it is settled only by :meth:`confirm_enquiry` or :meth:`reject_enquiry`,
+        each by a signed-in individual."""
         request = self.requests.get(request_id)
-        if (
-            request is not None
-            and decision.kind == "non_quotation"
-            and awaiting_intent_decision(request)
-        ):
-            raise LiveSequenceError("Use Not an enquiry to decide a message held for intent review")
+        if request is not None and awaiting_intent_decision(request):
+            raise LiveSequenceError(_INTENT_DECISION_ONLY)
         self._reconcile(request_id, expected_revision=expected_revision, decision=decision)
 
     def _reconcile(
@@ -2614,7 +2616,14 @@ class LiveSession:
         return self.requests[successor]
 
     def resolve_manual_review(self, request_id: str, *, by: str, note: str = "") -> LiveRequest:
-        """An operator marked an eligible request complete."""
+        """An operator marked an eligible request complete.
+
+        Never a message awaiting its intent decision: that is settled only by
+        :meth:`confirm_enquiry` or :meth:`reject_enquiry`, each by a signed-in individual.
+        Once confirmed, it resolves like any other request."""
+        request = self.requests.get(request_id)
+        if request is not None and awaiting_intent_decision(request):
+            raise LiveSequenceError(_INTENT_DECISION_ONLY)
         return self._resolve(request_id, by=by, note=note)
 
     def _resolve(

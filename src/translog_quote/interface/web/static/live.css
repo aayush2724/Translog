@@ -978,6 +978,20 @@ h1 { font-size: 1.3rem; font-weight: 600; }
   font-size: 0.82rem;
   font-weight: 600;
 }
+/* The way to Needs confirmation from the Pending heading. */
+.uncertain-jump {
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  background: var(--wc-accent-soft);
+  color: var(--wc-accent-deep);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+.uncertain-jump:hover { text-decoration: underline; }
+.uncertain-jump:focus-visible { outline: 2px solid var(--wc-accent); outline-offset: 1px; }
+.uncertain-band { scroll-margin-top: 1rem; }
+.active-band { scroll-margin-top: 1rem; }
 
 /* --- Past requests ------------------------------------------------------- */
 

@@ -2910,6 +2910,181 @@ checkAsync("history-only viewing blocks operational fetches after maintenance en
   eq(calls, 0, "no operational request");
 });
 
+/* --- a held message is settled only by Confirm or Not an enquiry --------- */
+
+const resolveIn = (node) => node.findAll(isButton).filter((b) => /Mark as resolved/.test(b.textContent));
+
+check("held for its intent decision: no Mark as resolved, only Confirm and Not an enquiry", () => {
+  const t = load();
+  const section = t.sectionManualReview(held());
+  eq(resolveIn(section).length, 0, "the generic resolve is not offered");
+  eq(Boolean(confirmButton(section)) && Boolean(rejectButton(section)), true, "the two decisions are");
+  eq(/settled only by Confirm as enquiry or Not an enquiry/.test(section.textContent), true, "and the desk says why");
+  eq(section.findAll(isButton).some((b) => /Send email to client/.test(b.textContent)), true,
+    "writing to the client stays available");
+});
+
+check("Mark as resolved stays on ordinary manual reviews and returns once a message is confirmed", () => {
+  const t = load();
+  eq(resolveIn(t.sectionManualReview(manualReviewDetail())).length, 1, "an ordinary manual review keeps it");
+  const confirmed = held({ intent_decision_open: false, counted: true,
+    intent_confirmation: { by: "sam@example.test", at: "2026-12-13T10:00:00Z" } });
+  eq(resolveIn(t.sectionManualReview(confirmed)).length, 1, "a confirmed enquiry resolves like any other");
+  eq(resolveIn(t.sectionManualReview(held({ intent_decision_open: false }))).length, 1,
+    "a reopened conversation (no decision open) keeps it as before");
+});
+
+check("cards: Needs confirmation offers no Mark as resolved; Pending cards keep it", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([
+    request({ request_id: "g:R-1", counted: true, uncertain: false, status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } }),
+    request({ request_id: "g:H-1", is_enquiry: false, intent_review_required: true, counted: false, uncertain: true,
+      intent_decision_open: true, status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } }),
+  ], { active: true, following: 2 });
+  t.ui.snap.counts = totals({ received: 1, pending: 1, quoted: 0, closed: 0 });
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  eq(resolveIn(holder.find((n) => n.className === "active-band uncertain-band")).length, 0, "not on the held card");
+  eq(resolveIn(holder.find((n) => n.className === "active-band")).length, 1, "still on the pending card");
+});
+
+/* --- Pending and Needs confirmation, five cards a page ------------------- */
+
+/* A G-sized desk: hundreds pending (some waiting on the client), and held
+   messages a person must confirm. Synthetic rows only. */
+function bigDesk(pending, held) {
+  const rows = [];
+  for (let i = 1; i <= pending; i += 1) {
+    rows.push(request({ request_id: `g:R-${i}`, account: "g", counted: true, uncertain: false, duplicate_of: null,
+      status: i % 3 === 0 ? { label: "WAITING", tone: "amber", state: "clarification_sent" } : { label: "NEW", tone: "blue" } }));
+  }
+  for (let i = 1; i <= held; i += 1) {
+    rows.push(request({ request_id: `g:H-${i}`, account: "g", is_enquiry: false, intent_review_required: true,
+      counted: false, uncertain: true, intent_decision_open: true, duplicate_of: null,
+      status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } }));
+  }
+  const snap = snapshotWith(rows, { active: true, following: rows.length });
+  snap.counts = totals({ received: pending, pending, quoted: 0, closed: 0 });
+  return snap;
+}
+const pendingBand = (holder) => holder.find((n) => n.className === "active-band");
+const heldBand = (holder) => holder.find((n) => n.className === "active-band uncertain-band");
+const ids = (section, prefix) => [...new Set((section.textContent.match(new RegExp(`${prefix}-\\d+(?!\\d)`, "g")) || []))];
+const pagerIn = (section) => section.find((n) => n.tagName === "nav" && n.className === "pager");
+const pagerButton = (section, label) => pagerIn(section).findAll(isButton).find((b) => b.textContent === label);
+
+check("Pending shows five cards a page with a pager; the counts, groups and order are unchanged", () => {
+  const t = load();
+  const scrolled = [];
+  Node.prototype.scrollIntoView = function () { scrolled.push(this.attrs["aria-label"]); };
+  try {
+    t.ui.snap = bigDesk(322, 0);
+    t.renderDashboard();
+    let holder = t.holderFor("dashboard-list");
+    eq(activeCount(holder), "322", "the Pending count is the whole list, not the page");
+    let band = pendingBand(holder);
+    eq(ids(band, "g:R").length, 5, "five cards on a page");
+    eq(/1–5 of 322 · Page 1 of 65/.test(pagerIn(band).textContent), true, "the pager states the page and total pages");
+    eq(pagerButton(band, "Previous").disabled, true, "no Previous on the first page");
+    const heads = band.findAll((n) => n.className === "pending-sub-head").map((n) => n.textContent);
+    eq(heads.join("|"), "Waiting on you0|Waiting on the client107|Desk working215",
+      "every group keeps its full size in its heading");
+
+    const seen = [];
+    for (let page = 1; page <= 65; page += 1) {
+      band = pendingBand(t.holderFor("dashboard-list"));
+      seen.push(...ids(band, "g:R"));
+      if (page < 65) pagerButton(band, "Next").fire("click");
+    }
+    band = pendingBand(t.holderFor("dashboard-list"));
+    eq(/321–322 of 322 · Page 65 of 65/.test(pagerIn(band).textContent), true, "the last page is short");
+    eq(pagerButton(band, "Next").disabled, true, "no Next on the last page");
+    eq(seen.length, 322, "paging shows every pending request exactly once");
+    eq(new Set(seen).size, 322, "with no repeats");
+    const client = seen.slice(0, 107);
+    eq(client.every((id) => Number(id.split("-")[1]) % 3 === 0), true, "group by group, as before");
+    eq(client.map((id) => Number(id.split("-")[1])).join(","),
+      Array.from({ length: 107 }, (_, i) => (i + 1) * 3).join(","), "the server's order inside a group");
+    eq(scrolled.length, 64, "each page change brings Pending back to the top");
+    eq(scrolled.every((x) => x === "Pending requests"), true, "and it is Pending that is scrolled to");
+    pagerButton(band, "Previous").fire("click");
+    eq(/Page 64 of 65/.test(pagerIn(pendingBand(t.holderFor("dashboard-list"))).textContent), true, "Previous goes back");
+    eq(activeCount(t.holderFor("dashboard-list")), "322", "counts never move with the page");
+  } finally {
+    delete Node.prototype.scrollIntoView;
+  }
+});
+
+check("a short Pending list has no pager, and a new filter starts again at page 1", () => {
+  const t = load();
+  t.ui.snap = bigDesk(4, 0);
+  t.renderDashboard();
+  eq(pagerIn(pendingBand(t.holderFor("dashboard-list"))), null, "four cards: no pager");
+  t.ui.snap = bigDesk(40, 0);
+  t.ui.listPage.pending = 6;
+  t.renderDashboard();
+  eq(/Page 6 of 8/.test(pagerIn(pendingBand(t.holderFor("dashboard-list"))).textContent), true, "page 6 kept across a refresh");
+  t.ui.snap = bigDesk(12, 0);
+  t.renderDashboard();
+  eq(/Page 3 of 3/.test(pagerIn(pendingBand(t.holderFor("dashboard-list"))).textContent), true,
+    "a shorter list steps back to its last page");
+  t.ui.filter.direction = "export";
+  t.renderDashboard();
+  eq(t.ui.listPage.pending, 1, "a filter change starts at page 1");
+});
+
+check("Needs confirmation is one click from the top of Pending, and pages five at a time", () => {
+  const t = load();
+  const scrolled = [];
+  Node.prototype.scrollIntoView = function () { scrolled.push(this.attrs["aria-label"]); };
+  try {
+    t.ui.snap = bigDesk(322, 132);
+    t.renderDashboard();
+    let holder = t.holderFor("dashboard-list");
+    eq(activeCount(holder), "322", "held messages are not counted in Pending");
+    const jump = pendingBand(holder).find((n) => n.className === "uncertain-jump");
+    eq(Boolean(jump) && jump.textContent, "132 need confirmation", "the Pending heading says how many need confirmation");
+    eq(jump.attrs.href, "#list-panel-uncertain", "and links to that list");
+    const column = holder.find((n) => n.className === "work-column");
+    eq(column.children[1] === heldBand(holder), true, "Needs confirmation follows Pending's one page of five");
+    eq(ids(heldBand(holder), "g:H").length, 5, "five held messages a page");
+    eq(/1–5 of 132 · Page 1 of 27/.test(pagerIn(heldBand(holder)).textContent), true, "with its own pager");
+    jump.fire("click", { preventDefault() {} });
+    eq(t.ui.deskTab, "uncertain", "on one column the click opens the Needs confirmation tab");
+    eq(scrolled.pop(), "Needs confirmation", "and on any screen scrolls to it");
+    pagerButton(heldBand(t.holderFor("dashboard-list")), "Next").fire("click");
+    holder = t.holderFor("dashboard-list");
+    eq(ids(heldBand(holder), "g:H").join(","), "g:H-6,g:H-7,g:H-8,g:H-9,g:H-10", "the next five held messages");
+    eq(scrolled.pop(), "Needs confirmation", "back to the top of Needs confirmation");
+    eq(ids(pendingBand(holder), "g:R").length, 5, "Pending keeps its own page");
+    eq(t.ui.listPage.pending, 1, "unchanged by the other list");
+  } finally {
+    delete Node.prototype.scrollIntoView;
+  }
+});
+
+check("no jump link and no Needs confirmation band when nothing is held", () => {
+  const t = load();
+  t.ui.snap = bigDesk(30, 0);
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  eq(pendingBand(holder).find((n) => n.className === "uncertain-jump"), null, "no link to an empty list");
+  eq(heldBand(holder) || null, null, "no empty band");
+});
+
+check("a held message opened from a later page still offers Confirm and Not an enquiry", () => {
+  const t = load();
+  t.ui.snap = bigDesk(20, 12);
+  t.ui.listPage.uncertain = 3;
+  t.renderDashboard();
+  const band = heldBand(t.holderFor("dashboard-list"));
+  eq(ids(band, "g:H").join(","), "g:H-11,g:H-12", "the last page");
+  eq(band.findAll(isButton).filter((b) => b.textContent === "Open request").length, 2, "each card opens its request");
+  const section = t.sectionManualReview(held({ request_id: "g:H-12" }));
+  eq(Boolean(confirmButton(section)), true, "Confirm as enquiry is offered");
+  eq(Boolean(rejectButton(section)), true, "Not an enquiry is offered");
+});
+
 (async () => {
   for (const [name, fn] of asyncChecks) {
     try {
