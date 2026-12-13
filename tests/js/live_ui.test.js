@@ -132,7 +132,7 @@ function load(fetchStub, options) {
     " renderDashboard, renderTimeline, render, post, sectionRates, refresh, document," +
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview, sectionAmbiguous," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
-    " automationPanel, renderLiveIndicator, loadArchive, requestCard," +
+    " automationPanel, renderLiveIndicator, loadArchive, requestCard, sectionEnquiry, originalBlock, loadOriginal," +
     " syncApprover: () => syncApprover && syncApprover()," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
@@ -1564,6 +1564,142 @@ const held = (extra) => manualReviewDetail(Object.assign({
   intent_review_required: true, intent_decision_open: true, counted: false, review_revision: "rev-1",
 }, extra || {}));
 const confirmButton = (section) => section.find((n) => isButton(n) && /Confirm as enquiry/.test(n.textContent));
+
+/* ---- the original customer message above the decision ---- */
+
+const FOUND_ORIGINAL = {
+  status: "found", source: "gmail", from: "client@example.com", subject: "Quote please",
+  received_at: "2026-12-01T09:30:00+00:00", body_text: "Hello,\n500 kg to JFK\n\nThanks",
+  body_truncated: false, attachments: [], message: null,
+  gmail_url: "https://mail.google.com/mail/?authuser=desk@example.com#all/18f0a1b2c3d4e5f6",
+  gmail_search_url: "https://mail.google.com/mail/?authuser=desk@example.com#search/rfc822msgid%3Ax",
+};
+function originalFetch(answer, calls) {
+  return (url) => {
+    calls.push(url);
+    return Promise.resolve({
+      ok: answer.ok !== false, status: answer.status || 200, json: () => Promise.resolve(answer.body),
+    });
+  };
+}
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+const withOriginal = (t, state) => { t.ui.original = Object.assign({ id: "R-1" }, state); };
+const heldFor = (extra) => held(Object.assign({ request_id: "R-1" }, extra || {}));
+
+checkAsync("original message: an eligible held request is looked up once on opening, not on the refresh tick", async () => {
+  const calls = [];
+  const t = load(originalFetch({ body: FOUND_ORIGINAL }, calls));
+  const detail = heldFor({ status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" }, headline: "h", timeline: [],
+    shipment: [], validation: { is_valid: true, issues: [] }, cargo_warnings: [], merged: [], carried: [], late_messages: [] });
+  t.ui.view = "detail"; t.ui.selected = "R-1";
+  t.ui.snap = Object.assign(snapshotWith([], {}), { selected: detail });
+  t.renderDetail();
+  eq(calls.length, 1, "one lookup when the request is opened");
+  eq(calls[0], "/api/live/original?request_id=R-1", "for that request only, id in the query, nothing else");
+  await settle();
+  t.renderDetail(); t.renderDetail();
+  eq(calls.length, 1, "refreshes re-render from memory and never fetch again");
+  t.ui.snap = Object.assign(snapshotWith([], {}), { selected: Object.assign({}, detail, { request_id: "R-2" }) });
+  t.ui.selected = "R-2";
+  t.renderDetail();
+  eq(calls.length, 2, "another request is another lookup");
+});
+
+check("original message: nothing is fetched or shown for a request that is not awaiting the decision", () => {
+  const calls = [];
+  const t = load(originalFetch({ body: FOUND_ORIGINAL }, calls));
+  const detail = manualReviewDetail({ request_id: "R-1", headline: "h", timeline: [], intent_decision_open: false,
+    shipment: [], validation: { is_valid: true, issues: [] }, cargo_warnings: [], merged: [], carried: [], late_messages: [],
+    status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } });
+  t.ui.view = "detail"; t.ui.selected = "R-1";
+  t.ui.snap = Object.assign(snapshotWith([], {}), { selected: detail });
+  t.renderDetail();
+  eq(calls.length, 0, "no lookup");
+  eq(/Original customer message/.test(t.sectionManualReview(detail).textContent), false, "no panel");
+});
+
+check("original message: sender, subject, time and text sit above Confirm and Not an enquiry, line breaks kept", () => {
+  const t = load();
+  withOriginal(t, { status: "done", data: FOUND_ORIGINAL });
+  const section = t.sectionManualReview(heldFor());
+  const text = section.textContent;
+  eq(text.indexOf("Original customer message") > -1, true, "the panel");
+  eq(text.indexOf("Original customer message") < text.indexOf("Confirm as enquiry"), true, "above the actions");
+  eq(/client@example\.com/.test(text) && /Quote please/.test(text), true, "sender and subject");
+  eq(/2026/.test(text), true, "the time");
+  const body = section.find((n) => n.tagName === "pre" && n.className === "email-body");
+  eq(body.textContent, "Hello,\n500 kg to JFK\n\nThanks", "text kept verbatim in a pre, so the line breaks survive");
+  const link = section.find((n) => n.tagName === "a");
+  eq(link.textContent, "Open in Gmail", "the verified message link");
+  eq(link.attrs.rel, "noopener noreferrer", "opens without a window.opener or referrer");
+});
+
+check("original message: customer HTML and script text is rendered as inert text", () => {
+  const t = load();
+  const evil = "<script>alert(1)</script><img src=x onerror=alert(2)><a href='javascript:alert(3)'>x</a>";
+  withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, {
+    body_text: evil, subject: "<b onclick=x()>Subject</b>", from: "<i>a@b.c</i>",
+    attachments: ["<img src=x onerror=1>.pdf"] }) });
+  const section = t.sectionManualReview(heldFor());
+  eq(section.find((n) => n.tagName === "script") , null, "no script element");
+  eq(section.find((n) => n.tagName === "img"), null, "no image element");
+  eq(section.find((n) => n.tagName === "b" || n.tagName === "i"), null, "no markup from header text");
+  eq(section.findAll((n) => n.tagName === "a").every((a) => /^https:\/\/mail\.google\.com\//.test(a.attrs.href)), true,
+    "the only links are Gmail's, none from the message");
+  eq(section.textContent.includes(evil), true, "the markup is shown as the characters it is");
+});
+
+check("original message: a Gmail link is shown only if it is a vetted Gmail URL", () => {
+  const t = load();
+  for (const bad of ["javascript:alert(1)", "https://evil.example/mail/?authuser=a#all/1",
+                     "https://mail.google.com/mail/?authuser=a#all/1\" onmouseover=\"x", "http://mail.google.com/mail/?authuser=a#all/1"]) {
+    withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, { gmail_url: bad, gmail_search_url: bad }) });
+    eq(t.sectionManualReview(heldFor()).find((n) => n.tagName === "a"), null, `no link for ${bad}`);
+  }
+  withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, { gmail_url: null }) });
+  eq(t.sectionManualReview(heldFor()).find((n) => n.tagName === "a").textContent, "Search for it in Gmail", "falls back to the search");
+});
+
+check("original message: unavailable says so, invents no text and keeps the way to Gmail", () => {
+  const t = load();
+  withOriginal(t, { status: "done", data: { status: "unavailable", reason: "not_found", message: "The original was not found in this mailbox. It may have been moved.",
+    attachments: [], gmail_url: null, gmail_search_url: FOUND_ORIGINAL.gmail_search_url } });
+  const section = t.sectionManualReview(heldFor());
+  eq(/original was not found/.test(section.textContent), true, "says it is unavailable");
+  eq(section.find((n) => n.tagName === "pre" && n.className === "email-body"), null, "no body shown");
+  eq(section.find((n) => n.tagName === "a").textContent, "Search for it in Gmail", "the scoped search link");
+  eq(confirmButton(section) !== null, true, "the decision stays available");
+  withOriginal(t, { status: "done", data: { status: "unavailable", reason: "gmail_unavailable", message: "Gmail could not be reached just now. Try again in a moment.", attachments: [] } });
+  eq(t.sectionManualReview(heldFor()).find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, true, "a retry when Gmail was the problem");
+});
+
+check("original message: attachment-only mail has no text, lists the files and says it was not opened", () => {
+  const t = load();
+  withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, { body_text: "", attachments: ["rfq.pdf"],
+    message: "This message carries no readable text: it has attachments, listed below. Open it in Gmail to read it." }) });
+  const section = t.sectionManualReview(heldFor());
+  eq(section.find((n) => n.tagName === "pre" && n.className === "email-body"), null, "no empty body box");
+  eq(/no readable text/.test(section.textContent) && /rfq\.pdf/.test(section.textContent), true, "explains and lists");
+  eq(/not opened/.test(section.textContent), true, "the files were not opened");
+});
+
+check("original message: the shared password is told to sign in, with no retry", () => {
+  const t = load();
+  withOriginal(t, { status: "error", code: 403, error: "x" });
+  const section = t.sectionManualReview(heldFor());
+  eq(/Sign in with your own account to read the original message/.test(section.textContent), true, "says why");
+  eq(section.find((n) => isButton(n) && /Try again/.test(n.textContent)), null, "retrying cannot help");
+  withOriginal(t, { status: "error", code: 0, error: "" });
+  eq(t.sectionManualReview(heldFor()).find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, true, "a network failure can be retried");
+});
+
+check("original message: a held request's snapshot card carries no body, so no Client email card is built", () => {
+  const t = load();
+  const mail = { from: "client@example.com", subject: "s", received_at: "2026-12-01T09:30:00+00:00", body_text: null, body_withheld: true };
+  eq(t.sectionEnquiry({ enquiry: mail, latest_email: mail }), null, "withheld: the panel by the decision is the only place it is read");
+  const ordinary = Object.assign({}, mail, { body_text: "Plain enquiry", body_withheld: undefined });
+  eq(/Plain enquiry/.test(t.sectionEnquiry({ enquiry: ordinary }).textContent), true, "an ordinary request keeps its Client email card");
+});
 
 check("confirm enquiry: offered only on a held message awaiting intent review", () => {
   const t = load();
