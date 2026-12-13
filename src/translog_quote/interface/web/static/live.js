@@ -660,7 +660,11 @@ function renderDashboard() {
   else if (!pendingShown.length) {
     body = [el("p", { class: "muted small" },
       "No pending request matches the filters. Completed ones that do are listed below.")];
-  } else body = [...pendingGroups(pendingPage.rows, pendingShown), listPager("pending", "Pending pages", pendingPage)];
+  } else {
+    body = [listPager("pending", "Pending pages", pendingPage, "top"),
+      ...pendingGroups(pendingPage.rows, pendingShown),
+      listPager("pending", "Pending pages", pendingPage, "bottom")];
+  }
   const uncertainPage = pageOf("uncertain", uncertainShown);
   const pendingSection = el("section", { class: "active-band", "aria-label": "Pending requests" },
     el("div", { class: "active-head" },
@@ -669,17 +673,6 @@ function renderDashboard() {
         filtering && pendingRows.length ? `${pendingCount} of ${pendingTotal}` : String(pendingTotal)),
       attention
         ? el("span", { class: "active-attention" }, `${attention} waiting on you`)
-        : null,
-      /* On a wide screen every list is on the page at once, Needs confirmation
-         under Pending: one click takes a person there. */
-      uncertainShown.length
-        ? el("a", { class: "uncertain-jump", href: "#list-panel-uncertain",
-          onClick: (event) => {
-            if (event && event.preventDefault) event.preventDefault();
-            ui.deskTab = "uncertain";
-            ui.listScroll = "uncertain";
-            render();
-          } }, `${uncertainShown.length} need${uncertainShown.length === 1 ? "s" : ""} confirmation`)
         : null),
     copies
       ? el("p", { class: "muted small pending-copies" },
@@ -687,26 +680,34 @@ function renderDashboard() {
         + "received by several mailboxes, counted once.")
       : null,
     ...body);
-  const uncertainSection = uncertainShown.length
-    ? el("section", { class: "active-band uncertain-band", "aria-label": "Needs confirmation" },
-      el("div", { class: "active-head" },
-        el("h2", { class: "group-head" }, "Needs confirmation"),
-        el("span", { class: "active-count" }, String(uncertainShown.length))),
-      el("p", { class: "muted small" },
-        "Correspondence a person must confirm before it counts as an enquiry, such as "
-        + "an attachment-only message, a reply whose original is missing, or a reopened "
-        + "conversation. Not included in the totals above."),
-      el("div", { class: "request-list" }, ...uncertainPage.rows.map((r) => requestCard(r))),
-      listPager("uncertain", "Needs confirmation pages", uncertainPage))
-    : null;
+  /* Always a tab of its own, empty or not, so a person always knows where held
+     messages are and how many there are. */
+  const uncertainAll = enquiries.filter((r) => !isCounted(r)).length;
+  const uncertainSection = el("section", { class: "active-band uncertain-band", "aria-label": "Needs confirmation" },
+    el("div", { class: "active-head" },
+      el("h2", { class: "group-head" }, "Needs confirmation"),
+      el("span", { class: "active-count" },
+        filtering && uncertainAll ? `${uncertainShown.length} of ${uncertainAll}` : String(uncertainShown.length))),
+    el("p", { class: "muted small" },
+      "Correspondence a person must confirm before it counts as an enquiry, such as "
+      + "an attachment-only message, a reply whose original is missing, or a reopened "
+      + "conversation. Not included in the totals above."),
+    uncertainShown.length
+      ? null
+      : el("p", { class: "muted small" }, uncertainAll
+        ? "No message awaiting confirmation matches the filters."
+        : "Nothing needs confirmation."),
+    listPager("uncertain", "Needs confirmation pages", uncertainPage, "top"),
+    uncertainPage.rows.length ? el("div", { class: "request-list" }, ...uncertainPage.rows.map((r) => requestCard(r))) : null,
+    listPager("uncertain", "Needs confirmation pages", uncertainPage, "bottom"));
 
+  /* Three tabs at every width; only the chosen list is on the page. */
   const tabs = [
     { key: "pending", label: "Pending", count: pendingTotal, panel: pendingSection },
-    uncertainSection
-      ? { key: "uncertain", label: "Needs confirmation", count: uncertainShown.length, panel: uncertainSection }
-      : null,
+    { key: "uncertain", label: "Needs confirmation", count: uncertainShown.length, panel: uncertainSection,
+      alert: uncertainShown.length > 0 },
     { key: "completed", label: "Completed", count: archiveCount(), panel: archive },
-  ].filter(Boolean);
+  ];
   if (!tabs.some((tab) => tab.key === ui.deskTab)) ui.deskTab = "pending";
   for (const tab of tabs) {
     tab.panel.setAttribute("id", `list-panel-${tab.key}`);
@@ -715,16 +716,19 @@ function renderDashboard() {
     if (tab.key !== ui.deskTab) tab.panel.setAttribute("data-tab-hidden", "true");
   }
 
+  const tabRow = deskTabs(tabs);
   holder.replaceChildren(...[
     historyNotice, automation, mailboxDown, requestSearch(), totals, filterToggle(bar), bar,
-    adminPendingNotice(snap), deskTabs(tabs),
+    adminPendingNotice(snap), tabRow,
     el("div", { class: "work-column" }, pendingSection, uncertainSection),
     archive,
   ].filter(Boolean));
-  if (ui.listScroll) {
-    const target = ui.listScroll === "pending" ? pendingSection : uncertainSection;
+  /* A page change, from the pager above or below the list, brings the tab row
+     and the top of the list back into view. */
+  deskTabsNode = tabRow;
+  if (ui.listScroll === "pending" || ui.listScroll === "uncertain") {
     ui.listScroll = null;
-    if (target && target.scrollIntoView) target.scrollIntoView({ block: "start" });
+    if (tabRow.scrollIntoView) tabRow.scrollIntoView({ block: "start" });
   }
   if (ui.focusTab) {
     const focused = document.getElementById(`list-tab-${ui.focusTab}`);
@@ -733,8 +737,7 @@ function renderDashboard() {
   }
 }
 
-/* The lists as tabs, for a single-column screen (the stylesheet hides the
-   tab row where Pending and Completed sit side by side, and shows every list).
+/* The desk's three lists as tabs, at every width: only the chosen one shows.
    A WAI-ARIA tab row: arrow keys, Home and End move between tabs. */
 function deskTabs(tabs) {
   const choose = (key, focus) => {
@@ -750,7 +753,7 @@ function deskTabs(tabs) {
       if (tab.key === "completed") completedTabCountNode = countNode;
       return el("button", {
         type: "button", role: "tab", id: `list-tab-${tab.key}`,
-        class: `list-tab${selected ? " list-tab-on" : ""}`,
+        class: `list-tab list-tab-${tab.key}${selected ? " list-tab-on" : ""}${tab.alert ? " list-tab-alert" : ""}`,
         "aria-selected": String(selected), "aria-controls": `list-panel-${tab.key}`,
         tabindex: selected ? "0" : "-1",
         onClick: () => choose(tab.key, false),
@@ -991,23 +994,23 @@ function pageOf(key, rows) {
   return { rows: rows.slice((page - 1) * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE), page, pages, total: rows.length };
 }
 
-function listPager(key, label, p) {
+function listPager(key, label, p, position) {
   if (p.total <= LIST_PAGE_SIZE) return null;
   const go = (page) => {
     ui.listPage[key] = page;
     ui.listScroll = key;
     render();
   };
-  return pagerNav(label, p.page, p.total, LIST_PAGE_SIZE,
-    () => go(p.page - 1), () => go(p.page + 1));
+  return pagerNav(position === "bottom" ? `${label}, end of list` : label, p.page, p.total, LIST_PAGE_SIZE,
+    () => go(p.page - 1), () => go(p.page + 1), position);
 }
 
 /* The pager Completed and the on-desk lists share. */
-function pagerNav(label, page, total, size, previous, next) {
+function pagerNav(label, page, total, size, previous, next, position) {
   const pages = Math.max(1, Math.ceil(total / size));
   const first = (page - 1) * size + 1;
   const last = Math.min(total, page * size);
-  return el("nav", { class: "pager", "aria-label": label },
+  return el("nav", { class: `pager${position === "top" ? " pager-top" : ""}`, "aria-label": label },
     button("Previous", "secondary", previous, page <= 1),
     el("span", { class: "pager-status muted small" }, `${first}–${last} of ${total} · Page ${page} of ${pages}`),
     button("Next", "secondary", next, page >= pages));
@@ -1119,10 +1122,14 @@ function outcomeSummary() {
     }));
 }
 
-function pager() {
+function pager(position) {
   const a = ui.archive;
-  return pagerNav("Completed pages", a.page, a.total, ARCHIVE_PAGE_SIZE,
-    () => loadArchive(a.page - 1), () => loadArchive(a.page + 1));
+  const go = (page) => {
+    ui.listScroll = "completed";
+    loadArchive(page);
+  };
+  return pagerNav(position === "bottom" ? "Completed pages, end of list" : "Completed pages",
+    a.page, a.total, ARCHIVE_PAGE_SIZE, () => go(a.page - 1), () => go(a.page + 1), position);
 }
 
 function archiveResults() {
@@ -1135,13 +1142,14 @@ function archiveResults() {
   if (a.loading) nodes.push(el("p", { class: "muted small archive-updating" }, a.items.length ? "Updating…" : "Searching…"));
   const summary = outcomeSummary();
   if (summary) nodes.push(summary);
+  if (a.total > ARCHIVE_PAGE_SIZE) nodes.push(pager("top"));
   if (!a.loading && a.total === 0) {
     nodes.push(el("p", { class: "muted small" }, "No completed request matches. Try a wider period, fewer words or fewer filters."));
   }
   if (a.items.length) {
     nodes.push(el("div", { class: "request-list" }, ...a.items.map((r) => requestCard(r, r.archived))));
   }
-  if (a.total > ARCHIVE_PAGE_SIZE) nodes.push(pager());
+  if (a.total > ARCHIVE_PAGE_SIZE) nodes.push(pager("bottom"));
   return nodes;
 }
 
@@ -1157,9 +1165,15 @@ function renderArchiveResults() {
   }
   if (archiveCountNode) archiveCountNode.textContent = archiveCount();
   if (completedTabCountNode) completedTabCountNode.textContent = archiveCount();
+  /* Completed's pages arrive from the server: back to the tabs once one has. */
+  if (ui.listScroll === "completed" && !ui.archive.loading) {
+    ui.listScroll = null;
+    if (deskTabsNode && deskTabsNode.scrollIntoView) deskTabsNode.scrollIntoView({ block: "start" });
+  }
 }
 
 let completedTabCountNode = null;
+let deskTabsNode = null;
 
 function archivePanel() {
   archiveResultsNode = el("div", { class: `archive-results${ui.archive.loading ? " is-updating" : ""}` }, ...archiveResults());
@@ -1371,6 +1385,7 @@ function nextStep(request) {
   if (request.goods_type_hold) return ["action", "Choose the WebCargo goods type"];
   if (request.awaiting_clarification) return ["action", "Review and approve the clarification draft"];
   if (request.awaiting_decision) return ["action", "Approve or decline the quotation"];
+  if (request.intent_decision_open) return ["action", "Open it and choose Confirm as enquiry or Not an enquiry"];
   if (state === "manual_review") return ["action", "Handle manually — automatic processing has stopped; mark it resolved when done"];
   if (request.paused_notice) {
     return ["wait", "Automation paused — this request moves again when an operator resumes automation"];

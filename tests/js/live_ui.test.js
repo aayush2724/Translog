@@ -515,7 +515,8 @@ check("the dashboard shows this session's requests under a named Active band", (
   eq(/R-NEW/.test(text), true, "the request is on the page");
   eq(/Earlier enquiries/.test(text), false, "no band of historical work exists any more");
   eq(/request\(s\)/.test(text), false, "no legacy 'N request(s)' counter");
-  eq(bandHeadings(t.holderFor("dashboard-list")).length, 1, "one band heading: Active");
+  eq(bandHeadings(t.holderFor("dashboard-list")).join("|"), "Pending|Needs confirmation",
+    "the on-desk bands: Pending, and Needs confirmation as its own tab");
   eq(activeCount(t.holderFor("dashboard-list")), "1", "the Active band is labelled with its count");
 });
 
@@ -548,7 +549,8 @@ check("a non-enquiry is never rendered — unrelated mail is filtered upstream",
   t.renderDashboard();
   const text = t.holderFor("dashboard-list").textContent;
 
-  eq(bandHeadings(t.holderFor("dashboard-list")).length, 1, "only the Active band — no 'Other messages' band");
+  eq(bandHeadings(t.holderFor("dashboard-list")).join("|"), "Pending|Needs confirmation",
+    "no 'Other messages' band");
   eq(activeCount(t.holderFor("dashboard-list")), "1", "only the one enquiry is counted in the Active band");
   eq(/R-1/.test(text), true, "the enquiry is shown");
   eq(/R-2/.test(text), false, "the non-enquiry is not exposed");
@@ -2314,7 +2316,7 @@ check("the dashboard shows Enquiries received / pending / quoted and the bifurca
   for (const word of ["Import / Export", "Sea / Air", "LCL / FCL", "Not determined"]) {
     eq(text.includes(word), true, `${word} is on the bar`);
   }
-  eq(bandHeadings(holder).length, 1, "the totals add no band heading: still only Active");
+  eq(bandHeadings(holder).join("|"), "Pending|Needs confirmation", "the totals add no band heading");
 });
 
 check("a desk with no enquiries, or an older server without counts, shows no totals", () => {
@@ -2590,6 +2592,8 @@ checkAsync("a search sends the words, period and outcome; Completed shows an out
   eq(/Handled by Priya/.test(panel.textContent), true, "and say who handled them");
   eq(/2025/.test(panel.textContent), true, "a request with no live email is dated from when it was first seen");
   eq(/1–5 of 7 · Page 1 of 2/.test(panel.textContent), true, "the pager states the page");
+  eq(panel.findAll((n) => n.tagName === "nav" && /^pager/.test(n.className)).map((n) => n.attrs["aria-label"]).join("|"),
+    "Completed pages|Completed pages, end of list", "the pager is above and below the list");
   const prev = panel.find((n) => isButton(n) && n.textContent === "Previous");
   eq(prev.disabled, true, "no page before the first");
   const next = panel.find((n) => isButton(n) && n.textContent === "Next");
@@ -2681,8 +2685,10 @@ check("the Pending count is the Pending tile's count; uncertain correspondence i
   t.renderDashboard();
   holder = t.holderFor("dashboard-list");
   eq(activeCount(holder), "1 of 2", "one mailbox: its own copy counts, the list narrows to it");
-  eq(holder.find((n) => n.className === "active-band uncertain-band") || null, null,
-    "mailbox b has no held correspondence");
+  const none = holder.find((n) => n.className === "active-band uncertain-band");
+  eq(/No message awaiting confirmation matches the filters/.test(none.textContent), true,
+    "mailbox b has no held correspondence, and the tab says so");
+  eq(/a:R-H/.test(none.textContent), false, "the other mailbox's held message is not listed");
 
   /* The admin's "All" pending button is every mailbox at once: copies are
      counted once, so the count can never exceed its total. */
@@ -2972,6 +2978,9 @@ const heldBand = (holder) => holder.find((n) => n.className === "active-band unc
 const ids = (section, prefix) => [...new Set((section.textContent.match(new RegExp(`${prefix}-\\d+(?!\\d)`, "g")) || []))];
 const pagerIn = (section) => section.find((n) => n.tagName === "nav" && n.className === "pager");
 const pagerButton = (section, label) => pagerIn(section).findAll(isButton).find((b) => b.textContent === label);
+const pagerTop = (section) => section.find((n) => n.tagName === "nav" && n.className === "pager pager-top");
+const tab = (holder, key) => holder.find((n) => n.attrs && n.attrs.id === `list-tab-${key}`);
+const panelOf = (holder, key) => holder.find((n) => n.attrs && n.attrs.id === `list-panel-${key}`);
 
 check("Pending shows five cards a page with a pager; the counts, groups and order are unchanged", () => {
   const t = load();
@@ -3005,10 +3014,14 @@ check("Pending shows five cards a page with a pager; the counts, groups and orde
     eq(client.every((id) => Number(id.split("-")[1]) % 3 === 0), true, "group by group, as before");
     eq(client.map((id) => Number(id.split("-")[1])).join(","),
       Array.from({ length: 107 }, (_, i) => (i + 1) * 3).join(","), "the server's order inside a group");
-    eq(scrolled.length, 64, "each page change brings Pending back to the top");
-    eq(scrolled.every((x) => x === "Pending requests"), true, "and it is Pending that is scrolled to");
+    eq(scrolled.length, 64, "each page change brings the list back to the top");
+    eq(scrolled.every((x) => x === "Desk lists"), true, "with the tab row in view");
     pagerButton(band, "Previous").fire("click");
     eq(/Page 64 of 65/.test(pagerIn(pendingBand(t.holderFor("dashboard-list"))).textContent), true, "Previous goes back");
+    band = pendingBand(t.holderFor("dashboard-list"));
+    eq(/316–320 of 322 · Page 64 of 65/.test(pagerTop(band).textContent), true, "the same pager is above the list");
+    pagerTop(band).findAll(isButton).find((b) => b.textContent === "Previous").fire("click");
+    eq(t.ui.listPage.pending, 63, "and works from there too");
     eq(activeCount(t.holderFor("dashboard-list")), "322", "counts never move with the page");
   } finally {
     delete Node.prototype.scrollIntoView;
@@ -3033,7 +3046,7 @@ check("a short Pending list has no pager, and a new filter starts again at page 
   eq(t.ui.listPage.pending, 1, "a filter change starts at page 1");
 });
 
-check("Needs confirmation is one click from the top of Pending, and pages five at a time", () => {
+check("three tabs: Pending, Needs confirmation and Completed; only the chosen list shows", () => {
   const t = load();
   const scrolled = [];
   Node.prototype.scrollIntoView = function () { scrolled.push(this.attrs["aria-label"]); };
@@ -3041,35 +3054,55 @@ check("Needs confirmation is one click from the top of Pending, and pages five a
     t.ui.snap = bigDesk(322, 132);
     t.renderDashboard();
     let holder = t.holderFor("dashboard-list");
+    const tabs = holder.find((n) => n.attrs && n.attrs.role === "tablist").findAll((n) => n.attrs && n.attrs.role === "tab");
+    eq(tabs.map((n) => n.textContent).join("|"), "Pending322|Needs confirmation132|Completed…", "three tabs with their counts (Completed’s arrives with its search)");
+    eq(/list-tab-alert/.test(tab(holder, "uncertain").className), true, "Needs confirmation stands out while anything is held");
+    eq(/list-tab-alert/.test(tab(holder, "pending").className), false, "the others do not");
+    eq(panelOf(holder, "pending").attrs["data-tab-hidden"], undefined, "Pending is shown first");
+    eq(panelOf(holder, "uncertain").attrs["data-tab-hidden"], "true", "the other lists are not on the page");
+    eq(panelOf(holder, "completed").attrs["data-tab-hidden"], "true", "Completed neither");
     eq(activeCount(holder), "322", "held messages are not counted in Pending");
-    const jump = pendingBand(holder).find((n) => n.className === "uncertain-jump");
-    eq(Boolean(jump) && jump.textContent, "132 need confirmation", "the Pending heading says how many need confirmation");
-    eq(jump.attrs.href, "#list-panel-uncertain", "and links to that list");
-    const column = holder.find((n) => n.className === "work-column");
-    eq(column.children[1] === heldBand(holder), true, "Needs confirmation follows Pending's one page of five");
+    eq(pendingBand(holder).find((n) => n.className === "uncertain-jump"), null, "no small link: the tab replaces it");
+
+    tab(holder, "uncertain").fire("click");
+    holder = t.holderFor("dashboard-list");
+    eq(t.ui.deskTab, "uncertain", "the tab opens Needs confirmation");
+    eq(panelOf(holder, "uncertain").attrs["data-tab-hidden"], undefined, "it is shown");
+    eq(panelOf(holder, "pending").attrs["data-tab-hidden"], "true", "Pending is not");
     eq(ids(heldBand(holder), "g:H").length, 5, "five held messages a page");
-    eq(/1–5 of 132 · Page 1 of 27/.test(pagerIn(heldBand(holder)).textContent), true, "with its own pager");
-    jump.fire("click", { preventDefault() {} });
-    eq(t.ui.deskTab, "uncertain", "on one column the click opens the Needs confirmation tab");
-    eq(scrolled.pop(), "Needs confirmation", "and on any screen scrolls to it");
-    pagerButton(heldBand(t.holderFor("dashboard-list")), "Next").fire("click");
+    eq(/1–5 of 132 · Page 1 of 27/.test(pagerTop(heldBand(holder)).textContent), true, "a pager above the list");
+    eq(/1–5 of 132 · Page 1 of 27/.test(pagerIn(heldBand(holder)).textContent), true, "and below it");
+    pagerTop(heldBand(holder)).findAll(isButton).find((b) => b.textContent === "Next").fire("click");
     holder = t.holderFor("dashboard-list");
     eq(ids(heldBand(holder), "g:H").join(","), "g:H-6,g:H-7,g:H-8,g:H-9,g:H-10", "the next five held messages");
-    eq(scrolled.pop(), "Needs confirmation", "back to the top of Needs confirmation");
-    eq(ids(pendingBand(holder), "g:R").length, 5, "Pending keeps its own page");
-    eq(t.ui.listPage.pending, 1, "unchanged by the other list");
+    eq(scrolled.pop(), "Desk lists", "back to the tabs and the top of the list");
+    eq(t.ui.deskTab, "uncertain", "the tab stays chosen across a page change");
+    eq(t.ui.listPage.pending, 1, "Pending keeps its own page");
+    t.renderDashboard();
+    eq(t.ui.deskTab, "uncertain", "and across a refresh");
   } finally {
     delete Node.prototype.scrollIntoView;
   }
 });
 
-check("no jump link and no Needs confirmation band when nothing is held", () => {
+check("a held card's next step names the two decisions, not Mark as resolved", () => {
+  const t = load();
+  const heldRow = request({ intent_decision_open: true, counted: false, uncertain: true,
+    status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } });
+  eq(t.nextStep(heldRow)[1], "Open it and choose Confirm as enquiry or Not an enquiry", "held: the two decisions");
+  eq(/mark it resolved/.test(t.nextStep(Object.assign({}, heldRow, { intent_decision_open: false }))[1]), true,
+    "an ordinary manual review keeps its wording");
+});
+
+check("Needs confirmation is a tab even when nothing is held, and says so", () => {
   const t = load();
   t.ui.snap = bigDesk(30, 0);
   t.renderDashboard();
   const holder = t.holderFor("dashboard-list");
-  eq(pendingBand(holder).find((n) => n.className === "uncertain-jump"), null, "no link to an empty list");
-  eq(heldBand(holder) || null, null, "no empty band");
+  eq(tab(holder, "uncertain").textContent, "Needs confirmation0", "the tab is there with 0");
+  eq(/list-tab-alert/.test(tab(holder, "uncertain").className), false, "and nothing to flag");
+  eq(/Nothing needs confirmation/.test(heldBand(holder).textContent), true, "its list says it is empty");
+  eq(pagerIn(heldBand(holder)) || null, null, "no pager on an empty list");
 });
 
 check("a held message opened from a later page still offers Confirm and Not an enquiry", () => {
