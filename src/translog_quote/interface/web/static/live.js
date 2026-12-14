@@ -1579,10 +1579,12 @@ function emailCard(title, email) {
 }
 
 function sectionEnquiry(detail) {
-  /* A held message's text is read only through the individually authorised "original message" panel
-     next to the decision; the snapshot carries sender, subject and time but no body. */
+  /* A held message's text is read only through the individually authorised "original message" card;
+     the snapshot carries sender, subject and time but no body. */
   const mail = detail.enquiry || detail.latest_email;
-  if (mail && mail.body_withheld) return null;
+  /* The extracted fields alone are not enough to judge whether it is a genuine request, so a held
+     message shows its original first (sender, subject, time and text); null unless a decision is open. */
+  if (mail && mail.body_withheld) return originalBlock(detail);
   return emailCard("Client email", mail);
 }
 
@@ -2216,7 +2218,7 @@ async function loadOriginal(requestId) {
     const data = await response.json().catch(() => ({}));
     state = response.ok
       ? { id: requestId, status: "done", data }
-      : { id: requestId, status: "error", code: response.status, error: data.error || "" };
+      : { id: requestId, status: "error", code: response.status, reason: data.reason || "" };
   } catch (err) {
     state = { id: requestId, status: "error", code: 0, error: "" };
   }
@@ -2238,18 +2240,27 @@ function originalLinks(data) {
 function originalBlock(detail) {
   if (!detail.intent_decision_open) return null;
   const state = ui.original && ui.original.id === detail.request_id ? ui.original : null;
-  const head = el("h3", { class: "original-head" }, "Original customer message");
-  const wrap = (...children) => el("div", { class: "original-message", role: "region", "aria-label": "Original customer message" }, head, ...children);
+  /* A card of its own, the first thing on a held request (where an ordinary request shows its
+     "Client email" card), so the message is read before the extracted fields and the decision. */
+  const wrap = (...children) => el("article", { class: "card original-message", role: "region", "aria-label": "Original customer message" },
+    el("div", { class: "card-head" }, el("h2", null, "Original customer message")),
+    el("div", { class: "card-body" }, ...children));
   const retry = el("p", { class: "small" },
     button("Try again", "decline", () => { loadOriginal(detail.request_id); render(); }, false));
   if (!state || state.status === "loading") return wrap(el("p", { class: "muted small", role: "status" }, "Loading the original message…"));
   if (state.status === "error") {
-    const denied = state.code === 403;
+    const message = state.code === 401 ? "Your session is no longer valid. Sign in again."
+      : state.code === 403 && state.reason === "individual_session_required"
+        ? "Sign in with your own account to read the original message."
+      : state.code === 403 && state.reason === "original_unavailable"
+        ? "The original message is unavailable to this account."
+      : state.code === 403 ? "Access to the original message was denied."
+      : state.code === 409 ? "The request or your access changed. Refresh and try again."
+      : "The original message could not be loaded. Nothing was changed.";
     return wrap(
       el("p", { class: "banner banner-amber" },
-        denied ? "Sign in with your own account to read the original message. The shared password is not enough."
-          : "The original message could not be loaded. Nothing was changed."),
-      denied ? null : retry);
+        message),
+      state.code === 401 || state.code === 403 ? null : retry);
   }
   const data = state.data;
   if (data.status !== "found") {
@@ -2312,9 +2323,6 @@ function sectionManualReview(detail) {
     body.push(el("p", { class: "muted small" },
       `Confirmed as a genuine enquiry by ${c.by} at ${fmtStamp(c.at)}. It is counted as received and still open.`));
   }
-  /* The message itself, directly above the decision: the extracted fields alone are not enough to
-     judge whether it is a genuine request. */
-  if (detail.intent_decision_open) body.push(originalBlock(detail));
   /* Offered only where the server says a decision is still open: never on a reopened
      conversation (never a new enquiry) or after a confirmation or review. */
   if (detail.intent_decision_open && !detail.counted && !detail.reconciliation) {

@@ -1363,6 +1363,4 @@ body[data-maintenance="true"] .container { padding-top: 1.25rem; }
 }
 
 /* The original customer message above the decision on a held request. The body reuses .email-body. */
-.original-message { margin: 0.9rem 0; padding: 0.85rem 1rem; border: 1px solid var(--line, #e5e7eb); border-radius: 0.6rem; background: #fff; }
-.original-message .original-head { margin: 0 0 0.5rem; font-size: 1rem; }
 .original-message .email-body { max-height: 26rem; overflow: auto; overflow-wrap: anywhere; }

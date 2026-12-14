@@ -2385,7 +2385,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": type(exc).__name__}, status=500)
 
     def _require_individual(
-        self, body: dict[str, object], what: str = "decide on this message"
+        self,
+        body: dict[str, object],
+        what: str = "decide on this message",
+        *,
+        original: bool = False,
     ) -> bool:
         """Set ``body["by"]`` from the signed-in individual's session, whatever the body claims.
 
@@ -2397,7 +2401,10 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # Authentication off is only ever meant for loopback development (startup
             # refuses a public bind without a password). If a public bind somehow has
             # none, an anonymous caller still must not decide customer correspondence.
-            self._send_json({"error": "unauthorized"}, status=403)
+            payload = {"error": "unauthorized"}
+            if original:
+                payload["reason"] = "original_unavailable"
+            self._send_json(payload, status=403)
             return False
         if credential is not None:
             cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
@@ -2406,13 +2413,13 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 # The shared dashboard token (or no valid per-user session) proves no
                 # individual and no mailbox. A decision about customer correspondence
                 # needs both, so it is refused rather than accepted under a typed name.
-                self._send_json(
-                    {
-                        "error": f"Sign in with your own account to {what}. "
-                        "The shared password is not enough."
-                    },
-                    status=403,
-                )
+                payload = {
+                    "error": f"Sign in with your own account to {what}. "
+                    "The shared password is not enough."
+                }
+                if original:
+                    payload["reason"] = "individual_session_required"
+                self._send_json(payload, status=403)
                 return False
             body["by"] = username
         return True
@@ -2468,11 +2475,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if request_id is None:
             self._send_json({"error": "A request id is required."}, status=400)
             return
-        if not self._require_individual({}, "read the original message"):
+        if not self._require_individual({}, "read the original message", original=True):
             return
         slot = self._session_slot()
         if slot is not None and not request_id.startswith(slot + ":"):
-            self._send_json({"error": "unauthorized"}, status=403)
+            self._send_json({"error": "unauthorized", "reason": "original_unavailable"}, status=403)
             return
 
         def authorize() -> bool:

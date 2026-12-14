@@ -477,7 +477,7 @@ def handler(username: str | None, *, slot: str | None = None, live: Any = None):
     cookie = (
         f"{server._SESSION_COOKIE}={server._mint_user_session(KEY, username)}"
         if username
-        else f"{server._SESSION_COOKIE}=shared-dashboard-cookie"
+        else f"{server._SESSION_COOKIE}={server._mint_session(KEY)}"
     )
     stub = SimpleNamespace(
         headers={"Cookie": cookie},
@@ -492,8 +492,8 @@ def handler(username: str | None, *, slot: str | None = None, live: Any = None):
         _send_json=lambda payload, status=200: sent.append((payload, status)),
     )
     stub._individual_session_ok = lambda: server.DemoRequestHandler._individual_session_ok(stub)
-    stub._require_individual = lambda body, what="decide on this message": (
-        server.DemoRequestHandler._require_individual(stub, body, what)
+    stub._require_individual = lambda body, what="decide on this message", **kwargs: (
+        server.DemoRequestHandler._require_individual(stub, body, what, **kwargs)
     )
     return stub, sent, calls
 
@@ -513,6 +513,7 @@ def test_the_shared_password_cannot_read_any_original() -> None:
         stub, sent, calls = handler(None, slot=slot)
         read(stub)
         assert sent[0][1] == 403 and "own account" in str(sent[0][0]["error"])
+        assert sent[0][0]["reason"] == "individual_session_required"
         assert "original message" in str(sent[0][0]["error"]) and SECRET not in json.dumps(sent)
         assert calls == []
 
@@ -520,10 +521,29 @@ def test_the_shared_password_cannot_read_any_original() -> None:
 def test_another_mailboxs_original_is_refused_before_any_lookup() -> None:
     stub, sent, calls = handler("sam@example.test", slot="g")
     read(stub, "f:held")
-    assert sent == [({"error": "unauthorized"}, 403)] and calls == []
+    assert sent == [({"error": "unauthorized", "reason": "original_unavailable"}, 403)]
+    assert calls == []
     unresolved, sent2, calls2 = handler("sam@example.test", slot="\0unresolved")
     read(unresolved, "g:R-1")
-    assert sent2[0][1] == 403 and calls2 == []
+    assert sent2 == [({"error": "unauthorized", "reason": "original_unavailable"}, 403)]
+    assert calls2 == []
+
+
+def test_public_original_without_a_credential_is_refused() -> None:
+    stub, sent, calls = handler("sam@example.test", slot="g")
+    stub._dashboard_credential = lambda: None
+    read(stub)
+    assert sent == [({"error": "unauthorized", "reason": "original_unavailable"}, 403)]
+    assert calls == []
+
+
+def test_invalid_individual_session_is_refused_before_lookup() -> None:
+    stub, sent, calls = handler("sam@example.test", slot="g")
+    stub.headers = {"Cookie": "translog_session=invalid"}
+    read(stub)
+    assert sent[0][1] == 403
+    assert sent[0][0]["reason"] == "individual_session_required"
+    assert calls == []
 
 
 def test_a_missing_request_id_and_an_ineligible_request_are_refused_in_words() -> None:

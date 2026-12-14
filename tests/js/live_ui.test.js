@@ -1585,6 +1585,10 @@ function originalFetch(answer, calls) {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 const withOriginal = (t, state) => { t.ui.original = Object.assign({ id: "R-1" }, state); };
 const heldFor = (extra) => held(Object.assign({ request_id: "R-1" }, extra || {}));
+/* A held request's snapshot carries sender, subject and time but no body, so its first card is the original. */
+const WITHHELD = { from: "client@example.com", subject: "Quote please", received_at: "2026-12-01T09:30:00+00:00", body_text: null, body_withheld: true };
+const originalCardOf = (t, extra) => t.sectionEnquiry(heldFor(Object.assign({ enquiry: WITHHELD }, extra || {})));
+const cardTitles = (t) => t.holderFor("sections").findAll((n) => n.tagName === "h2").map((n) => n.textContent);
 
 checkAsync("original message: an eligible held request is looked up once on opening, not on the refresh tick", async () => {
   const calls = [];
@@ -1615,16 +1619,17 @@ check("original message: nothing is fetched or shown for a request that is not a
   t.ui.snap = Object.assign(snapshotWith([], {}), { selected: detail });
   t.renderDetail();
   eq(calls.length, 0, "no lookup");
-  eq(/Original customer message/.test(t.sectionManualReview(detail).textContent), false, "no panel");
+  eq(/Original customer message/.test(t.sectionManualReview(detail).textContent), false, "no panel in the manual review card");
+  eq(t.sectionEnquiry(Object.assign({}, detail, { enquiry: WITHHELD })), null, "and no original card for a request not awaiting the decision");
 });
 
-check("original message: sender, subject, time and text sit above Confirm and Not an enquiry, line breaks kept", () => {
+check("original message: sender, subject, time and text form the first card, line breaks kept", () => {
   const t = load();
   withOriginal(t, { status: "done", data: FOUND_ORIGINAL });
-  const section = t.sectionManualReview(heldFor());
+  const section = originalCardOf(t);
   const text = section.textContent;
-  eq(text.indexOf("Original customer message") > -1, true, "the panel");
-  eq(text.indexOf("Original customer message") < text.indexOf("Confirm as enquiry"), true, "above the actions");
+  eq(text.indexOf("Original customer message") > -1, true, "the card");
+  eq(/Confirm as enquiry/.test(text), false, "the decision is not part of it");
   eq(/client@example\.com/.test(text) && /Quote please/.test(text), true, "sender and subject");
   eq(/2026/.test(text), true, "the time");
   const body = section.find((n) => n.tagName === "pre" && n.className === "email-body");
@@ -1634,13 +1639,31 @@ check("original message: sender, subject, time and text sit above Confirm and No
   eq(link.attrs.rel, "noopener noreferrer", "opens without a window.opener or referrer");
 });
 
+checkAsync("original message: a held request shows the original, then the shipment, then Manual review with the decision", async () => {
+  const t = load(originalFetch({ body: FOUND_ORIGINAL }, []));
+  const detail = heldFor({ enquiry: WITHHELD, status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" }, headline: "h", timeline: [],
+    shipment: [], validation: { is_valid: true, issues: [] }, cargo_warnings: [], merged: [], carried: [], late_messages: [] });
+  t.ui.view = "detail"; t.ui.selected = "R-1";
+  t.ui.snap = Object.assign(snapshotWith([], {}), { selected: detail });
+  t.renderDetail(); await settle(); t.renderDetail();
+  const titles = cardTitles(t);
+  eq(titles.indexOf("Original customer message"), 0, "the original is first: " + titles.join(" | "));
+  eq(titles.indexOf("Extracted shipment"), 1, "then the extracted shipment");
+  eq(titles.indexOf("Manual review required"), 2, "then the manual review");
+  const sections = t.holderFor("sections");
+  eq(sections.find((n) => n.tagName === "pre" && n.className === "email-body").textContent, "Hello,\n500 kg to JFK\n\nThanks", "full text shown");
+  eq(confirmButton(sections) !== null, true, "Confirm as enquiry is still offered");
+  eq(sections.find((n) => isButton(n) && /Not an enquiry/.test(n.textContent)) !== null, true, "and Not an enquiry");
+  eq(/Original customer message/.test(t.sectionManualReview(detail).textContent), false, "not repeated inside manual review");
+});
+
 check("original message: customer HTML and script text is rendered as inert text", () => {
   const t = load();
   const evil = "<script>alert(1)</script><img src=x onerror=alert(2)><a href='javascript:alert(3)'>x</a>";
   withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, {
     body_text: evil, subject: "<b onclick=x()>Subject</b>", from: "<i>a@b.c</i>",
     attachments: ["<img src=x onerror=1>.pdf"] }) });
-  const section = t.sectionManualReview(heldFor());
+  const section = originalCardOf(t);
   eq(section.find((n) => n.tagName === "script") , null, "no script element");
   eq(section.find((n) => n.tagName === "img"), null, "no image element");
   eq(section.find((n) => n.tagName === "b" || n.tagName === "i"), null, "no markup from header text");
@@ -1654,49 +1677,62 @@ check("original message: a Gmail link is shown only if it is a vetted Gmail URL"
   for (const bad of ["javascript:alert(1)", "https://evil.example/mail/?authuser=a#all/1",
                      "https://mail.google.com/mail/?authuser=a#all/1\" onmouseover=\"x", "http://mail.google.com/mail/?authuser=a#all/1"]) {
     withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, { gmail_url: bad, gmail_search_url: bad }) });
-    eq(t.sectionManualReview(heldFor()).find((n) => n.tagName === "a"), null, `no link for ${bad}`);
+    eq(originalCardOf(t).find((n) => n.tagName === "a"), null, `no link for ${bad}`);
   }
   withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, { gmail_url: null }) });
-  eq(t.sectionManualReview(heldFor()).find((n) => n.tagName === "a").textContent, "Search for it in Gmail", "falls back to the search");
+  eq(originalCardOf(t).find((n) => n.tagName === "a").textContent, "Search for it in Gmail", "falls back to the search");
 });
 
 check("original message: unavailable says so, invents no text and keeps the way to Gmail", () => {
   const t = load();
   withOriginal(t, { status: "done", data: { status: "unavailable", reason: "not_found", message: "The original was not found in this mailbox. It may have been moved.",
     attachments: [], gmail_url: null, gmail_search_url: FOUND_ORIGINAL.gmail_search_url } });
-  const section = t.sectionManualReview(heldFor());
+  const section = originalCardOf(t);
   eq(/original was not found/.test(section.textContent), true, "says it is unavailable");
   eq(section.find((n) => n.tagName === "pre" && n.className === "email-body"), null, "no body shown");
   eq(section.find((n) => n.tagName === "a").textContent, "Search for it in Gmail", "the scoped search link");
-  eq(confirmButton(section) !== null, true, "the decision stays available");
+  eq(confirmButton(t.sectionManualReview(heldFor())) !== null, true, "the decision stays available");
   withOriginal(t, { status: "done", data: { status: "unavailable", reason: "gmail_unavailable", message: "Gmail could not be reached just now. Try again in a moment.", attachments: [] } });
-  eq(t.sectionManualReview(heldFor()).find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, true, "a retry when Gmail was the problem");
+  eq(originalCardOf(t).find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, true, "a retry when Gmail was the problem");
 });
 
 check("original message: attachment-only mail has no text, lists the files and says it was not opened", () => {
   const t = load();
   withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, { body_text: "", attachments: ["rfq.pdf"],
     message: "This message carries no readable text: it has attachments, listed below. Open it in Gmail to read it." }) });
-  const section = t.sectionManualReview(heldFor());
+  const section = originalCardOf(t);
   eq(section.find((n) => n.tagName === "pre" && n.className === "email-body"), null, "no empty body box");
   eq(/no readable text/.test(section.textContent) && /rfq\.pdf/.test(section.textContent), true, "explains and lists");
   eq(/not opened/.test(section.textContent), true, "the files were not opened");
 });
 
-check("original message: the shared password is told to sign in, with no retry", () => {
+checkAsync("original message: refusal reasons are distinct and server text is not displayed", async () => {
+  const cases = [
+    [403, "individual_session_required", "Sign in with your own account", false],
+    [403, "original_unavailable", "unavailable to this account", false],
+    [403, "unknown", "Access to the original message was denied", false],
+    [401, "", "Your session is no longer valid", false],
+    [409, "", "The request or your access changed", true],
+    [500, "", "The original message could not be loaded", true],
+  ];
+  for (const [status, reason, expected, retry] of cases) {
+    const t = load(originalFetch({ ok: false, status, body: { reason, error: "sensitive server text" } }, []));
+    await t.loadOriginal("R-1");
+    const section = originalCardOf(t);
+    eq(section.textContent.includes(expected), true, `message for ${status} ${reason}`);
+    eq(section.textContent.includes("sensitive server text"), false, "server text is not displayed");
+    eq(section.find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, retry, "retry availability");
+  }
   const t = load();
-  withOriginal(t, { status: "error", code: 403, error: "x" });
-  const section = t.sectionManualReview(heldFor());
-  eq(/Sign in with your own account to read the original message/.test(section.textContent), true, "says why");
-  eq(section.find((n) => isButton(n) && /Try again/.test(n.textContent)), null, "retrying cannot help");
-  withOriginal(t, { status: "error", code: 0, error: "" });
-  eq(t.sectionManualReview(heldFor()).find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, true, "a network failure can be retried");
+  withOriginal(t, { status: "error", code: 0 });
+  eq(originalCardOf(t).find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, true, "a network failure can be retried");
 });
 
 check("original message: a held request's snapshot card carries no body, so no Client email card is built", () => {
   const t = load();
   const mail = { from: "client@example.com", subject: "s", received_at: "2026-12-01T09:30:00+00:00", body_text: null, body_withheld: true };
-  eq(t.sectionEnquiry({ enquiry: mail, latest_email: mail }), null, "withheld: the panel by the decision is the only place it is read");
+  eq(t.sectionEnquiry({ enquiry: mail, latest_email: mail }), null, "withheld and no decision open: nothing, and never a body from the snapshot");
+  eq(/Client email/.test(originalCardOf(t).textContent), false, "withheld with a decision open: the original card, not a Client email card");
   const ordinary = Object.assign({}, mail, { body_text: "Plain enquiry", body_withheld: undefined });
   eq(/Plain enquiry/.test(t.sectionEnquiry({ enquiry: ordinary }).textContent), true, "an ordinary request keeps its Client email card");
 });
