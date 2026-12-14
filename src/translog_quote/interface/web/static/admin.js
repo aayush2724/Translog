@@ -390,7 +390,15 @@ function wireRotationForm(formId, kind) {
   });
 }
 
-const handlers = { all: [], activeFilter: null };
+const HANDLER_PAGE_SIZE = 10;
+const handlers = { all: [], activeFilter: null, page: 1 };
+
+function filterHandlers(value) {
+  handlers.activeFilter = value;
+  handlers.page = 1;
+  renderHandlerPills();
+  renderHandlerRows();
+}
 
 function renderHandlerPills() {
   const container = document.getElementById("handler-pills");
@@ -414,7 +422,7 @@ function renderHandlerPills() {
     type: "button",
     "aria-pressed": String(allActive),
   }, "All · ", el("span", { class: "handler-pill-count" }, String(handlers.all.length)));
-  allPill.addEventListener("click", () => { handlers.activeFilter = null; renderHandlerPills(); renderHandlerRows(); });
+  allPill.addEventListener("click", () => filterHandlers(null));
   pills.push(allPill);
 
   for (const key of keys) {
@@ -425,7 +433,7 @@ function renderHandlerPills() {
       type: "button",
       "aria-pressed": String(active),
     }, label, " · ", el("span", { class: "handler-pill-count" }, String(counts[key])));
-    pill.addEventListener("click", () => { handlers.activeFilter = key; renderHandlerPills(); renderHandlerRows(); });
+    pill.addEventListener("click", () => filterHandlers(key));
     pills.push(pill);
   }
   container.replaceChildren(...pills);
@@ -437,13 +445,33 @@ function renderHandlerRows() {
   const visible = handlers.activeFilter === null
     ? handlers.all
     : handlers.all.filter((r) => (r.handled_by || "") === handlers.activeFilter);
+  const pages = Math.max(1, Math.ceil(visible.length / HANDLER_PAGE_SIZE));
+  handlers.page = Math.min(Math.max(1, handlers.page), pages);
+  const start = (handlers.page - 1) * HANDLER_PAGE_SIZE;
+  const previous = actionButton("Previous", () => {
+    if (handlers.page <= 1) return;
+    handlers.page -= 1;
+    renderHandlerRows();
+  });
+  previous.disabled = handlers.page <= 1;
+  const next = actionButton("Next", () => {
+    if (handlers.page >= pages) return;
+    handlers.page += 1;
+    renderHandlerRows();
+  });
+  next.disabled = handlers.page >= pages;
+  document.getElementById("handlers-pagination").replaceChildren(
+    previous,
+    el("span", { class: "muted", "aria-live": "polite" },
+      `${visible.length ? start + 1 : 0}–${Math.min(start + HANDLER_PAGE_SIZE, visible.length)} of ${visible.length} · Page ${handlers.page} of ${pages}`),
+    next);
   if (visible.length === 0) {
     tbody.replaceChildren();
     empty.hidden = false;
     return;
   }
   empty.hidden = true;
-  tbody.replaceChildren(...visible.map((r) =>
+  tbody.replaceChildren(...visible.slice(start, start + HANDLER_PAGE_SIZE).map((r) =>
     el("tr", null,
       el("td", { class: "handlers-id", "data-label": "Request" }, r.request_id || "—"),
       el("td", { "data-label": "Account" }, r.account || "—"),
@@ -460,10 +488,10 @@ function renderHandlers(requests, availability) {
     : "No requests yet.";
   handlers.all = requests || [];
   handlers.activeFilter = null;
+  handlers.page = 1;
   if (handlers.all.length === 0) {
     document.getElementById("handler-pills").replaceChildren();
-    document.getElementById("handlers-body").replaceChildren();
-    document.getElementById("handlers-empty").hidden = false;
+    renderHandlerRows();
     return;
   }
   document.getElementById("handlers-empty").hidden = true;
