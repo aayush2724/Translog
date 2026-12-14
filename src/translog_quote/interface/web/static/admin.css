@@ -131,6 +131,16 @@
 .login-foot a:hover { color: var(--teal-ink); }
 
 /* Handler pills — filter row above the "Who handled what" table. */
+.handlers-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+  margin-top: 1rem;
+}
+.handlers-pagination span { font-variant-numeric: tabular-nums; }
+
 .handler-pills {
   display: flex;
   flex-wrap: wrap;
