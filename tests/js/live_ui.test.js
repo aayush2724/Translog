@@ -3290,6 +3290,163 @@ check("a held message opened from a later page still offers Confirm and Not an e
   eq(Boolean(rejectButton(section)), true, "Not an enquiry is offered");
 });
 
+/* --- egress controls: hidden tab, ETag, overlap, stale reads ------------- */
+
+/* A state endpoint that honours If-None-Match the way the server does. */
+function taggedPages(...snapshots) {
+  const calls = [];
+  let n = 0;
+  const stub = async (url, init) => {
+    const sent = (init && init.headers && init.headers["If-None-Match"]) || null;
+    calls.push({ url, sent, cache: init && init.cache });
+    const snap = snapshots[Math.min(n, snapshots.length - 1)];
+    const tag = `"v${snapshots.indexOf(snap)}"`;
+    if (sent === tag) return { ok: false, status: 304, headers: { get: () => tag } };
+    n += 1;
+    return { ok: true, status: 200, headers: { get: (h) => (h === "ETag" ? tag : null) },
+             text: async () => JSON.stringify(snap) };
+  };
+  stub.calls = calls;
+  return stub;
+}
+
+checkAsync("the 3-second interval is kept for an active session", async () => {
+  const t = load(statePages(snapshotWith([], { active: true })));
+  t.watchForChanges();
+  eq(t.REFRESH_MS, 3000, "REFRESH_MS");
+  eq(intervals[0].ms, 3000, "timer period");
+});
+
+checkAsync("a hidden tab makes no state request; a visible one does", async () => {
+  const stub = statePages(snapshotWith([], { active: true }));
+  const t = load(stub);
+  t.watchForChanges();
+  t.document.hidden = true;
+  await intervals[0].fn();
+  await intervals[0].fn();
+  eq(stub.calls.length, 0, "no fetch while hidden");
+  t.document.hidden = false;
+  await intervals[0].fn();
+  eq(stub.calls.length, 1, "fetch resumes when visible");
+});
+
+checkAsync("becoming visible refreshes immediately, becoming hidden does not", async () => {
+  const stub = statePages(snapshotWith([], { active: true }));
+  const t = load(stub);
+  let onVisibility = null;
+  t.document.addEventListener = (name, fn) => { if (name === "visibilitychange") onVisibility = fn; };
+  t.watchForChanges();
+  eq(typeof onVisibility, "function", "visibilitychange is watched");
+  t.document.hidden = true;
+  await onVisibility();
+  eq(stub.calls.length, 0, "hiding does not fetch");
+  t.document.hidden = false;
+  await onVisibility();
+  eq(stub.calls.length, 1, "showing fetches at once, without waiting for a tick");
+});
+
+checkAsync("visibility refresh does not interrupt a decision field or an action", async () => {
+  const stub = statePages(snapshotWith([], { active: true }));
+  const t = load(stub);
+  let onVisibility = null;
+  t.document.addEventListener = (name, fn) => { onVisibility = fn; };
+  t.watchForChanges();
+  t.ui.editing = true;
+  await onVisibility();
+  t.ui.editing = false;
+  t.ui.busy = true;
+  await onVisibility();
+  eq(stub.calls.length, 0, "no fetch");
+});
+
+checkAsync("overlapping ticks make one request", async () => {
+  let release = null;
+  const gate = new Promise((r) => { release = r; });
+  const calls = [];
+  const stub = async (url) => {
+    calls.push(url);
+    await gate;
+    return { ok: true, status: 200, text: async () => JSON.stringify(snapshotWith([], { active: true })) };
+  };
+  const t = load(stub);
+  t.watchForChanges();
+  const first = intervals[0].fn();
+  await intervals[0].fn();
+  await intervals[0].fn();
+  eq(calls.length, 1, "one in flight");
+  release();
+  await first;
+  await intervals[0].fn();
+  eq(calls.length, 2, "the next tick reads again once it has finished");
+});
+
+checkAsync("a tag is sent back, 304 keeps the screen and the read is no-store", async () => {
+  const stub = taggedPages(snapshotWith([request({ request_id: "R-ONE" })], { active: true }));
+  const t = load(stub);
+  await t.refresh(true);
+  eq(stub.calls[0].sent, null, "first read is unconditional");
+  eq(stub.calls[0].cache, "no-store", "the browser keeps no copy");
+  const before = t.ui.snap;
+  await t.refresh(false);
+  eq(stub.calls[1].sent, '"v0"', "second read carries the tag");
+  eq(t.ui.snap, before, "304 leaves the snapshot untouched");
+  eq(/R-ONE/.test(t.holderFor("dashboard-list").textContent), true, "still drawn");
+  eq(t.ui.disconnected, false, "a 304 counts as a live read");
+});
+
+checkAsync("a changed snapshot after a 304 is rendered", async () => {
+  const stub = taggedPages(
+    snapshotWith([], { active: true }),
+    snapshotWith([request({ request_id: "R-LATER" })], { active: true })
+  );
+  const t = load(stub);
+  await t.refresh(true);
+  await t.refresh(false);
+  eq(/R-LATER/.test(t.holderFor("dashboard-list").textContent), true, "new data shown");
+  eq(stub.calls[1].sent, '"v0"', "request used the old tag");
+});
+
+checkAsync("a tag is never sent for a different view", async () => {
+  const stub = taggedPages(snapshotWith([request({ request_id: "R-ONE" })], { active: true }));
+  const t = load(stub);
+  await t.refresh(true);
+  t.ui.selected = "R-ONE";
+  await t.refresh(true);
+  eq(stub.calls[1].sent, null, "the home-view tag is not offered for the detail query");
+});
+
+checkAsync("a read that started before an action finished is discarded", async () => {
+  let release = null;
+  const gate = new Promise((r) => { release = r; });
+  const old = snapshotWith([request({ request_id: "R-OLD" })], { active: true });
+  const stub = async () => {
+    await gate;
+    return { ok: true, status: 200, text: async () => JSON.stringify(old) };
+  };
+  const t = load(stub);
+  const inflight = t.refresh(false);
+  t.ui.snap = snapshotWith([request({ request_id: "R-NEWER" })], { active: true });
+  t.ui.stateEpoch += 1; /* what post() does when its response lands */
+  release();
+  await inflight;
+  eq(/R-NEWER/.test(JSON.stringify(t.ui.snap)), true, "the newer state survives");
+});
+
+checkAsync("a read for a view the operator has left is discarded", async () => {
+  let release = null;
+  const gate = new Promise((r) => { release = r; });
+  const stub = async () => {
+    await gate;
+    return { ok: true, status: 200, text: async () => JSON.stringify(snapshotWith([], { active: true })) };
+  };
+  const t = load(stub);
+  const inflight = t.refresh(false);
+  t.ui.selected = "R-ELSEWHERE";
+  release();
+  await inflight;
+  eq(t.ui.snap, null, "the dashboard snapshot was not applied to the detail view");
+});
+
 (async () => {
   for (const [name, fn] of asyncChecks) {
     try {

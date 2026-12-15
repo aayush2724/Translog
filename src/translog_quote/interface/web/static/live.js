@@ -62,6 +62,9 @@ const ui = {
   busy: false,
   busyLabel: null,
   refreshing: false,
+  stateEpoch: 0,
+  etag: null,
+  etagQuery: null,
   refreshAgain: false,
   editing: false,
   error: null,
@@ -336,15 +339,26 @@ function stateKey(snap) {
   return JSON.stringify({ ...snap, poll: { ...snap.poll, last_checked_at: null } });
 }
 
-async function readAndRender(force) {
+function currentStateQuery() {
   const params = [];
   if (ui.selected) params.push(`request_id=${encodeURIComponent(ui.selected)}`);
   if (ui.selected && ui.archived) params.push("archived=1");
-  const query = params.length ? `?${params.join("&")}` : "";
+  return params.length ? `?${params.join("&")}` : "";
+}
+
+async function readAndRender(force) {
+  const query = currentStateQuery();
   let text = null;
+  /* A read is only applied if nothing newer has landed since it started: an
+     action's own response (stateEpoch) or a different view (query) makes it
+     stale, and a stale snapshot must never overwrite the fresher one. */
+  const epoch = ui.stateEpoch;
+  /* The tag belongs to one query on one page load, held in memory only. */
+  const headers = ui.etag && ui.etagQuery === query ? { "If-None-Match": ui.etag } : {};
   try {
-    const response = await fetch(`/api/live/state${query}`);
+    const response = await fetch(`/api/live/state${query}`, { headers, cache: "no-store" });
     if (response.status === 401) {
+      ui.etag = null;
       /* The session has expired or is absent. There is no browser popup any
          more — the desk sends the operator to its own sign-in page. */
       window.location.assign("/login");
@@ -354,6 +368,7 @@ async function readAndRender(force) {
       const failure = await response.json();
       if (failure.mailbox_unavailable) {
         ui.snap = null;
+        ui.etag = null;
         document.getElementById("loading-msg").hidden = true;
         document.getElementById("page-head").hidden = true;
         document.getElementById("dashboard-list").textContent = failure.error;
@@ -363,8 +378,23 @@ async function readAndRender(force) {
         return;
       }
     }
+    if (response.status === 304 && ui.snap && ui.etagQuery === query) {
+      /* Unchanged since the tag was issued: keep what is on screen. */
+      if (epoch !== ui.stateEpoch) return;
+      const wasDown = ui.disconnected;
+      ui.disconnected = false;
+      ui.lastUpdatedAt = new Date().toISOString();
+      if (force || wasDown) render();
+      else renderConnection();
+      return;
+    }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     text = await response.text();
+    const tag = response.headers && response.headers.get ? response.headers.get("ETag") : null;
+    if (epoch === ui.stateEpoch) {
+      ui.etag = tag;
+      ui.etagQuery = tag ? query : null;
+    }
   } catch (err) {
     /* The page could not reach the desk server — a restart, a deploy, a lost
        network. Nothing on screen is removed: it is marked as the last update
@@ -374,6 +404,10 @@ async function readAndRender(force) {
     return;
   }
 
+  if (epoch !== ui.stateEpoch || currentStateQuery() !== query) {
+    ui.etag = null;
+    return;
+  }
   const reconnected = ui.disconnected;
   ui.disconnected = false;
   ui.snap = JSON.parse(text);
@@ -399,12 +433,19 @@ function watchForChanges() {
      caller — a test, today — can wait for the redraw it caused instead of
      guessing how long one takes. */
   setInterval(() => {
-    if (ui.busy || ui.editing) return null;
+    /* A hidden tab is not looking: no request, no egress. */
+    if (document.hidden || ui.busy || ui.editing) return null;
     /* Catch a name that reached the field with no input event (autofill) even
        when nothing else changed and the view is therefore not rebuilt. */
     if (syncApprover && ui.view === "detail") syncApprover();
     return refresh(false);
   }, REFRESH_MS);
+  /* Back in view: catch up now rather than waiting for the next tick. The
+     overlap guard in refresh() drops it if a read is already in flight. */
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || ui.busy || ui.editing) return null;
+    return refresh(false);
+  });
 }
 
 async function post(action, body, label, requestId = ui.selected) {
@@ -442,6 +483,8 @@ async function post(action, body, label, requestId = ui.selected) {
       ui.error = payload.error || `Action failed (HTTP ${response.status})`;
     } else {
       ui.snap = payload;
+      ui.stateEpoch += 1;
+      ui.etag = null;
       ui.error = null;
     }
   } catch (err) {
