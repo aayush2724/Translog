@@ -2452,7 +2452,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 # The shared dashboard token (or no valid per-user session) proves no
                 # individual and no mailbox. A decision about customer correspondence
                 # needs both, so it is refused rather than accepted under a typed name.
-                payload: dict[str, object] = {
+                payload = {
                     "error": f"Sign in with your own account to {what}. "
                     "The shared password is not enough."
                 }
