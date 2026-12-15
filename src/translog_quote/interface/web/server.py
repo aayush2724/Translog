@@ -12,6 +12,8 @@ the static files are committed source with no templating step to leak into.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import hmac
 import http.cookies
 import json
@@ -617,6 +619,43 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
 #: nothing (no audit, no state, no email). Kept apart from `_LIVE_ACTIONS` so the
 #: list of things that *do* something stays exactly the human gates.
 _LIVE_READS: frozenset[str] = frozenset({"quotation/preview"})
+
+
+#: Below this size gzip saves nothing worth the CPU.
+_GZIP_MIN_BYTES = 1024
+
+
+def _accepts_gzip(header: str | None) -> bool:
+    """Whether an Accept-Encoding header allows gzip (q=0 forbids it)."""
+    for part in (header or "").split(","):
+        name, _, params = part.strip().partition(";")
+        if name.strip().lower() not in ("gzip", "x-gzip"):
+            continue
+        q = 1.0
+        for param in params.split(";"):
+            key, _, value = param.strip().partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        return q > 0
+    return False
+
+
+def _etag_matches(header: str | None, etag: str) -> bool:
+    """Weak comparison of an If-None-Match list against the current tag."""
+    if not header:
+        return False
+    for candidate in header.split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == etag:
+            return True
+    return False
 
 
 _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
@@ -1430,7 +1469,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                         snap["admin_summary"] = live_serialize.admin_mailboxes_summary(live)
             snap["is_admin"] = is_admin
             self._annotate_history(snap, live, slot)
-            self._send_json(snap)
+            self._send_state_json(snap)
             return
 
         if path == "/api/live/original":
@@ -2565,6 +2604,52 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             status=status,
             set_cookie=set_cookie,
         )
+
+    def _send_state_json(self, payload: dict[str, object]) -> None:
+        """Send the per-operator state snapshot with gzip and a conditional ETag.
+
+        Called only AFTER authentication, the mailbox-scope check and the
+        serialisation that applies the session's slot, admin flag and selected
+        request. The ETag is a digest of those exact response bytes, so it is
+        scoped by construction: two sessions share a tag only if they would
+        receive identical bytes, and a client can only present a tag for data it
+        was already shown. A 304 therefore reveals nothing a 200 would not.
+
+        The browser must not keep this on disk (`no-store`); the page holds the
+        tag in memory and sends `If-None-Match` itself.
+        """
+        raw = json.dumps(payload).encode("utf-8")
+        gzip_ok = len(raw) >= _GZIP_MIN_BYTES and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        # A strong tag names a byte sequence, and the gzip bytes differ from the
+        # identity bytes, so the encoding is part of the tag.
+        etag = '"' + hashlib.sha256(raw).hexdigest()[:32] + ('-gz"' if gzip_ok else '"')
+        extra = (
+            ("ETag", etag),
+            ("Cache-Control", "no-store"),
+            ("Vary", "Accept-Encoding, Cookie"),
+        )
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            for header, value in extra:
+                self.send_header(header, value)
+            for header, value in _SECURITY_HEADERS:
+                self.send_header(header, value)
+            self.end_headers()
+            return
+        body = raw
+        if gzip_ok:
+            body = gzip.compress(raw, compresslevel=6, mtime=0)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        if gzip_ok:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        for header, value in extra:
+            self.send_header(header, value)
+        for header, value in _SECURITY_HEADERS:
+            self.send_header(header, value)
+        self.end_headers()
+        self.wfile.write(body)
 
     def _reject_unauthenticated(self, path: str) -> None:
         """Refuse an unauthenticated GET in the shape the caller understands.
