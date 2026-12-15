@@ -2440,7 +2440,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # Authentication off is only ever meant for loopback development (startup
             # refuses a public bind without a password). If a public bind somehow has
             # none, an anonymous caller still must not decide customer correspondence.
-            payload = {"error": "unauthorized"}
+            payload: dict[str, object] = {"error": "unauthorized"}
             if original:
                 payload["reason"] = "original_unavailable"
             self._send_json(payload, status=403)
@@ -2452,7 +2452,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 # The shared dashboard token (or no valid per-user session) proves no
                 # individual and no mailbox. A decision about customer correspondence
                 # needs both, so it is refused rather than accepted under a typed name.
-                payload = {
+                payload: dict[str, object] = {
                     "error": f"Sign in with your own account to {what}. "
                     "The shared password is not enough."
                 }
