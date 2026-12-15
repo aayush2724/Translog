@@ -156,3 +156,52 @@ def test_other_endpoints_are_untouched(desk: DemoServer) -> None:
     assert status == 200
     assert "etag" not in headers
     assert "content-encoding" not in headers
+
+
+def test_304_carries_exactly_the_security_headers_of_the_200(desk: DemoServer) -> None:
+    cookie = _as(desk, "opa@example.com", {"Accept-Encoding": "gzip"})
+    _, full, _ = _get(desk, cookie)
+    status, short, _ = _get(desk, {**cookie, "If-None-Match": full["etag"]})
+    assert status == 304
+    from translog_quote.interface.web.server import _SECURITY_HEADERS
+
+    for name, value in _SECURITY_HEADERS:
+        assert full[name.lower()] == value
+        assert short[name.lower()] == value, f"{name} missing or different on the 304"
+    for forbidden in ("set-cookie", "content-type", "content-encoding"):
+        assert forbidden not in short
+
+
+def test_a_poll_timestamp_change_is_never_answered_with_a_304(desk: DemoServer) -> None:
+    """Liveness: the poll stamp is part of the body, so a fresh mailbox read
+    must reach the page rather than be hidden behind a 304."""
+    from datetime import UTC, datetime, timedelta
+
+    cookie = _as(desk, "opa@example.com")
+    _, first, _ = _get(desk, cookie)
+    # The snapshot's poll stamp is the aggregate desk session's, set by its poll.
+    session = desk.live
+    session.last_poll_at = (session.last_poll_at or datetime(2026, 12, 15, tzinfo=UTC)) + timedelta(
+        seconds=90
+    )
+    status, second, body = _get(desk, {**cookie, "If-None-Match": first["etag"]})
+    assert status == 200
+    assert second["etag"] != first["etag"]
+    assert session.last_poll_at.isoformat() in body.decode()
+    # and with no further change the very next conditional read is a 304
+    assert _get(desk, {**cookie, "If-None-Match": second["etag"]})[0] == 304
+
+
+def test_a_scope_change_invalidates_the_last_tag(
+    desk: DemoServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cookie = _as(desk, "opa@example.com")
+    _, headers, _ = _get(desk, cookie)
+    monkeypatch.setenv(USERS_VAR, '{"someone-else@example.com": {"slot": "account-b"}}')
+    desk.invalidate_roster_cache()
+    status, after, body = _get(desk, {**cookie, "If-None-Match": headers["etag"]})
+    # Whatever the baseline does with such a session (it is not changed here),
+    # a stale tag must never validate data the session can no longer see.
+    assert status != 304
+    assert after.get("etag") != headers["etag"]
+    assert b"R-PAD" not in body
