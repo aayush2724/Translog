@@ -182,6 +182,9 @@ def handler(username: str | None, *, slot: str | None = None):
             server_address=("0.0.0.0", 8080),
         ),
         _dashboard_credential=lambda: SimpleNamespace(key=KEY),
+        _roster_allows=lambda _user: (
+            True
+        ),  # the roster check is exercised in test_roster_session_revocation
         _session_slot=lambda: slot,
         _read_json=lambda: {"request_id": "g:R-1", "by": "Mallory", "expected_revision": "r"},
         _require_individual=lambda body: server.DemoRequestHandler._require_individual(stub, body),

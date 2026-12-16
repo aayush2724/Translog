@@ -1182,9 +1182,30 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         credential = self._dashboard_credential()
         if credential is None:
             return True
-        return _session_is_valid(
-            _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE), credential.key
-        )
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        if not _session_is_valid(cookie, credential.key):
+            return False
+        username = _session_username(cookie, credential.key)
+        if username is None:
+            # The all-accounts dashboard-token session carries no person; it is
+            # not tied to the roster and is limited elsewhere (never an individual).
+            return True
+        # A per-user session is only as good as the person's CURRENT roster entry.
+        # The cookie is stateless and outlives a removal, so the roster is asked
+        # on every request: a removed operator is signed out at once.
+        return self._roster_allows(username)
+
+    def _roster_allows(self, username: str) -> bool:
+        """Whether ``username`` is on the authoritative current roster with a
+        mailbox slot, the same bar sign-in applies (`_verify_operator`).
+
+        Read on every call, never answered from the cookie: the environment
+        roster (TRANSLOG_USERS) is re-read each time, so a removal there applies
+        on the very next request. The dynamic store is cached for at most 30 s
+        (one store read per window, not per request), so a removal made there
+        applies within that window; a failed store read reads as empty and so
+        fails closed for dynamic operators."""
+        return bool(self._demo.full_roster().get(username, {}).get("slot"))
 
     def _dashboard_credential(self) -> Credential | None:
         """The dashboard password as currently in force: rotated in the admin
@@ -2460,6 +2481,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                     payload["reason"] = "individual_session_required"
                 self._send_json(payload, status=403)
                 return False
+            if not self._roster_allows(username):
+                # Defence in depth: the request gate already refuses this, but a
+                # decision is attributed to a person, so it re-asks the roster.
+                self._send_json({"error": "unauthorized"}, status=401)
+                return False
             body["by"] = username
         return True
 
@@ -2497,7 +2523,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if credential is None:
             return not _binds_publicly(str(self._demo.server_address[0]))
         cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
-        return _session_username(cookie, credential.key) is not None
+        username = _session_username(cookie, credential.key)
+        return username is not None and self._roster_allows(username)
 
     def _do_live_original(self, query: str) -> None:
         """The customer message behind a held request, for the person deciding on it.
