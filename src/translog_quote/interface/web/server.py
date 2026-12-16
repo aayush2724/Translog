@@ -2401,7 +2401,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # Authentication off is only ever meant for loopback development (startup
             # refuses a public bind without a password). If a public bind somehow has
             # none, an anonymous caller still must not decide customer correspondence.
-            payload = {"error": "unauthorized"}
+            payload: dict[str, object] = {"error": "unauthorized"}
             if original:
                 payload["reason"] = "original_unavailable"
             self._send_json(payload, status=403)
