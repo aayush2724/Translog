@@ -6,9 +6,11 @@ variables and outbound sending are untouched.
 - Production baseline: `aabbb029c0c643a3986495c09840b79a69f043da` (web deployment `566f47ae`).
 - Code change: gzip, scoped ETag/304, hidden-tab pause, stale-read discard
   (`server.py`, `static/live.js`). Gzip level 6 is kept (see benchmark).
-- Previous production deployment, for rollback: `2117d90c132728c1d5549def99c4313f70b79ba2`
-  (Railway deployment `c93542f7`, status REMOVED). It exists on GitHub and is an
-  ancestor of the baseline (2 commits behind).
+- Immediate rollback target: `aabbb029c0c643a3986495c09840b79a69f043da` itself
+  (the current production deployment `566f47ae`, image digest recorded by Railway).
+  The older `2117d90c` (deployment `c93542f7`, REMOVED) is a fallback only.
+  The baseline commit message says "UNVALIDATED: static review only"; this release
+  adds no validation of the baseline, only of its own change.
 
 ## Release-process exception (not a passing gate)
 
@@ -58,20 +60,42 @@ and a throwaway `TRANSLOG_DASHBOARD_TOKEN`; reviewer login is
 `TRANSLOG_SMOKE_COOKIE` and `--allow-host`, and read CPU from the platform
 metrics over the same window.
 
+## Roster-removal finding (pre-existing, unchanged by this release)
+
+Synthetic fixtures (`tests/unit/test_roster_removal_scope.py`), run on both the
+baseline `aabbb029` and this release with identical results. An operator removed
+from `TRANSLOG_USERS` keeps a validly signed cookie until it expires (about a
+day); sessions are not checked against the roster.
+- Resolves to no mailbox (`_UNRESOLVED_SLOT`): `/api/live/state` and the archive
+  return empty scope; `original` and `quotation/preview` return 403; all 17
+  actions return 403 when they name a request of the former mailbox or of
+  another one (34 of 34 combinations). A stale ETag never validates (scope changes the body).
+- **Not slot-scoped, so still allowed (200):** `poll`, `automation/pause` and
+  `automation/resume`, which name no request. These are desk-wide controls open to
+  any signed-in operator by design, so a removed operator keeps them until the
+  cookie expires, and the `by` name is free text. Sending stays off in production.
+- Not caused or worsened by the egress change (same outcome on the baseline).
+  Suggested separate fix: treat a username absent from the full roster as
+  unauthenticated in `_authenticated()`. Not made here: it changes sign-in behaviour
+  and needs its own review.
+
 ## Rollback (rebuild-based)
 
-The old deployments are REMOVED, so there is no instant revert: a rollback is a
-rebuild of the previous commit on the web service only. Owner approval is
-required for it, as for any deploy.
+Target: `aabbb029c0c643a3986495c09840b79a69f043da`, on `translog-web` only. The old
+deployments are REMOVED, so there is no instant revert: a rollback is a rebuild of
+that commit. Owner approval is required, as for any deploy.
 
-1. Confirm the target: `git cat-file -t 2117d90c132728c1d5549def99c4313f70b79ba2`
-   (`commit`) and `git merge-base --is-ancestor 2117d90 aabbb029`.
-2. Deploy that exact commit to **translog-web only** by the same route the owner
-   used for the current deployment. Never touch `translog-worker`.
+1. Build inputs are identical between `aabbb029` and this release
+   (`deploy/`, `pyproject.toml`, `uv.lock`, `.dockerignore`: empty diff), so the
+   build uses the same Dockerfile, constraints and `web.railway.json`. A local
+   build of `Dockerfile.web` at `aabbb029` was run to prove it rebuilds.
+2. Deploy that exact commit to `translog-web` by the route the owner used for the
+   current deployment. No variable or service-setting change is needed. Never
+   touch `translog-worker`.
 3. Verify: `/health/ready`; `python -m translog_quote.ops.healthcheck --url <desk> --env-file .env.worker`;
-   logs show `Poll N done` roughly every 91 s; `TRANSLOG_GMAIL__SEND_ENABLED` is
-   still `false`; the worker deployment is still `368ebd59` on `1b2bfc0`.
-4. Compatibility: the change adds no stored state and no queue or Redis format,
-   so a rollback needs no data step. A tab open across the rollback keeps the
-   new page script; it sends `If-None-Match` and the old server ignores it and
-   answers 200 without an ETag, which the page handles (no tag is stored).
+   logs show `Poll N done` about every 91 s; `TRANSLOG_GMAIL__SEND_ENABLED` still
+   `false`; the worker deployment still `368ebd59` on `1b2bfc0`.
+4. Compatibility: no stored state, queue or Redis format changes, so no data step.
+   A tab open across the rollback keeps the new page script; it sends
+   `If-None-Match`, the old server ignores it and answers 200 without an ETag, and
+   the page stores no tag.
