@@ -487,6 +487,9 @@ def handler(username: str | None, *, slot: str | None = None, live: Any = None):
             server_address=("0.0.0.0", 8080),
         ),
         _dashboard_credential=lambda: SimpleNamespace(key=KEY),
+        _roster_allows=lambda _user: (
+            True
+        ),  # the roster check is exercised in test_roster_session_revocation
         _session_slot=lambda: slot,
         _live_history_scope_allows=lambda *a: True,
         _send_json=lambda payload, status=200: sent.append((payload, status)),

@@ -29,6 +29,9 @@ def handler(username: str | None, *, bind: str = "0.0.0.0"):
         headers={"Cookie": cookie} if cookie else {},
         _demo=SimpleNamespace(server_address=(bind, 8080)),
         _dashboard_credential=lambda: SimpleNamespace(key=KEY),
+        _roster_allows=lambda _user: (
+            True
+        ),  # the roster check is exercised in test_roster_session_revocation
         _send_json=lambda payload, status=200: sent.append((payload, status)),
         _require_individual=lambda body: server.DemoRequestHandler._require_individual(stub, body),
     )

@@ -308,9 +308,12 @@ def test_admin_role_shared_recovery_and_separate_admin_cookie_keep_existing_boun
     assert {r["account"] for r in report["requests"]} == set("efg")
     assert call(server, "GET", "/api/live/state", cookie=admin)[0] == 401
     assert call(server, "GET", "/api/admin/mailboxes", cookie=admin)[1]["slots"][0]["read_only"]
+    # A signed cookie for someone no longer on the roster is signed out (401) at
+    # once. It used to resolve to no mailbox and answer 503; the roster is now the
+    # authority on every request (see test_roster_session_revocation).
     assert (
         call(server, "GET", "/api/live/state", cookie=user_cookie("removed@example.invalid"))[0]
-        == 503
+        == 401
     )
     assert call(server, "GET", "/api/live/state")[0] == 401
     assert call(server, "GET", "/api/admin/handlers", cookie=f"{_ADMIN_COOKIE}=forged")[0] == 401
