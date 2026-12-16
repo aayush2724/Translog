@@ -135,3 +135,56 @@ login.
 1. Is production's dashboard password `env` or `admin` sourced? (admin console, read-only.)
 2. Is a hard cut at an off-hours deploy acceptable?
 3. Is the "sign everyone out" epoch (phase 2) wanted now or later?
+
+## 6. Design review (fail-closed startup, hard cut, trusted issuance, compatibility)
+
+Reviewed against `697b9e5`/`ff1db74`. The design in sections 2-3 stands; the review adds
+these requirements and corrections.
+
+**Fail-closed startup**
+- Today only a *missing* token on a public bind refuses to start; a short one logs a
+  warning (`_MIN_TOKEN_CHARS`). The new key must refuse in both cases on any non-loopback
+  bind: missing, under 32 bytes, or equal to the dashboard token, admin secret or
+  healthcheck token (extend `ops_summary.configured_token`'s distinctness rule to the key).
+- **Correction to the draft:** `_authenticated()` returns `True` when no dashboard
+  credential exists (`credential is None`). That "open when unconfigured" branch must be
+  keyed on the signing key and allowed on loopback only, or a public process with the key
+  unset would serve unauthenticated.
+- Length and distinctness can be checked; entropy cannot. The runbook must say how to
+  generate it (`python3 -c "import secrets; print(secrets.token_urlsafe(48))"`).
+- The key lives on `translog-web` only. Anyone who can read Railway variables can read
+  it, as they can read the Redis and Gmail secrets today; the gain is that it is never
+  typed, shared, or held by operator tooling, not that it is hidden from project admins.
+
+**Hard cut**
+- All v1 cookies fail verification at deploy, with no dual-accept window. Each operator
+  signs in once; pending requests and decisions are untouched (they live in Redis, not
+  in the cookie).
+- `/login` and the page already redirect a 401 to sign-in; the live page clears its
+  ETag on 401 (egress work), so no stale 304 can survive the cut.
+- Rollback to a v1 SHA restores v1 verification and ignores the extra variable.
+
+**Trusted issuance** (every minting site, so none is missed)
+`_mint_user_session`: `_verify_operator` (roster entry with a slot, then password hash)
+and `_do_signup`; `_mint_session`: shared sign-in (password, switch off) and the admin
+console. After the change `_mint_*` takes the signing key from one function and nothing
+else can reach it; tests assert there is no other caller.
+- Adjacent, pre-existing and out of scope: `_do_signup` lets the first claimant of a
+  roster email that has no password yet set it. Roster emails are not secret, so an
+  unclaimed account can be taken by anyone who can reach `/signup`. Worth a separate look.
+
+**Compatibility**
+- `Settings` uses `extra="ignore"` for the environment: loading with an unknown
+  `TRANSLOG_*` variable present was verified; a new variable cannot break startup.
+- `preview_guard.ALLOWED` must add the key for the hosted preview (staging change).
+- `deploy/railway/intake-predeploy-guard.py` pins a digest of all `TRANSLOG_*` settings.
+  Nothing in `deploy/` or `.github/` references it, but if a Railway dashboard predeploy
+  command does, adding the variable fails that guard: **owner to check the dashboard**.
+- The admin console cookie moves to a derived sub-key (not the admin secret itself), so a
+  leaked admin secret also stops being a forging key.
+- Admin-console "rotate dashboard password" currently signs everyone out; that tested
+  behaviour changes (section 2.5), so the console needs its own "sign out everyone" action
+  (the epoch) before the dashboard password stops being the revocation lever.
+
+**Verdict:** sound to implement as a separate, reviewed branch. Not required for the
+minimal fix, and not a substitute for rotating a weak or exposed token now.
