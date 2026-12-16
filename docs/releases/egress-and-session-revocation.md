@@ -36,7 +36,7 @@ automation-pause behaviour changes.
 
 A per-user cookie is stateless and used to outlive removal from the roster, so a
 removed operator kept every action that names no request (`poll`,
-`automation/pause`, `automation/resume`) until the cookie expired (about a day).
+`automation/pause`, `automation/resume`) until the cookie expired (12 hours).
 Every request now re-checks the cookie's operator against the CURRENT roster (same
 bar as sign-in: present, with a mailbox slot). A removed operator gets 401 on every
 protected route, with or without a previously valid `If-None-Match`.
