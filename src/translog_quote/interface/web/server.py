@@ -879,7 +879,7 @@ def _allowed_hosts() -> frozenset[str]:
 DASHBOARD_TOKEN_VAR = "TRANSLOG_DASHBOARD_TOKEN"  # noqa: S105 - env var name, not a secret
 
 #: The session cookie's name and lifetime. A finite expiry is signed *into* the
-#: cookie (see `_mint_session`), so an operator re-authenticates once a day
+#: cookie (see `_mint_session`), so an operator re-authenticates every 12 hours
 #: rather than holding an indefinite credential.
 _SESSION_COOKIE = "translog_session"  # noqa: S105 - cookie name, not a secret
 _SESSION_TTL_SECONDS = 12 * 3600
@@ -1187,9 +1187,13 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return False
         username = _session_username(cookie, credential.key)
         if username is None:
-            # The all-accounts dashboard-token session carries no person; it is
-            # not tied to the roster and is limited elsewhere (never an individual).
-            return True
+            # The all-accounts dashboard-token session carries no person and is not
+            # tied to the roster. It is honoured only while shared sign-in is still
+            # allowed: with TRANSLOG_DISABLE_SHARED_LOGIN set, every shared cookie
+            # (one issued earlier, or minted by anyone holding the signing key) is
+            # refused, so the switch means what it says. Individual sessions and the
+            # admin console's own cookie are unaffected.
+            return not _shared_login_disabled()
         # A per-user session is only as good as the person's CURRENT roster entry.
         # The cookie is stateless and outlives a removal, so the roster is asked
         # on every request: a removed operator is signed out at once.
