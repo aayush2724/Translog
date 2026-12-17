@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from tests.unit.seeded_login import seed_password
 from tests.unit.test_admin_routes import (
     admin_cookie,
     call,
@@ -29,8 +30,10 @@ STATIC_ROSTER = '{"alice@acme.com": {"slot": "account-a"}}'
 GOOD_PASSWORD = "a-long-enough-pass"  # noqa: S105 - test value
 
 
-def signup(srv: DemoServer, email: str, password: str) -> tuple[int, dict[str, Any], str | None]:
-    return call(srv, "POST", "/signup", {"username": email, "password": password})
+def sign_in(srv: DemoServer, email: str, password: str) -> tuple[int, dict[str, Any], str | None]:
+    """Seed a synthetic password for ``email`` and sign in through ``/login``."""
+    seed_password(srv, email, password)
+    return call(srv, "POST", "/login", {"username": email, "password": password})
 
 
 # --- FileRosterStore backend -------------------------------------------------------
@@ -119,7 +122,7 @@ def test_admin_role_is_parsed_only_from_the_static_roster(
 # --- signup gate with dynamic roster -----------------------------------------------
 
 
-def test_dynamic_roster_email_can_sign_up(
+def test_dynamic_roster_email_can_sign_in(
     server: DemoServer,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -128,20 +131,19 @@ def test_dynamic_roster_email_can_sign_up(
     server.roster_store.set_slot("carol@acme.com", "account-b")
     server.invalidate_roster_cache()
 
-    status, _, _ = signup(server, "carol@acme.com", GOOD_PASSWORD)
+    status, _, _ = sign_in(server, "carol@acme.com", GOOD_PASSWORD)
     assert status == 200
 
 
-def test_email_in_neither_roster_cannot_sign_up(
+def test_email_in_neither_roster_cannot_sign_in(
     server: DemoServer,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(USERS_VAR, STATIC_ROSTER)
     server.invalidate_roster_cache()
 
-    status, payload, _ = signup(server, "stranger@evil.com", GOOD_PASSWORD)
-    assert status == 403
-    assert "administrator" in str(payload["error"])
+    status, _, _ = sign_in(server, "stranger@evil.com", GOOD_PASSWORD)
+    assert status == 401
 
 
 # --- POST /api/admin/users/add -----------------------------------------------------
@@ -210,8 +212,8 @@ def test_roster_add_then_signup_works(
     )
     assert add_status == 200
 
-    # Cache is invalidated by the add route; carol should be able to sign up now.
-    status, _, _ = signup(server, "carol@acme.com", GOOD_PASSWORD)
+    # Cache is invalidated by the add route; carol should be able to sign in now.
+    status, _, _ = sign_in(server, "carol@acme.com", GOOD_PASSWORD)
     assert status == 200
 
 

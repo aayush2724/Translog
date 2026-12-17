@@ -27,9 +27,18 @@ def handler(username: str | None, *, bind: str = "0.0.0.0"):
         cookie = f"{server._SESSION_COOKIE}={server._mint_user_session(KEY, username)}"
     stub = SimpleNamespace(
         headers={"Cookie": cookie} if cookie else {},
-        _demo=SimpleNamespace(server_address=(bind, 8080)),
+        _demo=SimpleNamespace(server_address=(bind, 8080), session_floor=lambda _user: 0),
         _dashboard_credential=lambda: SimpleNamespace(key=KEY),
+        _roster_allows=lambda _user: (
+            True
+        ),  # the roster check is exercised in test_roster_session_revocation
+        _floor_unavailable=False,
+        _session_allows=lambda user, cookie: server.DemoRequestHandler._session_allows(
+            stub, user, cookie
+        ),
+        _send_unauthorized=lambda: server.DemoRequestHandler._send_unauthorized(stub),
         _send_json=lambda payload, status=200: sent.append((payload, status)),
+        _require_individual=lambda body: server.DemoRequestHandler._require_individual(stub, body),
     )
     return stub, sent
 

@@ -83,7 +83,7 @@
 
     <section id="roster-section" class="admin-card" aria-labelledby="roster-title">
       <h2 id="roster-title">Operator access</h2>
-      <p class="card-lead">Who can sign in to the quotation desk and which mailbox they see. Static entries come from Railway environment variables; dynamic entries are added here. Adding an operator only grants permission to sign up — they still choose their own password at <code>/signup</code>.</p>
+      <p class="card-lead">Who can sign in to the quotation desk and which mailbox they see. Static entries come from Railway environment variables; dynamic entries are added here. Self-service registration is temporarily closed, so a newly added operator cannot set a password yet.</p>
       <table class="handlers-table">
         <thead><tr><th>Email</th><th>Mailbox slot</th><th>Source</th><th>Password</th></tr></thead>
         <tbody id="roster-body"></tbody>
@@ -110,6 +110,7 @@
         <tbody id="handlers-body"></tbody>
       </table>
       <p id="handlers-empty" hidden>No requests yet.</p>
+      <nav id="handlers-pagination" class="handlers-pagination" aria-label="Who handled what pages"></nav>
     </section>
 
     <section class="admin-card audit-card" aria-labelledby="audit-title">
