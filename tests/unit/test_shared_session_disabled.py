@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 
 import pytest
-from tests.unit.test_admin_all_accounts_view import _signup_cookie
+from tests.unit.test_admin_all_accounts_view import _login_cookie
 from tests.unit.test_admin_console import ENV_ADMIN, ENV_DESK
 from tests.unit.test_admin_routes import (
     _cookie,
@@ -99,7 +99,7 @@ def test_poll_pause_and_resume_are_refused_and_change_nothing(
     issued = _shared_cookie(desk)
     monkeypatch.setenv(SHARED_LOGIN_OFF_VAR, "true")
     assert call(desk, "POST", f"/api/live/{name}", {"by": "Shared"}, cookie=issued)[0] == 401
-    opa = _signup_cookie(desk, "opa@example.com")
+    opa = _login_cookie(desk, "opa@example.com")
     _, state, _ = call(desk, "GET", "/api/live/state", cookie=opa)
     assert state["automation"]["state"] != "paused"
 
@@ -178,7 +178,7 @@ def test_individual_operators_are_unchanged_with_the_switch_on(
     desk: DemoServer,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    opa = _signup_cookie(desk, "opa@example.com")
+    opa = _login_cookie(desk, "opa@example.com")
     monkeypatch.setenv(SHARED_LOGIN_OFF_VAR, "true")
     status, state, _ = call(desk, "GET", "/api/live/state", cookie=opa)
     assert status == 200
@@ -195,7 +195,7 @@ def test_administrators_are_unchanged_with_the_switch_on(
     desk: DemoServer,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    boss = _signup_cookie(desk, "boss@example.com")
+    boss = _login_cookie(desk, "boss@example.com")
     monkeypatch.setenv(SHARED_LOGIN_OFF_VAR, "true")
     status, state, _ = call(desk, "GET", "/api/live/state", cookie=boss)
     assert status == 200

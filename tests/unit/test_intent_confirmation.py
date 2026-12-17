@@ -180,11 +180,17 @@ def handler(username: str | None, *, slot: str | None = None):
             poller=None,
             lock=__import__("threading").Lock(),
             server_address=("0.0.0.0", 8080),
+            session_floor=lambda _user: 0,
         ),
         _dashboard_credential=lambda: SimpleNamespace(key=KEY),
         _roster_allows=lambda _user: (
             True
         ),  # the roster check is exercised in test_roster_session_revocation
+        _floor_unavailable=False,
+        _session_allows=lambda user, cookie: server.DemoRequestHandler._session_allows(
+            stub, user, cookie
+        ),
+        _send_unauthorized=lambda: server.DemoRequestHandler._send_unauthorized(stub),
         _session_slot=lambda: slot,
         _read_json=lambda: {"request_id": "g:R-1", "by": "Mallory", "expected_revision": "r"},
         _require_individual=lambda body: server.DemoRequestHandler._require_individual(stub, body),

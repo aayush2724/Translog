@@ -512,30 +512,21 @@ async function loadHandlers() {
 
 /* ---- Operator access -------------------------------------------------------
    Shows who can sign in and their mailbox scope. Admin can add a new operator
-   (email + slot) here; the person still has to visit /signup to set a password.
+   (email + slot) here. Self-service signup and password reset are temporarily closed.
    Static entries (from TRANSLOG_USERS) are shown read-only. */
 
 admin.roster = { configured: false, entries: [] };
-admin.confirmingReset = null;
-
-async function resetPassword(email) {
-  const payload = await post("users/reset", { username: email },
-    `${email} password cleared — they can now visit /signup to set a new one.`);
-  admin.confirmingReset = null;
-  if (payload) await loadRoster();
-}
-
-function resetButton(email) {
-  if (document.body.dataset.maintenance === "true") return null;
-  if (admin.confirmingReset === email) {
-    const btn = el("button", { class: "btn btn-danger", type: "button" }, "Confirm reset");
-    btn.addEventListener("click", () => resetPassword(email));
-    const cancel = el("button", { class: "btn", type: "button", style: "margin-left:0.4rem" }, "Cancel");
-    cancel.addEventListener("click", () => { admin.confirmingReset = null; renderRoster(); });
-    return el("span", null, btn, cancel);
-  }
-  const btn = el("button", { class: "btn", type: "button" }, "Reset password");
-  btn.addEventListener("click", () => { admin.confirmingReset = email; renderRoster(); });
+/* Password reset is temporarily unavailable: the server refuses it (409) and clears
+   nothing while registration is closed, so the console shows a disabled control that
+   says so rather than a flow that cannot succeed. The server's refusal stays the
+   authority; this is only the honest label. */
+function resetButton() {
+  const btn = el("button", {
+    class: "btn",
+    type: "button",
+    title: "Password reset is temporarily unavailable while registration is closed.",
+  }, "Reset unavailable");
+  btn.disabled = true;
   return btn;
 }
 
@@ -547,7 +538,7 @@ function rosterEntryRow(entry) {
     el("td", { "data-label": "Email" }, entry.email),
     el("td", { "data-label": "Mailbox slot" }, entry.slot),
     el("td", { "data-label": "Source" }, sourcePill),
-    el("td", { "data-label": "Password" }, resetButton(entry.email)));
+    el("td", { "data-label": "Password" }, resetButton()));
 }
 
 function renderRoster() {
@@ -590,7 +581,7 @@ async function submitAddOperator(form) {
   const email = values.email.trim().toLowerCase();
   const payload = await post("users/add", { email, by: values.by.trim() }, null);
   if (payload && payload.ok) {
-    showNotice(`${email} added (${payload.slot}) — they can now visit /signup.`);
+    showNotice(`${email} added (${payload.slot}). Registration is temporarily closed, so they cannot set a password yet.`);
     form.reset();
     await loadRoster();
   }

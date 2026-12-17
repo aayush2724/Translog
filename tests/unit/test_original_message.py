@@ -485,11 +485,17 @@ def handler(username: str | None, *, slot: str | None = None, live: Any = None):
             live=live or SimpleNamespace(original_message=original_message),
             lock=__import__("threading").Lock(),
             server_address=("0.0.0.0", 8080),
+            session_floor=lambda _user: 0,
         ),
         _dashboard_credential=lambda: SimpleNamespace(key=KEY),
         _roster_allows=lambda _user: (
             True
         ),  # the roster check is exercised in test_roster_session_revocation
+        _floor_unavailable=False,
+        _session_allows=lambda user, cookie: server.DemoRequestHandler._session_allows(
+            stub, user, cookie
+        ),
+        _send_unauthorized=lambda: server.DemoRequestHandler._send_unauthorized(stub),
         _session_slot=lambda: slot,
         _live_history_scope_allows=lambda *a: True,
         _send_json=lambda payload, status=200: sent.append((payload, status)),

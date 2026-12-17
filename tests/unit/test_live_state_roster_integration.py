@@ -10,7 +10,7 @@ import gzip
 import json
 
 import pytest
-from tests.unit.test_admin_all_accounts_view import ROSTER, _signup_cookie
+from tests.unit.test_admin_all_accounts_view import ROSTER, _login_cookie
 from tests.unit.test_admin_console import ENV_DESK
 from tests.unit.test_admin_routes import (
     _cookie,
@@ -167,7 +167,7 @@ def test_dynamic_roster_30_second_window_then_401_with_the_same_tag(
     store.entries["dyn@example.com"] = "account-a"
     desk.roster_store = store  # type: ignore[assignment]
     desk.invalidate_roster_cache()
-    cookie = {"Cookie": _signup_cookie(desk, "dyn@example.com"), **GZ}
+    cookie = {"Cookie": _login_cookie(desk, "dyn@example.com"), **GZ}
     _, headers, _ = _get(desk, cookie)
     sent = {**cookie, "If-None-Match": headers["etag"]}
     assert _get(desk, sent)[0] == 304
@@ -185,7 +185,7 @@ def test_a_failed_dynamic_roster_read_is_401_not_304(desk: DemoServer) -> None: 
     store.entries["dyn@example.com"] = "account-a"
     desk.roster_store = store  # type: ignore[assignment]
     desk.invalidate_roster_cache()
-    cookie = {"Cookie": _signup_cookie(desk, "dyn@example.com"), **GZ}
+    cookie = {"Cookie": _login_cookie(desk, "dyn@example.com"), **GZ}
     _, headers, _ = _get(desk, cookie)
     store.entries.clear()  # the contract: a failed read comes back empty
     desk.invalidate_roster_cache()

@@ -11,8 +11,8 @@ from __future__ import annotations
 import pytest
 from tests.unit.test_admin_all_accounts_view import (
     ROSTER,
+    _login_cookie,
     _seed_two_accounts_with_a_handler,
-    _signup_cookie,
 )
 from tests.unit.test_admin_console import ENV_DESK
 from tests.unit.test_admin_routes import (
@@ -80,7 +80,7 @@ def test_every_live_action_is_covered() -> None:
 def test_removed_operator_is_refused_everywhere(
     desk: DemoServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cookie = _signup_cookie(desk, "opa@example.com")
+    cookie = _login_cookie(desk, "opa@example.com")
     assert call(desk, "GET", "/api/live/state", cookie=cookie)[0] == 200
     _set_roster(desk, monkeypatch, REMOVED_ROSTER)
     for method, path, body in _all_protected_requests(cookie):
@@ -92,13 +92,13 @@ def test_removed_operator_is_refused_everywhere(
 def test_removed_operator_cannot_pause_resume_or_poll(
     desk: DemoServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cookie = _signup_cookie(desk, "opa@example.com")
+    cookie = _login_cookie(desk, "opa@example.com")
     _set_roster(desk, monkeypatch, REMOVED_ROSTER)
     for name in ("poll", "automation/pause", "automation/resume"):
         status, _, _ = call(desk, "POST", f"/api/live/{name}", {"by": "Removed"}, cookie=cookie)
         assert status == 401, name
     # and the desk's automation was not left paused by anyone
-    boss = _signup_cookie(desk, "boss@example.com")
+    boss = _login_cookie(desk, "boss@example.com")
     _, state, _ = call(desk, "GET", "/api/live/state", cookie=boss)
     assert state["automation"]["state"] != "paused"
 
@@ -106,7 +106,7 @@ def test_removed_operator_cannot_pause_resume_or_poll(
 def test_removal_takes_effect_on_the_next_request_and_re_adding_restores(
     desk: DemoServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cookie = _signup_cookie(desk, "opa@example.com")
+    cookie = _login_cookie(desk, "opa@example.com")
     _set_roster(desk, monkeypatch, REMOVED_ROSTER)
     assert call(desk, "GET", "/api/live/state", cookie=cookie)[0] == 401
     _set_roster(desk, monkeypatch, ROSTER)
@@ -118,13 +118,13 @@ def test_removal_takes_effect_on_the_next_request_and_re_adding_restores(
 def test_a_roster_entry_that_lost_its_slot_is_refused_like_sign_in(
     desk: DemoServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cookie = _signup_cookie(desk, "opa@example.com")
+    cookie = _login_cookie(desk, "opa@example.com")
     _set_roster(desk, monkeypatch, '{"opa@example.com": {"slot": ""}}')
     assert call(desk, "GET", "/api/live/state", cookie=cookie)[0] == 401
 
 
 def test_active_operator_is_unchanged(desk: DemoServer) -> None:
-    cookie = _signup_cookie(desk, "opa@example.com")
+    cookie = _login_cookie(desk, "opa@example.com")
     status, state, _ = call(desk, "GET", "/api/live/state", cookie=cookie)
     assert status == 200
     assert state["is_admin"] is False
@@ -142,7 +142,7 @@ def test_active_operator_is_unchanged(desk: DemoServer) -> None:
 def test_active_operator_keeps_mailbox_scope_on_every_request_action(
     desk: DemoServer, name: str
 ) -> None:
-    cookie = _signup_cookie(desk, "opa@example.com")
+    cookie = _login_cookie(desk, "opa@example.com")
     body = {"by": "Opa", "reason": "synthetic"}
     # another mailbox's request: refused by scope, as before
     assert (
@@ -162,8 +162,8 @@ def test_active_operator_keeps_mailbox_scope_on_every_request_action(
 def test_administrator_is_unchanged_and_survives_another_removal(
     desk: DemoServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    boss = _signup_cookie(desk, "boss@example.com")
-    opa = _signup_cookie(desk, "opa@example.com")
+    boss = _login_cookie(desk, "boss@example.com")
+    opa = _login_cookie(desk, "opa@example.com")
     _set_roster(desk, monkeypatch, REMOVED_ROSTER)
     assert call(desk, "GET", "/api/live/state", cookie=opa)[0] == 401
     status, state, _ = call(desk, "GET", "/api/live/state", cookie=boss)
@@ -177,7 +177,7 @@ def test_administrator_is_unchanged_and_survives_another_removal(
 def test_demoting_an_administrator_applies_at_once(
     desk: DemoServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    boss = _signup_cookie(desk, "boss@example.com")
+    boss = _login_cookie(desk, "boss@example.com")
     _set_roster(desk, monkeypatch, '{"boss@example.com": {"slot": "account-b"}}')
     status, state, _ = call(desk, "GET", "/api/live/state", cookie=boss)
     assert status == 200
@@ -187,7 +187,7 @@ def test_demoting_an_administrator_applies_at_once(
 def test_slot_change_rescopes_the_session_at_once(
     desk: DemoServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cookie = _signup_cookie(desk, "opa@example.com")
+    cookie = _login_cookie(desk, "opa@example.com")
     _set_roster(desk, monkeypatch, '{"opa@example.com": {"slot": "account-b"}}')
     status, state, _ = call(desk, "GET", "/api/live/state", cookie=cookie)
     assert status == 200
@@ -228,7 +228,7 @@ def test_shared_login_switch_is_unchanged(
     monkeypatch.setenv(SHARED_LOGIN_OFF_VAR, "true")
     assert call(desk, "POST", "/login", {"password": ENV_DESK})[0] == 401
     # a named operator still signs in, and a removed one cannot
-    cookie = _signup_cookie(desk, "opa@example.com")
+    cookie = _login_cookie(desk, "opa@example.com")
     assert call(desk, "GET", "/api/live/state", cookie=cookie)[0] == 200
     _set_roster(desk, monkeypatch, REMOVED_ROSTER)
     assert call(desk, "GET", "/api/live/state", cookie=cookie)[0] == 401
@@ -239,7 +239,7 @@ def test_shared_login_switch_is_unchanged(
 
 
 def test_tampered_forged_and_missing_cookies_are_still_refused(desk: DemoServer) -> None:
-    cookie = _signup_cookie(desk, "opa@example.com")
+    cookie = _login_cookie(desk, "opa@example.com")
     payload, signature = cookie.split("=", 1)[1].rsplit(".", 1)
     expiry = payload.split(".", 1)[0]
     # a valid signature for opa re-used under another (roster) identity
@@ -268,7 +268,7 @@ def test_dynamic_roster_removal_applies_when_its_cache_turns_over(
     store.entries["dyn@example.com"] = "account-a"
     desk.roster_store = store  # type: ignore[assignment]
     desk.invalidate_roster_cache()
-    cookie = _signup_cookie(desk, "dyn@example.com")
+    cookie = _login_cookie(desk, "dyn@example.com")
     assert call(desk, "GET", "/api/live/state", cookie=cookie)[0] == 200
     del store.entries["dyn@example.com"]
     # The dynamic roster is cached for at most 30 s (one Redis read per window,
@@ -293,10 +293,10 @@ def test_a_failed_dynamic_roster_read_fails_closed_for_dynamic_operators(
     store.entries["dyn@example.com"] = "account-a"
     desk.roster_store = store  # type: ignore[assignment]
     desk.invalidate_roster_cache()
-    cookie = _signup_cookie(desk, "dyn@example.com")
+    cookie = _login_cookie(desk, "dyn@example.com")
     desk.roster_store = _Down()  # type: ignore[assignment]
     desk.invalidate_roster_cache()
     assert call(desk, "GET", "/api/live/state", cookie=cookie)[0] == 401
     # while a static (environment) operator is unaffected by the store being down
-    opa = _signup_cookie(desk, "opa@example.com")
+    opa = _login_cookie(desk, "opa@example.com")
     assert call(desk, "GET", "/api/live/state", cookie=opa)[0] == 200

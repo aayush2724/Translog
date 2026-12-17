@@ -219,6 +219,9 @@ class _Users:
     def clear(self, username: str) -> None:
         self.records.pop(username, None)
 
+    def session_floor(self, username: str) -> int:
+        return 0
+
 
 def _emails(now: datetime, *, originals: bool = False) -> list[RawEmail]:
     rows = (

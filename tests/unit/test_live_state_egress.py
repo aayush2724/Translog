@@ -15,8 +15,8 @@ import pytest
 from tests.unit.test_admin_all_accounts_view import (
     ROSTER,
     _enquiry,
+    _login_cookie,
     _seed_two_accounts_with_a_handler,
-    _signup_cookie,
 )
 from tests.unit.test_admin_routes import (
     offline,  # noqa: F401 - autouse fixture sets the desk/admin tokens and stubs bootstrap
@@ -53,7 +53,7 @@ def desk(server: DemoServer, monkeypatch: pytest.MonkeyPatch) -> DemoServer:  # 
 
 
 def _as(desk: DemoServer, email: str, extra: dict[str, str] | None = None) -> dict[str, str]:
-    return {"Cookie": _signup_cookie(desk, email), **(extra or {})}
+    return {"Cookie": _login_cookie(desk, email), **(extra or {})}
 
 
 def test_gzip_body_decodes_to_the_identity_body(desk: DemoServer) -> None:

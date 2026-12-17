@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from tests.unit.seeded_login import login_cookie
 from tests.unit.test_admin_routes import (
     ENV_ADMIN,
     _cookie,
@@ -71,12 +72,8 @@ def _seed_two_accounts_with_a_handler(server: DemoServer) -> None:  # noqa: F811
         )
 
 
-def _signup_cookie(server: DemoServer, email: str) -> str:  # noqa: F811
-    status, payload, set_cookie = call(
-        server, "POST", "/signup", {"username": email, "password": GOOD_PASSWORD}
-    )
-    assert status == 200, f"signup for {email} failed ({status}): {payload}"
-    return _cookie(set_cookie)
+def _login_cookie(server: DemoServer, email: str) -> str:  # noqa: F811
+    return login_cookie(server, email, GOOD_PASSWORD)
 
 
 def test_admin_desk_is_own_slot_while_the_archive_sees_every_mailbox(
@@ -87,7 +84,7 @@ def test_admin_desk_is_own_slot_while_the_archive_sees_every_mailbox(
     server.invalidate_roster_cache()
     _seed_two_accounts_with_a_handler(server)
 
-    cookie = _signup_cookie(server, "boss@example.com")
+    cookie = _login_cookie(server, "boss@example.com")
     status, payload, _ = call(server, "GET", "/api/live/state", cookie=cookie)
 
     assert status == 200
@@ -118,7 +115,7 @@ def test_a_normal_operator_reads_only_their_slot_and_no_handler_column(
     server.invalidate_roster_cache()
     _seed_two_accounts_with_a_handler(server)
 
-    cookie = _signup_cookie(server, "opa@example.com")
+    cookie = _login_cookie(server, "opa@example.com")
     status, payload, _ = call(server, "GET", "/api/live/state", cookie=cookie)
 
     assert status == 200
@@ -142,7 +139,7 @@ def test_maintenance_login_keeps_existing_roles_and_blocks_workflow_writes(
     monkeypatch.setenv(USERS_VAR, ROSTER)
     _seed_two_accounts_with_a_handler(server)
     for name in ("opa@example.com", "boss@example.com"):
-        _signup_cookie(server, name)
+        _login_cookie(server, name)
     server.maintenance_read_only = True
 
     missing = server.live.sessions.pop("account-b")
@@ -223,7 +220,7 @@ def test_admin_mailbox_summary_reconciles_with_the_archive(
     pending_id = "account-a:R-UNSTAMPED"
     desk.sessions["account-a"].requests[pending_id] = _enquiry(pending_id)
 
-    cookie = _signup_cookie(server, "boss@example.com")
+    cookie = _login_cookie(server, "boss@example.com")
     with monkeypatch.context() as patch:
         if frozen:
             patch.setattr(server, "poller", SimpleNamespace(frozen_session=_make_frozen(desk)))
@@ -272,7 +269,7 @@ def test_marking_another_mailboxs_request_unresolved_is_refused(
     _seed_two_accounts_with_a_handler(server)
     other = "account-b:R-GMAIL-b"
     server.live.sessions["account-b"].requests[other].state = RequestState.QUOTATION_SENT
-    cookie = _signup_cookie(server, "opa@example.com")  # account-a only
+    cookie = _login_cookie(server, "opa@example.com")  # account-a only
 
     status, payload, _ = call(
         server,
@@ -297,7 +294,7 @@ def test_the_admin_archive_offers_mark_unresolved_only_on_their_own_mailbox(
     for account in ("account-a", "account-b"):
         request = server.live.sessions[account].requests[f"{account}:R-GMAIL-{account[-1]}"]
         request.state = RequestState.QUOTATION_SENT
-    cookie = _signup_cookie(server, "boss@example.com")  # admin, slot account-b
+    cookie = _login_cookie(server, "boss@example.com")  # admin, slot account-b
 
     status, archive, _ = call(server, "GET", "/api/live/archive?stage=completed", cookie=cookie)
     assert status == 200
