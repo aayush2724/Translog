@@ -198,7 +198,11 @@ def _settings() -> Settings:
 
 
 def replay_case(
-    case: ConversationCase, *, rate_search_active: bool = True, engine: bool = False
+    case: ConversationCase,
+    *,
+    rate_search_active: bool = True,
+    engine: bool = False,
+    intent_decider: Any = None,
 ) -> CaseRun:
     """Replay one case.
 
@@ -219,6 +223,7 @@ def replay_case(
         store=store,
         extractor=extractor,
         clock=clock,
+        intent_decider=intent_decider,
     )
     company = frozenset(d.casefold() for d in case.mailbox.company_domains)
 

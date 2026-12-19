@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from translog_quote.config import Settings, load_settings
 from translog_quote.config.settings import is_valid_account_id
@@ -69,6 +69,7 @@ __all__ = [
     "build_gmail_email_source",
     "build_hosted_credential_store",
     "build_inbound_router",
+    "build_intent_shadow_decider",
     "build_rate_provider",
     "build_fixed_clock",
     "build_system_clock",
@@ -393,6 +394,52 @@ def build_conversation_observer(settings: Settings) -> Any:
     from translog_quote.adapters.extraction.factory import build_openrouter_observer
 
     return build_openrouter_observer(settings)
+
+
+def build_intent_shadow_decider(
+    *,
+    observer: Any,
+    sink: Callable[[Any], None],
+    clock: ClockPort,
+    employees: Mapping[str, str] | None = None,
+    company_domains: tuple[str, ...] = (),
+    max_model_calls_per_day: int = 0,
+    scope: Literal["uncertain", "all"] = "uncertain",
+) -> Any:
+    """M5-S1: the candidate intent engine beside regex, which stays authoritative.
+
+    Only the offline evaluation and tests call this; no live path does (a test
+    checks). Without an observer the candidate records ``unavailable`` rather
+    than guessing. The result never reaches the router's decision: see
+    ``ShadowIntentDecider``."""
+    from translog_quote.domain.conversation.roles import IdentityRegistry
+    from translog_quote.errors import TransientFailure
+    from translog_quote.pipeline.intent_decider import (
+        CandidateIntentDecider,
+        LegacyIntentDecider,
+        ShadowIntentDecider,
+    )
+
+    class _NoModel:
+        model_id = ""
+
+        def observe_conversation(self, view: Any) -> Any:
+            raise TransientFailure("No conversation model is configured")
+
+    return ShadowIntentDecider(
+        live=LegacyIntentDecider(),
+        candidate=CandidateIntentDecider(
+            observer=observer or _NoModel(),
+            registry=IdentityRegistry(
+                employees={k.casefold(): v.casefold() for k, v in (employees or {}).items()},
+                company_domains=frozenset(d.casefold() for d in company_domains),
+            ),
+        ),
+        sink=sink,
+        clock=lambda: clock.now(),
+        max_model_calls_per_day=max_model_calls_per_day,
+        scope=scope,
+    )
 
 
 def build_memory_store() -> StorePort:
