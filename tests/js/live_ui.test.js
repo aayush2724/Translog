@@ -132,7 +132,7 @@ function load(fetchStub, options) {
     " renderDashboard, renderTimeline, render, post, sectionRates, refresh, document," +
     " watchForChanges, REFRESH_MS, renderDetail, nextStep, sectionManualReview, sectionAmbiguous," +
     " sectionShipment, sectionMerged, formatPrice, sectionQuotation, mailboxDownBanner," +
-    " automationPanel, renderLiveIndicator, loadArchive, requestCard," +
+    " automationPanel, renderLiveIndicator, loadArchive, requestCard, sectionEnquiry, originalBlock, loadOriginal," +
     " syncApprover: () => syncApprover && syncApprover()," +
     " holderFor: (id) => document.getElementById(id) };";
   vm.runInContext(source, context);
@@ -515,7 +515,8 @@ check("the dashboard shows this session's requests under a named Active band", (
   eq(/R-NEW/.test(text), true, "the request is on the page");
   eq(/Earlier enquiries/.test(text), false, "no band of historical work exists any more");
   eq(/request\(s\)/.test(text), false, "no legacy 'N request(s)' counter");
-  eq(bandHeadings(t.holderFor("dashboard-list")).length, 1, "one band heading: Active");
+  eq(bandHeadings(t.holderFor("dashboard-list")).join("|"), "Pending|Needs confirmation",
+    "the on-desk bands: Pending, and Needs confirmation as its own tab");
   eq(activeCount(t.holderFor("dashboard-list")), "1", "the Active band is labelled with its count");
 });
 
@@ -548,7 +549,8 @@ check("a non-enquiry is never rendered — unrelated mail is filtered upstream",
   t.renderDashboard();
   const text = t.holderFor("dashboard-list").textContent;
 
-  eq(bandHeadings(t.holderFor("dashboard-list")).length, 1, "only the Active band — no 'Other messages' band");
+  eq(bandHeadings(t.holderFor("dashboard-list")).join("|"), "Pending|Needs confirmation",
+    "no 'Other messages' band");
   eq(activeCount(t.holderFor("dashboard-list")), "1", "only the one enquiry is counted in the Active band");
   eq(/R-1/.test(text), true, "the enquiry is shown");
   eq(/R-2/.test(text), false, "the non-enquiry is not exposed");
@@ -1558,6 +1560,278 @@ checkAsync("manual email: Send posts the live subject and body with the operator
   eq(t.ui.manualEmail["R-1"], undefined, "draft cleared after a successful send");
 });
 
+const held = (extra) => manualReviewDetail(Object.assign({
+  intent_review_required: true, intent_decision_open: true, counted: false, review_revision: "rev-1",
+}, extra || {}));
+const confirmButton = (section) => section.find((n) => isButton(n) && /Confirm as enquiry/.test(n.textContent));
+
+/* ---- the original customer message above the decision ---- */
+
+const FOUND_ORIGINAL = {
+  status: "found", source: "gmail", from: "client@example.com", subject: "Quote please",
+  received_at: "2026-12-01T09:30:00+00:00", body_text: "Hello,\n500 kg to JFK\n\nThanks",
+  body_truncated: false, attachments: [], message: null,
+  gmail_url: "https://mail.google.com/mail/?authuser=desk@example.com#all/18f0a1b2c3d4e5f6",
+  gmail_search_url: "https://mail.google.com/mail/?authuser=desk@example.com#search/rfc822msgid%3Ax",
+};
+function originalFetch(answer, calls) {
+  return (url) => {
+    calls.push(url);
+    return Promise.resolve({
+      ok: answer.ok !== false, status: answer.status || 200, json: () => Promise.resolve(answer.body),
+    });
+  };
+}
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+const withOriginal = (t, state) => { t.ui.original = Object.assign({ id: "R-1" }, state); };
+const heldFor = (extra) => held(Object.assign({ request_id: "R-1" }, extra || {}));
+/* A held request's snapshot carries sender, subject and time but no body, so its first card is the original. */
+const WITHHELD = { from: "client@example.com", subject: "Quote please", received_at: "2026-12-01T09:30:00+00:00", body_text: null, body_withheld: true };
+const originalCardOf = (t, extra) => t.sectionEnquiry(heldFor(Object.assign({ enquiry: WITHHELD }, extra || {})));
+const cardTitles = (t) => t.holderFor("sections").findAll((n) => n.tagName === "h2").map((n) => n.textContent);
+
+checkAsync("original message: an eligible held request is looked up once on opening, not on the refresh tick", async () => {
+  const calls = [];
+  const t = load(originalFetch({ body: FOUND_ORIGINAL }, calls));
+  const detail = heldFor({ status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" }, headline: "h", timeline: [],
+    shipment: [], validation: { is_valid: true, issues: [] }, cargo_warnings: [], merged: [], carried: [], late_messages: [] });
+  t.ui.view = "detail"; t.ui.selected = "R-1";
+  t.ui.snap = Object.assign(snapshotWith([], {}), { selected: detail });
+  t.renderDetail();
+  eq(calls.length, 1, "one lookup when the request is opened");
+  eq(calls[0], "/api/live/original?request_id=R-1", "for that request only, id in the query, nothing else");
+  await settle();
+  t.renderDetail(); t.renderDetail();
+  eq(calls.length, 1, "refreshes re-render from memory and never fetch again");
+  t.ui.snap = Object.assign(snapshotWith([], {}), { selected: Object.assign({}, detail, { request_id: "R-2" }) });
+  t.ui.selected = "R-2";
+  t.renderDetail();
+  eq(calls.length, 2, "another request is another lookup");
+});
+
+check("original message: nothing is fetched or shown for a request that is not awaiting the decision", () => {
+  const calls = [];
+  const t = load(originalFetch({ body: FOUND_ORIGINAL }, calls));
+  const detail = manualReviewDetail({ request_id: "R-1", headline: "h", timeline: [], intent_decision_open: false,
+    shipment: [], validation: { is_valid: true, issues: [] }, cargo_warnings: [], merged: [], carried: [], late_messages: [],
+    status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } });
+  t.ui.view = "detail"; t.ui.selected = "R-1";
+  t.ui.snap = Object.assign(snapshotWith([], {}), { selected: detail });
+  t.renderDetail();
+  eq(calls.length, 0, "no lookup");
+  eq(/Original customer message/.test(t.sectionManualReview(detail).textContent), false, "no panel in the manual review card");
+  eq(t.sectionEnquiry(Object.assign({}, detail, { enquiry: WITHHELD })), null, "and no original card for a request not awaiting the decision");
+});
+
+check("original message: sender, subject, time and text form the first card, line breaks kept", () => {
+  const t = load();
+  withOriginal(t, { status: "done", data: FOUND_ORIGINAL });
+  const section = originalCardOf(t);
+  const text = section.textContent;
+  eq(text.indexOf("Original customer message") > -1, true, "the card");
+  eq(/Confirm as enquiry/.test(text), false, "the decision is not part of it");
+  eq(/client@example\.com/.test(text) && /Quote please/.test(text), true, "sender and subject");
+  eq(/2026/.test(text), true, "the time");
+  const body = section.find((n) => n.tagName === "pre" && n.className === "email-body");
+  eq(body.textContent, "Hello,\n500 kg to JFK\n\nThanks", "text kept verbatim in a pre, so the line breaks survive");
+  const link = section.find((n) => n.tagName === "a");
+  eq(link.textContent, "Open in Gmail", "the verified message link");
+  eq(link.attrs.rel, "noopener noreferrer", "opens without a window.opener or referrer");
+});
+
+checkAsync("original message: a held request shows the original, then the shipment, then Manual review with the decision", async () => {
+  const t = load(originalFetch({ body: FOUND_ORIGINAL }, []));
+  const detail = heldFor({ enquiry: WITHHELD, status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" }, headline: "h", timeline: [],
+    shipment: [], validation: { is_valid: true, issues: [] }, cargo_warnings: [], merged: [], carried: [], late_messages: [] });
+  t.ui.view = "detail"; t.ui.selected = "R-1";
+  t.ui.snap = Object.assign(snapshotWith([], {}), { selected: detail });
+  t.renderDetail(); await settle(); t.renderDetail();
+  const titles = cardTitles(t);
+  eq(titles.indexOf("Original customer message"), 0, "the original is first: " + titles.join(" | "));
+  eq(titles.indexOf("Extracted shipment"), 1, "then the extracted shipment");
+  eq(titles.indexOf("Manual review required"), 2, "then the manual review");
+  const sections = t.holderFor("sections");
+  eq(sections.find((n) => n.tagName === "pre" && n.className === "email-body").textContent, "Hello,\n500 kg to JFK\n\nThanks", "full text shown");
+  eq(confirmButton(sections) !== null, true, "Confirm as enquiry is still offered");
+  eq(sections.find((n) => isButton(n) && /Not an enquiry/.test(n.textContent)) !== null, true, "and Not an enquiry");
+  eq(/Original customer message/.test(t.sectionManualReview(detail).textContent), false, "not repeated inside manual review");
+});
+
+check("original message: customer HTML and script text is rendered as inert text", () => {
+  const t = load();
+  const evil = "<script>alert(1)</script><img src=x onerror=alert(2)><a href='javascript:alert(3)'>x</a>";
+  withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, {
+    body_text: evil, subject: "<b onclick=x()>Subject</b>", from: "<i>a@b.c</i>",
+    attachments: ["<img src=x onerror=1>.pdf"] }) });
+  const section = originalCardOf(t);
+  eq(section.find((n) => n.tagName === "script") , null, "no script element");
+  eq(section.find((n) => n.tagName === "img"), null, "no image element");
+  eq(section.find((n) => n.tagName === "b" || n.tagName === "i"), null, "no markup from header text");
+  eq(section.findAll((n) => n.tagName === "a").every((a) => /^https:\/\/mail\.google\.com\//.test(a.attrs.href)), true,
+    "the only links are Gmail's, none from the message");
+  eq(section.textContent.includes(evil), true, "the markup is shown as the characters it is");
+});
+
+check("original message: a Gmail link is shown only if it is a vetted Gmail URL", () => {
+  const t = load();
+  for (const bad of ["javascript:alert(1)", "https://evil.example/mail/?authuser=a#all/1",
+                     "https://mail.google.com/mail/?authuser=a#all/1\" onmouseover=\"x", "http://mail.google.com/mail/?authuser=a#all/1"]) {
+    withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, { gmail_url: bad, gmail_search_url: bad }) });
+    eq(originalCardOf(t).find((n) => n.tagName === "a"), null, `no link for ${bad}`);
+  }
+  withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, { gmail_url: null }) });
+  eq(originalCardOf(t).find((n) => n.tagName === "a").textContent, "Search for it in Gmail", "falls back to the search");
+});
+
+check("original message: unavailable says so, invents no text and keeps the way to Gmail", () => {
+  const t = load();
+  withOriginal(t, { status: "done", data: { status: "unavailable", reason: "not_found", message: "The original was not found in this mailbox. It may have been moved.",
+    attachments: [], gmail_url: null, gmail_search_url: FOUND_ORIGINAL.gmail_search_url } });
+  const section = originalCardOf(t);
+  eq(/original was not found/.test(section.textContent), true, "says it is unavailable");
+  eq(section.find((n) => n.tagName === "pre" && n.className === "email-body"), null, "no body shown");
+  eq(section.find((n) => n.tagName === "a").textContent, "Search for it in Gmail", "the scoped search link");
+  eq(confirmButton(t.sectionManualReview(heldFor())) !== null, true, "the decision stays available");
+  withOriginal(t, { status: "done", data: { status: "unavailable", reason: "gmail_unavailable", message: "Gmail could not be reached just now. Try again in a moment.", attachments: [] } });
+  eq(originalCardOf(t).find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, true, "a retry when Gmail was the problem");
+});
+
+check("original message: attachment-only mail has no text, lists the files and says it was not opened", () => {
+  const t = load();
+  withOriginal(t, { status: "done", data: Object.assign({}, FOUND_ORIGINAL, { body_text: "", attachments: ["rfq.pdf"],
+    message: "This message carries no readable text: it has attachments, listed below. Open it in Gmail to read it." }) });
+  const section = originalCardOf(t);
+  eq(section.find((n) => n.tagName === "pre" && n.className === "email-body"), null, "no empty body box");
+  eq(/no readable text/.test(section.textContent) && /rfq\.pdf/.test(section.textContent), true, "explains and lists");
+  eq(/not opened/.test(section.textContent), true, "the files were not opened");
+});
+
+checkAsync("original message: refusal reasons are distinct and server text is not displayed", async () => {
+  const cases = [
+    [403, "individual_session_required", "Sign in with your own account", false],
+    [403, "original_unavailable", "unavailable to this account", false],
+    [403, "unknown", "Access to the original message was denied", false],
+    [401, "", "Your session is no longer valid", false],
+    [409, "", "The request or your access changed", true],
+    [500, "", "The original message could not be loaded", true],
+  ];
+  for (const [status, reason, expected, retry] of cases) {
+    const t = load(originalFetch({ ok: false, status, body: { reason, error: "sensitive server text" } }, []));
+    await t.loadOriginal("R-1");
+    const section = originalCardOf(t);
+    eq(section.textContent.includes(expected), true, `message for ${status} ${reason}`);
+    eq(section.textContent.includes("sensitive server text"), false, "server text is not displayed");
+    eq(section.find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, retry, "retry availability");
+  }
+  const t = load();
+  withOriginal(t, { status: "error", code: 0 });
+  eq(originalCardOf(t).find((n) => isButton(n) && /Try again/.test(n.textContent)) !== null, true, "a network failure can be retried");
+});
+
+check("original message: a held request's snapshot card carries no body, so no Client email card is built", () => {
+  const t = load();
+  const mail = { from: "client@example.com", subject: "s", received_at: "2026-12-01T09:30:00+00:00", body_text: null, body_withheld: true };
+  eq(t.sectionEnquiry({ enquiry: mail, latest_email: mail }), null, "withheld and no decision open: nothing, and never a body from the snapshot");
+  eq(/Client email/.test(originalCardOf(t).textContent), false, "withheld with a decision open: the original card, not a Client email card");
+  const ordinary = Object.assign({}, mail, { body_text: "Plain enquiry", body_withheld: undefined });
+  eq(/Plain enquiry/.test(t.sectionEnquiry({ enquiry: ordinary }).textContent), true, "an ordinary request keeps its Client email card");
+});
+
+check("confirm enquiry: offered only on a held message awaiting intent review", () => {
+  const t = load();
+  eq(confirmButton(t.sectionManualReview(held())) !== null, true, "held and unconfirmed: offered");
+  eq(confirmButton(t.sectionManualReview(manualReviewDetail())), null, "an ordinary manual review: not offered");
+  eq(confirmButton(t.sectionManualReview(held({ counted: true }))), null, "already counted: not offered");
+  eq(confirmButton(t.sectionManualReview(held({ reconciliation: { kind: "non_quotation" } }))), null, "already reviewed: not offered");
+  eq(/no quotation is claimed/.test(t.sectionManualReview(held()).textContent), true, "says it claims no outcome");
+  const done = held({ counted: true, intent_confirmation: { by: "sam@example.test", at: "2026-12-12T10:00:00Z" } });
+  eq(/Confirmed as a genuine enquiry by sam@example\.test/.test(t.sectionManualReview(done).textContent), true, "says who confirmed");
+});
+
+checkAsync("confirm enquiry: posts the revision it was shown, and nothing else about the outcome", async () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshotWith([], {})) });
+  });
+  t.ui.snap = snapshotWith([], {});
+  t.ui.selected = "R-1";
+  await confirmButton(t.sectionManualReview(held())).listeners.click[0]();
+  eq(calls[0].url, "/api/live/request/confirm-enquiry", "endpoint");
+  eq(calls[0].body.expected_revision, "rev-1", "the revision the page was showing");
+  eq(calls[0].body.request_id, "R-1", "the request");
+  eq("kind" in calls[0].body || "employee_response" in calls[0].body, false, "no commercial outcome is sent");
+});
+
+const rejectButton = (section) => section.find((n) => isButton(n) && /Not an enquiry/.test(n.textContent));
+
+check("not an enquiry: offered exactly where confirm is, and says the decision is final", () => {
+  const t = load();
+  eq(rejectButton(t.sectionManualReview(held())) !== null, true, "held and undecided: offered");
+  eq(rejectButton(t.sectionManualReview(manualReviewDetail())), null, "an ordinary manual review: not offered");
+  eq(rejectButton(t.sectionManualReview(held({ counted: true }))), null, "confirmed and counted: not offered");
+  eq(rejectButton(t.sectionManualReview(held({ reconciliation: { kind: "non_quotation" } }))), null, "already decided: not offered");
+  eq(rejectButton(t.sectionManualReview(held({ review_revision: null }))).disabled, true, "no revision: disabled");
+  eq(/Either decision is final/.test(t.sectionManualReview(held()).textContent), true, "says it is final");
+});
+
+const confirmReject = (section) => section.find((n) => isButton(n) && /Confirm: not an enquiry/.test(n.textContent));
+
+check("decisions: never offered on a reopened conversation or once the server closes the decision", () => {
+  const t = load();
+  const reopened = held({ intent_decision_open: false, reopened_by_person: true });
+  eq(confirmButton(t.sectionManualReview(reopened)), null, "no Confirm");
+  eq(rejectButton(t.sectionManualReview(reopened)), null, "no Not an enquiry");
+});
+
+checkAsync("not an enquiry: asks first, explains it is final, and posts nothing until confirmed", async () => {
+  const calls = [];
+  const t = load((url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshotWith([], {})) });
+  });
+  t.ui.snap = snapshotWith([], {});
+  t.ui.selected = "R-1";
+  rejectButton(t.sectionManualReview(held())).listeners.click[0]();
+  eq(calls.length, 0, "the first click only opens the confirmation");
+  const panel = t.sectionManualReview(held());
+  const text = panel.textContent;
+  eq(/archived as non-quotation correspondence/.test(text), true, "says it is archived");
+  eq(/cannot be reversed or confirmed later from the dashboard/.test(text), true, "says it is final");
+  eq(confirmButton(panel), null, "Confirm is not offered beside the open question");
+  panel.find((n) => isButton(n) && /^Cancel$/.test(n.textContent)).listeners.click[0]();
+  eq(t.ui.rejecting, null, "cancel closes it");
+  eq(calls.length, 0, "cancel posts nothing");
+  rejectButton(t.sectionManualReview(held())).listeners.click[0]();
+  await confirmReject(t.sectionManualReview(held())).listeners.click[0]();
+  eq(calls.length, 1, "one request");
+  eq(calls[0].url, "/api/live/request/reject-enquiry", "endpoint");
+  eq(calls[0].body.expected_revision, "rev-1", "the revision the page was showing");
+  eq(calls[0].body.request_id, "R-1", "the request");
+  eq("kind" in calls[0].body || "evidence_ids" in calls[0].body, false, "the server builds the review");
+  eq(t.ui.rejecting, null, "closes after success");
+});
+
+checkAsync("not an enquiry: a double click posts once", async () => {
+  const calls = [];
+  let finish;
+  const t = load((url, options) => {
+    calls.push(url);
+    return new Promise((resolve) => { finish = () => resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshotWith([], {})) }); });
+  });
+  t.ui.snap = snapshotWith([], {});
+  t.ui.selected = "R-1";
+  t.ui.rejecting = held().request_id;
+  const click = confirmReject(t.sectionManualReview(held())).listeners.click[0];
+  const first = click();
+  const second = click();
+  eq(calls.length, 1, "the second click is ignored while the first is in flight");
+  eq(confirmReject(t.sectionManualReview(held())).disabled, true, "and the button is disabled while busy");
+  finish();
+  await Promise.all([first, second]);
+  eq(calls.length, 1, "still one request");
+});
+
 checkAsync("manual email: a failed send keeps the draft so nothing is retyped", async () => {
   const t = load(() => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: "SMTP down" }) }));
   t.ui.snap = snapshotWith([], {});
@@ -2214,7 +2488,7 @@ check("the dashboard shows Enquiries received / pending / quoted and the bifurca
   for (const word of ["Import / Export", "Sea / Air", "LCL / FCL", "Not determined"]) {
     eq(text.includes(word), true, `${word} is on the bar`);
   }
-  eq(bandHeadings(holder).length, 1, "the totals add no band heading: still only Active");
+  eq(bandHeadings(holder).join("|"), "Pending|Needs confirmation", "the totals add no band heading");
 });
 
 check("a desk with no enquiries, or an older server without counts, shows no totals", () => {
@@ -2490,6 +2764,8 @@ checkAsync("a search sends the words, period and outcome; Completed shows an out
   eq(/Handled by Priya/.test(panel.textContent), true, "and say who handled them");
   eq(/2025/.test(panel.textContent), true, "a request with no live email is dated from when it was first seen");
   eq(/1–5 of 7 · Page 1 of 2/.test(panel.textContent), true, "the pager states the page");
+  eq(panel.findAll((n) => n.tagName === "nav" && /^pager/.test(n.className)).map((n) => n.attrs["aria-label"]).join("|"),
+    "Completed pages|Completed pages, end of list", "the pager is above and below the list");
   const prev = panel.find((n) => isButton(n) && n.textContent === "Previous");
   eq(prev.disabled, true, "no page before the first");
   const next = panel.find((n) => isButton(n) && n.textContent === "Next");
@@ -2581,8 +2857,10 @@ check("the Pending count is the Pending tile's count; uncertain correspondence i
   t.renderDashboard();
   holder = t.holderFor("dashboard-list");
   eq(activeCount(holder), "1 of 2", "one mailbox: its own copy counts, the list narrows to it");
-  eq(holder.find((n) => n.className === "active-band uncertain-band") || null, null,
-    "mailbox b has no held correspondence");
+  const none = holder.find((n) => n.className === "active-band uncertain-band");
+  eq(/No message awaiting confirmation matches the filters/.test(none.textContent), true,
+    "mailbox b has no held correspondence, and the tab says so");
+  eq(/a:R-H/.test(none.textContent), false, "the other mailbox's held message is not listed");
 
   /* The admin's "All" pending button is every mailbox at once: copies are
      counted once, so the count can never exceed its total. */
@@ -2808,6 +3086,365 @@ checkAsync("history-only viewing blocks operational fetches after maintenance en
   eq(t.canDecide(), false, "history remains read only outside maintenance");
   await t.post("clarification/approve", {});
   eq(calls, 0, "no operational request");
+});
+
+/* --- a held message is settled only by Confirm or Not an enquiry --------- */
+
+const resolveIn = (node) => node.findAll(isButton).filter((b) => /Mark as resolved/.test(b.textContent));
+
+check("held for its intent decision: no Mark as resolved, only Confirm and Not an enquiry", () => {
+  const t = load();
+  const section = t.sectionManualReview(held());
+  eq(resolveIn(section).length, 0, "the generic resolve is not offered");
+  eq(Boolean(confirmButton(section)) && Boolean(rejectButton(section)), true, "the two decisions are");
+  eq(/settled only by Confirm as enquiry or Not an enquiry/.test(section.textContent), true, "and the desk says why");
+  eq(section.findAll(isButton).some((b) => /Send email to client/.test(b.textContent)), true,
+    "writing to the client stays available");
+});
+
+check("Mark as resolved stays on ordinary manual reviews and returns once a message is confirmed", () => {
+  const t = load();
+  eq(resolveIn(t.sectionManualReview(manualReviewDetail())).length, 1, "an ordinary manual review keeps it");
+  const confirmed = held({ intent_decision_open: false, counted: true,
+    intent_confirmation: { by: "sam@example.test", at: "2026-12-13T10:00:00Z" } });
+  eq(resolveIn(t.sectionManualReview(confirmed)).length, 1, "a confirmed enquiry resolves like any other");
+  eq(resolveIn(t.sectionManualReview(held({ intent_decision_open: false }))).length, 1,
+    "a reopened conversation (no decision open) keeps it as before");
+});
+
+check("cards: Needs confirmation offers no Mark as resolved; Pending cards keep it", () => {
+  const t = load();
+  t.ui.snap = snapshotWith([
+    request({ request_id: "g:R-1", counted: true, uncertain: false, status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } }),
+    request({ request_id: "g:H-1", is_enquiry: false, intent_review_required: true, counted: false, uncertain: true,
+      intent_decision_open: true, status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } }),
+  ], { active: true, following: 2 });
+  t.ui.snap.counts = totals({ received: 1, pending: 1, quoted: 0, closed: 0 });
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  eq(resolveIn(holder.find((n) => n.className === "active-band uncertain-band")).length, 0, "not on the held card");
+  eq(resolveIn(holder.find((n) => n.className === "active-band")).length, 1, "still on the pending card");
+});
+
+/* --- Pending and Needs confirmation, five cards a page ------------------- */
+
+/* A G-sized desk: hundreds pending (some waiting on the client), and held
+   messages a person must confirm. Synthetic rows only. */
+function bigDesk(pending, held) {
+  const rows = [];
+  for (let i = 1; i <= pending; i += 1) {
+    rows.push(request({ request_id: `g:R-${i}`, account: "g", counted: true, uncertain: false, duplicate_of: null,
+      status: i % 3 === 0 ? { label: "WAITING", tone: "amber", state: "clarification_sent" } : { label: "NEW", tone: "blue" } }));
+  }
+  for (let i = 1; i <= held; i += 1) {
+    rows.push(request({ request_id: `g:H-${i}`, account: "g", is_enquiry: false, intent_review_required: true,
+      counted: false, uncertain: true, intent_decision_open: true, duplicate_of: null,
+      status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } }));
+  }
+  const snap = snapshotWith(rows, { active: true, following: rows.length });
+  snap.counts = totals({ received: pending, pending, quoted: 0, closed: 0 });
+  return snap;
+}
+const pendingBand = (holder) => holder.find((n) => n.className === "active-band");
+const heldBand = (holder) => holder.find((n) => n.className === "active-band uncertain-band");
+const ids = (section, prefix) => [...new Set((section.textContent.match(new RegExp(`${prefix}-\\d+(?!\\d)`, "g")) || []))];
+const pagerIn = (section) => section.find((n) => n.tagName === "nav" && n.className === "pager");
+const pagerButton = (section, label) => pagerIn(section).findAll(isButton).find((b) => b.textContent === label);
+const pagerTop = (section) => section.find((n) => n.tagName === "nav" && n.className === "pager pager-top");
+const tab = (holder, key) => holder.find((n) => n.attrs && n.attrs.id === `list-tab-${key}`);
+const panelOf = (holder, key) => holder.find((n) => n.attrs && n.attrs.id === `list-panel-${key}`);
+
+check("Pending shows five cards a page with a pager; the counts, groups and order are unchanged", () => {
+  const t = load();
+  const scrolled = [];
+  Node.prototype.scrollIntoView = function () { scrolled.push(this.attrs["aria-label"]); };
+  try {
+    t.ui.snap = bigDesk(322, 0);
+    t.renderDashboard();
+    let holder = t.holderFor("dashboard-list");
+    eq(activeCount(holder), "322", "the Pending count is the whole list, not the page");
+    let band = pendingBand(holder);
+    eq(ids(band, "g:R").length, 5, "five cards on a page");
+    eq(/1–5 of 322 · Page 1 of 65/.test(pagerIn(band).textContent), true, "the pager states the page and total pages");
+    eq(pagerButton(band, "Previous").disabled, true, "no Previous on the first page");
+    const heads = band.findAll((n) => n.className === "pending-sub-head").map((n) => n.textContent);
+    eq(heads.join("|"), "Waiting on you0|Waiting on the client107|Desk working215",
+      "every group keeps its full size in its heading");
+
+    const seen = [];
+    for (let page = 1; page <= 65; page += 1) {
+      band = pendingBand(t.holderFor("dashboard-list"));
+      seen.push(...ids(band, "g:R"));
+      if (page < 65) pagerButton(band, "Next").fire("click");
+    }
+    band = pendingBand(t.holderFor("dashboard-list"));
+    eq(/321–322 of 322 · Page 65 of 65/.test(pagerIn(band).textContent), true, "the last page is short");
+    eq(pagerButton(band, "Next").disabled, true, "no Next on the last page");
+    eq(seen.length, 322, "paging shows every pending request exactly once");
+    eq(new Set(seen).size, 322, "with no repeats");
+    const client = seen.slice(0, 107);
+    eq(client.every((id) => Number(id.split("-")[1]) % 3 === 0), true, "group by group, as before");
+    eq(client.map((id) => Number(id.split("-")[1])).join(","),
+      Array.from({ length: 107 }, (_, i) => (i + 1) * 3).join(","), "the server's order inside a group");
+    eq(scrolled.length, 64, "each page change brings the list back to the top");
+    eq(scrolled.every((x) => x === "Desk lists"), true, "with the tab row in view");
+    pagerButton(band, "Previous").fire("click");
+    eq(/Page 64 of 65/.test(pagerIn(pendingBand(t.holderFor("dashboard-list"))).textContent), true, "Previous goes back");
+    band = pendingBand(t.holderFor("dashboard-list"));
+    eq(/316–320 of 322 · Page 64 of 65/.test(pagerTop(band).textContent), true, "the same pager is above the list");
+    pagerTop(band).findAll(isButton).find((b) => b.textContent === "Previous").fire("click");
+    eq(t.ui.listPage.pending, 63, "and works from there too");
+    eq(activeCount(t.holderFor("dashboard-list")), "322", "counts never move with the page");
+  } finally {
+    delete Node.prototype.scrollIntoView;
+  }
+});
+
+check("a short Pending list has no pager, and a new filter starts again at page 1", () => {
+  const t = load();
+  t.ui.snap = bigDesk(4, 0);
+  t.renderDashboard();
+  eq(pagerIn(pendingBand(t.holderFor("dashboard-list"))), null, "four cards: no pager");
+  t.ui.snap = bigDesk(40, 0);
+  t.ui.listPage.pending = 6;
+  t.renderDashboard();
+  eq(/Page 6 of 8/.test(pagerIn(pendingBand(t.holderFor("dashboard-list"))).textContent), true, "page 6 kept across a refresh");
+  t.ui.snap = bigDesk(12, 0);
+  t.renderDashboard();
+  eq(/Page 3 of 3/.test(pagerIn(pendingBand(t.holderFor("dashboard-list"))).textContent), true,
+    "a shorter list steps back to its last page");
+  t.ui.filter.direction = "export";
+  t.renderDashboard();
+  eq(t.ui.listPage.pending, 1, "a filter change starts at page 1");
+});
+
+check("three tabs: Pending, Needs confirmation and Completed; only the chosen list shows", () => {
+  const t = load();
+  const scrolled = [];
+  Node.prototype.scrollIntoView = function () { scrolled.push(this.attrs["aria-label"]); };
+  try {
+    t.ui.snap = bigDesk(322, 132);
+    t.renderDashboard();
+    let holder = t.holderFor("dashboard-list");
+    const tabs = holder.find((n) => n.attrs && n.attrs.role === "tablist").findAll((n) => n.attrs && n.attrs.role === "tab");
+    eq(tabs.map((n) => n.textContent).join("|"), "Pending322|Needs confirmation132|Completed…", "three tabs with their counts (Completed’s arrives with its search)");
+    eq(/list-tab-alert/.test(tab(holder, "uncertain").className), true, "Needs confirmation stands out while anything is held");
+    eq(/list-tab-alert/.test(tab(holder, "pending").className), false, "the others do not");
+    eq(panelOf(holder, "pending").attrs["data-tab-hidden"], undefined, "Pending is shown first");
+    eq(panelOf(holder, "uncertain").attrs["data-tab-hidden"], "true", "the other lists are not on the page");
+    eq(panelOf(holder, "completed").attrs["data-tab-hidden"], "true", "Completed neither");
+    eq(activeCount(holder), "322", "held messages are not counted in Pending");
+    eq(pendingBand(holder).find((n) => n.className === "uncertain-jump"), null, "no small link: the tab replaces it");
+
+    tab(holder, "uncertain").fire("click");
+    holder = t.holderFor("dashboard-list");
+    eq(t.ui.deskTab, "uncertain", "the tab opens Needs confirmation");
+    eq(panelOf(holder, "uncertain").attrs["data-tab-hidden"], undefined, "it is shown");
+    eq(panelOf(holder, "pending").attrs["data-tab-hidden"], "true", "Pending is not");
+    eq(ids(heldBand(holder), "g:H").length, 5, "five held messages a page");
+    eq(/1–5 of 132 · Page 1 of 27/.test(pagerTop(heldBand(holder)).textContent), true, "a pager above the list");
+    eq(/1–5 of 132 · Page 1 of 27/.test(pagerIn(heldBand(holder)).textContent), true, "and below it");
+    pagerTop(heldBand(holder)).findAll(isButton).find((b) => b.textContent === "Next").fire("click");
+    holder = t.holderFor("dashboard-list");
+    eq(ids(heldBand(holder), "g:H").join(","), "g:H-6,g:H-7,g:H-8,g:H-9,g:H-10", "the next five held messages");
+    eq(scrolled.pop(), "Desk lists", "back to the tabs and the top of the list");
+    eq(t.ui.deskTab, "uncertain", "the tab stays chosen across a page change");
+    eq(t.ui.listPage.pending, 1, "Pending keeps its own page");
+    t.renderDashboard();
+    eq(t.ui.deskTab, "uncertain", "and across a refresh");
+  } finally {
+    delete Node.prototype.scrollIntoView;
+  }
+});
+
+check("a held card's next step names the two decisions, not Mark as resolved", () => {
+  const t = load();
+  const heldRow = request({ intent_decision_open: true, counted: false, uncertain: true,
+    status: { label: "MANUAL REVIEW", tone: "amber", state: "manual_review" } });
+  eq(t.nextStep(heldRow)[1], "Open it and choose Confirm as enquiry or Not an enquiry", "held: the two decisions");
+  eq(/mark it resolved/.test(t.nextStep(Object.assign({}, heldRow, { intent_decision_open: false }))[1]), true,
+    "an ordinary manual review keeps its wording");
+});
+
+check("Needs confirmation is a tab even when nothing is held, and says so", () => {
+  const t = load();
+  t.ui.snap = bigDesk(30, 0);
+  t.renderDashboard();
+  const holder = t.holderFor("dashboard-list");
+  eq(tab(holder, "uncertain").textContent, "Needs confirmation0", "the tab is there with 0");
+  eq(/list-tab-alert/.test(tab(holder, "uncertain").className), false, "and nothing to flag");
+  eq(/Nothing needs confirmation/.test(heldBand(holder).textContent), true, "its list says it is empty");
+  eq(pagerIn(heldBand(holder)) || null, null, "no pager on an empty list");
+});
+
+check("a held message opened from a later page still offers Confirm and Not an enquiry", () => {
+  const t = load();
+  t.ui.snap = bigDesk(20, 12);
+  t.ui.listPage.uncertain = 3;
+  t.renderDashboard();
+  const band = heldBand(t.holderFor("dashboard-list"));
+  eq(ids(band, "g:H").join(","), "g:H-11,g:H-12", "the last page");
+  eq(band.findAll(isButton).filter((b) => b.textContent === "Open request").length, 2, "each card opens its request");
+  const section = t.sectionManualReview(held({ request_id: "g:H-12" }));
+  eq(Boolean(confirmButton(section)), true, "Confirm as enquiry is offered");
+  eq(Boolean(rejectButton(section)), true, "Not an enquiry is offered");
+});
+
+/* --- egress controls: hidden tab, ETag, overlap, stale reads ------------- */
+
+/* A state endpoint that honours If-None-Match the way the server does. */
+function taggedPages(...snapshots) {
+  const calls = [];
+  let n = 0;
+  const stub = async (url, init) => {
+    const sent = (init && init.headers && init.headers["If-None-Match"]) || null;
+    calls.push({ url, sent, cache: init && init.cache });
+    const snap = snapshots[Math.min(n, snapshots.length - 1)];
+    const tag = `"v${snapshots.indexOf(snap)}"`;
+    if (sent === tag) return { ok: false, status: 304, headers: { get: () => tag } };
+    n += 1;
+    return { ok: true, status: 200, headers: { get: (h) => (h === "ETag" ? tag : null) },
+             text: async () => JSON.stringify(snap) };
+  };
+  stub.calls = calls;
+  return stub;
+}
+
+checkAsync("the 3-second interval is kept for an active session", async () => {
+  const t = load(statePages(snapshotWith([], { active: true })));
+  t.watchForChanges();
+  eq(t.REFRESH_MS, 3000, "REFRESH_MS");
+  eq(intervals[0].ms, 3000, "timer period");
+});
+
+checkAsync("a hidden tab makes no state request; a visible one does", async () => {
+  const stub = statePages(snapshotWith([], { active: true }));
+  const t = load(stub);
+  t.watchForChanges();
+  t.document.hidden = true;
+  await intervals[0].fn();
+  await intervals[0].fn();
+  eq(stub.calls.length, 0, "no fetch while hidden");
+  t.document.hidden = false;
+  await intervals[0].fn();
+  eq(stub.calls.length, 1, "fetch resumes when visible");
+});
+
+checkAsync("becoming visible refreshes immediately, becoming hidden does not", async () => {
+  const stub = statePages(snapshotWith([], { active: true }));
+  const t = load(stub);
+  let onVisibility = null;
+  t.document.addEventListener = (name, fn) => { if (name === "visibilitychange") onVisibility = fn; };
+  t.watchForChanges();
+  eq(typeof onVisibility, "function", "visibilitychange is watched");
+  t.document.hidden = true;
+  await onVisibility();
+  eq(stub.calls.length, 0, "hiding does not fetch");
+  t.document.hidden = false;
+  await onVisibility();
+  eq(stub.calls.length, 1, "showing fetches at once, without waiting for a tick");
+});
+
+checkAsync("visibility refresh does not interrupt a decision field or an action", async () => {
+  const stub = statePages(snapshotWith([], { active: true }));
+  const t = load(stub);
+  let onVisibility = null;
+  t.document.addEventListener = (name, fn) => { onVisibility = fn; };
+  t.watchForChanges();
+  t.ui.editing = true;
+  await onVisibility();
+  t.ui.editing = false;
+  t.ui.busy = true;
+  await onVisibility();
+  eq(stub.calls.length, 0, "no fetch");
+});
+
+checkAsync("overlapping ticks make one request", async () => {
+  let release = null;
+  const gate = new Promise((r) => { release = r; });
+  const calls = [];
+  const stub = async (url) => {
+    calls.push(url);
+    await gate;
+    return { ok: true, status: 200, text: async () => JSON.stringify(snapshotWith([], { active: true })) };
+  };
+  const t = load(stub);
+  t.watchForChanges();
+  const first = intervals[0].fn();
+  await intervals[0].fn();
+  await intervals[0].fn();
+  eq(calls.length, 1, "one in flight");
+  release();
+  await first;
+  await intervals[0].fn();
+  eq(calls.length, 2, "the next tick reads again once it has finished");
+});
+
+checkAsync("a tag is sent back, 304 keeps the screen and the read is no-store", async () => {
+  const stub = taggedPages(snapshotWith([request({ request_id: "R-ONE" })], { active: true }));
+  const t = load(stub);
+  await t.refresh(true);
+  eq(stub.calls[0].sent, null, "first read is unconditional");
+  eq(stub.calls[0].cache, "no-store", "the browser keeps no copy");
+  const before = t.ui.snap;
+  await t.refresh(false);
+  eq(stub.calls[1].sent, '"v0"', "second read carries the tag");
+  eq(t.ui.snap, before, "304 leaves the snapshot untouched");
+  eq(/R-ONE/.test(t.holderFor("dashboard-list").textContent), true, "still drawn");
+  eq(t.ui.disconnected, false, "a 304 counts as a live read");
+});
+
+checkAsync("a changed snapshot after a 304 is rendered", async () => {
+  const stub = taggedPages(
+    snapshotWith([], { active: true }),
+    snapshotWith([request({ request_id: "R-LATER" })], { active: true })
+  );
+  const t = load(stub);
+  await t.refresh(true);
+  await t.refresh(false);
+  eq(/R-LATER/.test(t.holderFor("dashboard-list").textContent), true, "new data shown");
+  eq(stub.calls[1].sent, '"v0"', "request used the old tag");
+});
+
+checkAsync("a tag is never sent for a different view", async () => {
+  const stub = taggedPages(snapshotWith([request({ request_id: "R-ONE" })], { active: true }));
+  const t = load(stub);
+  await t.refresh(true);
+  t.ui.selected = "R-ONE";
+  await t.refresh(true);
+  eq(stub.calls[1].sent, null, "the home-view tag is not offered for the detail query");
+});
+
+checkAsync("a read that started before an action finished is discarded", async () => {
+  let release = null;
+  const gate = new Promise((r) => { release = r; });
+  const old = snapshotWith([request({ request_id: "R-OLD" })], { active: true });
+  const stub = async () => {
+    await gate;
+    return { ok: true, status: 200, text: async () => JSON.stringify(old) };
+  };
+  const t = load(stub);
+  const inflight = t.refresh(false);
+  t.ui.snap = snapshotWith([request({ request_id: "R-NEWER" })], { active: true });
+  t.ui.stateEpoch += 1; /* what post() does when its response lands */
+  release();
+  await inflight;
+  eq(/R-NEWER/.test(JSON.stringify(t.ui.snap)), true, "the newer state survives");
+});
+
+checkAsync("a read for a view the operator has left is discarded", async () => {
+  let release = null;
+  const gate = new Promise((r) => { release = r; });
+  const stub = async () => {
+    await gate;
+    return { ok: true, status: 200, text: async () => JSON.stringify(snapshotWith([], { active: true })) };
+  };
+  const t = load(stub);
+  const inflight = t.refresh(false);
+  t.ui.selected = "R-ELSEWHERE";
+  release();
+  await inflight;
+  eq(t.ui.snap, null, "the dashboard snapshot was not applied to the detail view");
 });
 
 (async () => {

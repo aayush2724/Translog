@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Translog Express — Set your password</title>
+  <title>Translog Express — Registration closed</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/login.css">
@@ -21,12 +21,12 @@
         </span>
       </div>
 
-      <h1 id="signup-title" class="login-title">Set your password</h1>
-      <p class="login-lead">Use the work email your administrator registered, then choose a password. You’ll be signed in straight away.</p>
+      <h1 id="signup-title" class="login-title">Registration is temporarily closed</h1>
+      <p class="login-lead" role="status">New registrations and password resets are paused while we strengthen account security. Registered operators can <a href="/login">sign in</a> as usual; if you cannot, contact your administrator.</p>
 
       <p id="signup-error" class="login-error" role="alert" aria-live="assertive" hidden></p>
 
-      <form id="signup-form" novalidate>
+      <form id="signup-form" novalidate hidden>
         <label class="login-field">
           <span class="login-label">Email</span>
           <input id="signup-username" name="username" type="email"
@@ -49,9 +49,7 @@
         <button id="signup-submit" class="login-submit" type="submit">Set password &amp; sign in</button>
       </form>
 
-      <p class="login-foot">Already set it? <a href="/login">Sign in</a></p>
-      <p class="login-foot"><a href="#" id="forgot-link">Forgot your password?</a></p>
-      <p id="forgot-info" class="login-hint" role="note" hidden>Ask your administrator to reset your password in the Admin Console. Once cleared, you can set a new one on this page.</p>
+      <p class="login-foot"><a href="/login">Back to sign in</a></p>
       <p class="login-foot">Translog Express · authorised operators only</p>
     </section>
   </main>

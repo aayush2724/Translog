@@ -370,6 +370,85 @@ checkAsync("requests nobody handled are grouped as Unassigned, and that pill fil
   eq(rows[0].children[0].attrs["data-label"], "Request", "cells carry their column name");
 });
 
+function handlerRequests(count) {
+  return Array.from({ length: count }, (_, i) => ({
+    request_id: `R-${i + 1}`, account: "synthetic", subject: `Subject ${i + 1}`,
+    status: i % 2 ? "Pending" : "Quoted", handled_by: i % 2 ? "Ravi" : "Asha",
+  }));
+}
+
+function handlerPager(t) { return t.holderFor("handlers-pagination").children; }
+function clickHandler(node) { node.listeners.click.forEach((fn) => fn()); }
+
+checkAsync("handler pages cover empty, single, exact and partial page boundaries", async () => {
+  for (const count of [0, 1, 10, 11, 20, 21]) {
+    const t = load(() => okReply({ requests: handlerRequests(count) }));
+    await t.loadHandlers();
+    const [previous, indicator, next] = handlerPager(t);
+    eq(t.holderFor("handlers-body").children.length, Math.min(10, count), `rows for ${count}`);
+    eq(indicator.textContent, `${count ? 1 : 0}–${Math.min(10, count)} of ${count} · Page 1 of ${Math.max(1, Math.ceil(count / 10))}`, "range and total");
+    eq(previous.disabled, true, "previous disabled on first page");
+    eq(next.disabled, count <= 10, "next availability");
+    eq(t.holderFor("handlers-empty").hidden, count !== 0, "empty message");
+  }
+});
+
+checkAsync("handler navigation preserves details and makes no write requests", async () => {
+  const requests = handlerRequests(23);
+  const before = JSON.stringify(requests);
+  const calls = [];
+  const t = load((url, options) => { calls.push({ url, options }); return okReply({ requests }); });
+  await t.loadHandlers();
+  clickHandler(handlerPager(t)[0]); // a disabled control cannot move before page 1
+  eq(t.holderFor("handlers-body").children[0].children[0].textContent, "R-1", "first page bound");
+  clickHandler(handlerPager(t)[2]);
+  eq(handlerPager(t)[1].textContent, "11–20 of 23 · Page 2 of 3", "middle page");
+  eq(t.holderFor("handlers-body").children[0].children.map((c) => c.textContent).join("|"), "R-11|synthetic|Subject 11|Quoted|Asha", "all request details retained");
+  clickHandler(handlerPager(t)[2]);
+  eq(t.holderFor("handlers-body").children.length, 3, "partial final page");
+  eq(handlerPager(t)[2].disabled, true, "next disabled on last page");
+  clickHandler(handlerPager(t)[2]);
+  eq(handlerPager(t)[1].textContent, "21–23 of 23 · Page 3 of 3", "last page bound");
+  clickHandler(handlerPager(t)[0]);
+  eq(handlerPager(t)[1].textContent, "11–20 of 23 · Page 2 of 3", "back navigation");
+  eq(JSON.stringify(requests), before, "source statuses and assignments unchanged");
+  eq(calls.length, 1, "navigation makes no extra requests or audit writes");
+  eq(calls[0].url, "/api/admin/handlers", "only the read endpoint");
+  eq(calls[0].options, undefined, "no POST options");
+});
+
+checkAsync("handler filters reset pagination and count only the selected operator", async () => {
+  const requests = handlerRequests(25);
+  requests.push({ request_id: "unassigned", status: "Pending", handled_by: null });
+  const t = load(() => okReply({ requests }));
+  await t.loadHandlers();
+  const filter = (label) => clickHandler(t.holderFor("handler-pills").children.find((p) => p.textContent.startsWith(label)));
+  clickHandler(handlerPager(t)[2]);
+  filter("Asha");
+  eq(handlerPager(t)[1].textContent, "1–10 of 13 · Page 1 of 2", "filter resets page and total");
+  clickHandler(handlerPager(t)[2]);
+  eq(handlerPager(t)[1].textContent, "11–13 of 13 · Page 2 of 2", "filtered final page");
+  eq(t.holderFor("handlers-body").children.every((r) => r.children[4].textContent === "Asha"), true, "only selected operator");
+  filter("Ravi");
+  eq(handlerPager(t)[1].textContent, "1–10 of 12 · Page 1 of 2", "operator switch resets page");
+  filter("Unassigned");
+  eq(handlerPager(t)[1].textContent, "1–1 of 1 · Page 1 of 1", "unassigned total");
+  filter("All");
+  eq(handlerPager(t)[1].textContent, "1–10 of 26 · Page 1 of 3", "all filter restored at page 1");
+});
+
+checkAsync("an empty handler refresh clears stale rows and pagination", async () => {
+  let requests = handlerRequests(11);
+  const t = load(() => okReply({ requests }));
+  await t.loadHandlers();
+  clickHandler(handlerPager(t)[2]);
+  requests = [];
+  await t.loadHandlers();
+  eq(t.holderFor("handlers-body").children.length, 0, "stale rows removed");
+  eq(handlerPager(t)[1].textContent, "0–0 of 0 · Page 1 of 1", "empty total and page reset");
+  eq(handlerPager(t)[0].disabled && handlerPager(t)[2].disabled, true, "both controls disabled");
+});
+
 (async () => {
   for (const [name, fn] of asyncChecks) {
     try { await fn(); console.log(`  ok   ${name}`); }

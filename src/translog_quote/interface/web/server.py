@@ -12,6 +12,8 @@ the static files are committed source with no templating step to leak into.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import hmac
 import http.cookies
 import json
@@ -19,7 +21,7 @@ import os
 import signal
 import threading
 import time
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from datetime import time as time_of_day
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,7 +32,7 @@ from translog_quote.domain.quotation import NotADecision
 from translog_quote.errors import AutomationStateUnavailable, TranslogError
 from translog_quote.interface.web import live_serialize, ops_summary, serialize
 from translog_quote.interface.web.admin import AdminConsole, AdminRefused, Credential
-from translog_quote.interface.web.admin_store import checked_operator, hash_secret, verify_secret
+from translog_quote.interface.web.admin_store import checked_operator, verify_secret
 from translog_quote.interface.web.historical import (
     HistoricalProvider,
     HistoricalView,
@@ -49,8 +51,7 @@ from translog_quote.interface.web.preview_guard import preview_enabled
 from translog_quote.interface.web.roster_store import build_roster_store
 from translog_quote.interface.web.session import DemoSequenceError, DemoSession
 from translog_quote.interface.web.user_store import (
-    MIN_PASSWORD_CHARS,
-    UserRecord,
+    SessionFloorUnavailableError,
     build_user_store,
 )
 from translog_quote.observability import get_logger
@@ -396,6 +397,35 @@ def _live_reconcile_request(
     )
 
 
+def _live_confirm_enquiry(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Confirm a held message as a genuine enquiry. ``by`` was set by the handler from the signed-in
+    individual's session, never from the body."""
+    session.confirm_enquiry(
+        str(body.get("request_id", "")),
+        by=str(body.get("by", "")),
+        expected_revision=str(body.get("expected_revision", "")),
+        note=str(body.get("note", "") or ""),
+    )
+
+
+#: Decisions about a held message's intent: only a signed-in individual may take them.
+_INTENT_DECISIONS = frozenset({"request/confirm-enquiry", "request/reject-enquiry"})
+
+
+def _live_reject_enquiry(
+    session: LiveSession | MultiAccountSession, body: dict[str, object]
+) -> None:
+    """Record a held message as not an enquiry. ``by`` comes from the signed-in individual."""
+    session.reject_enquiry(
+        str(body.get("request_id", "")),
+        by=str(body.get("by", "")),
+        expected_revision=str(body.get("expected_revision", "")),
+        note=str(body.get("note", "") or ""),
+    )
+
+
 def _live_resolve_manual_review(
     session: LiveSession | MultiAccountSession, body: dict[str, object]
 ) -> None:
@@ -571,6 +601,8 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
     "goods-type/decline": _live_decline_goods_type,
     "manual-review/resolve": _live_resolve_manual_review,
     "request/reconcile": _live_reconcile_request,
+    "request/confirm-enquiry": _live_confirm_enquiry,
+    "request/reject-enquiry": _live_reject_enquiry,
     "request/mark-unresolved": _live_mark_unresolved,
     "manual-review/send-email": _live_send_manual_email,
     "ambiguous/resolve": _live_resolve_ambiguous,
@@ -586,6 +618,43 @@ _LIVE_ACTIONS: dict[str, Callable[[LiveSession | MultiAccountSession, dict[str, 
 #: nothing (no audit, no state, no email). Kept apart from `_LIVE_ACTIONS` so the
 #: list of things that *do* something stays exactly the human gates.
 _LIVE_READS: frozenset[str] = frozenset({"quotation/preview"})
+
+
+#: Below this size gzip saves nothing worth the CPU.
+_GZIP_MIN_BYTES = 1024
+
+
+def _accepts_gzip(header: str | None) -> bool:
+    """Whether an Accept-Encoding header allows gzip (q=0 forbids it)."""
+    for part in (header or "").split(","):
+        name, _, params = part.strip().partition(";")
+        if name.strip().lower() not in ("gzip", "x-gzip"):
+            continue
+        q = 1.0
+        for param in params.split(";"):
+            key, _, value = param.strip().partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    q = float(value)
+                except ValueError:
+                    q = 0.0
+        return q > 0
+    return False
+
+
+def _etag_matches(header: str | None, etag: str) -> bool:
+    """Weak comparison of an If-None-Match list against the current tag."""
+    if not header:
+        return False
+    for candidate in header.split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == etag:
+            return True
+    return False
 
 
 _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
@@ -724,6 +793,20 @@ class DemoServer(ThreadingHTTPServer):
         with self._roster_lock:
             self._roster_cache = None
 
+    def session_floor(self, username: str) -> int:
+        """The AUTHORITATIVE second before which ``username``'s sessions are void.
+
+        Read from the store on every call and deliberately never cached: a floor is
+        how a revocation reaches a session, and a cached one would let a revoked
+        session keep reading customer data or deciding requests for the cache's
+        lifetime. 0 means "no floor was ever set" (a successful read); a store that
+        cannot be read raises ``SessionFloorUnavailableError``, which callers refuse. This
+        release only reads floors; a later release writes them."""
+        store = self.user_store
+        if store is None:
+            return 0
+        return store.session_floor(username)
+
     def reset_session(self) -> None:
         self._session = DemoSession(self._settings)
 
@@ -809,10 +892,22 @@ def _allowed_hosts() -> frozenset[str]:
 DASHBOARD_TOKEN_VAR = "TRANSLOG_DASHBOARD_TOKEN"  # noqa: S105 - env var name, not a secret
 
 #: The session cookie's name and lifetime. A finite expiry is signed *into* the
-#: cookie (see `_mint_session`), so an operator re-authenticates once a day
+#: cookie (see `_mint_session`), so an operator re-authenticates every 12 hours
 #: rather than holding an indefinite credential.
 _SESSION_COOKIE = "translog_session"  # noqa: S105 - cookie name, not a secret
 _SESSION_TTL_SECONDS = 12 * 3600
+
+#: The one body every closed /signup request gets (see `_do_signup`).
+_SIGNUP_CLOSED_MESSAGE = (
+    "Registration is temporarily closed. Registered operators can sign in; "
+    "otherwise ask your administrator."
+)
+
+#: The one body every closed password reset gets (see `_do_user_reset`).
+_USER_RESET_CLOSED_MESSAGE = (
+    "Password reset is disabled while registration is closed, so an account cannot "
+    "be left unclaimed."
+)
 
 #: The admin console's own session: a separate cookie, signed with the ADMIN
 #: secret's key, and shorter-lived — it can rotate both secrets.
@@ -1017,6 +1112,13 @@ def _session_username(value: str | None, token: str, *, now: float | None = None
     return parts[1] if len(parts) == 2 else None
 
 
+def _session_issued_at(value: str) -> int:
+    """When a per-user session was issued (epoch seconds): its signed expiry less the fixed
+    lifetime. Only call on a cookie that already verified; shared by every release that
+    reads session floors, so the lifetime must not change without a floor migration."""
+    return int(value.partition(".")[0]) - _SESSION_TTL_SECONDS
+
+
 def _session_is_valid(value: str | None, token: str, *, now: float | None = None) -> bool:
     """Whether a session cookie value is authentic and unexpired.
 
@@ -1109,12 +1211,58 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         unexpired session cookie; there is no Basic-auth header path, so the
         browser's native username/password popup can no longer be provoked.
         """
+        self._floor_unavailable = False
         credential = self._dashboard_credential()
         if credential is None:
             return True
-        return _session_is_valid(
-            _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE), credential.key
-        )
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        if not _session_is_valid(cookie, credential.key):
+            return False
+        username = _session_username(cookie, credential.key)
+        if username is None:
+            # The all-accounts dashboard-token session carries no person and is not
+            # tied to the roster. It is honoured only while shared sign-in is still
+            # allowed: with TRANSLOG_DISABLE_SHARED_LOGIN set, every shared cookie
+            # (one issued earlier, or minted by anyone holding the signing key) is
+            # refused, so the switch means what it says. Individual sessions and the
+            # admin console's own cookie are unaffected.
+            return not _shared_login_disabled()
+        # A per-user session is only as good as the person's CURRENT roster entry and
+        # session floor. The cookie is stateless and outlives a removal or a revocation,
+        # so both are asked on every request: a removed operator is signed out at once.
+        return self._session_allows(username, cookie)
+
+    #: Set when the last session check refused because the floor could not be READ, so
+    #: callers answer 503 (try again) rather than 401 (sign in again).
+    _floor_unavailable = False
+
+    def _session_allows(self, username: str, cookie: str | None) -> bool:
+        """Whether a verified per-user session is still good: the operator is on the
+        current roster AND the session was issued at or after the operator's session
+        floor (equality is accepted: a floor is "void everything issued before this
+        second"). A floor that cannot be read refuses the session (fail closed)."""
+        self._floor_unavailable = False
+        if cookie is None or not self._roster_allows(username):
+            return False
+        try:
+            floor = self._demo.session_floor(username)
+        except SessionFloorUnavailableError:
+            _log.warning("Session floor unreadable; refusing the session (fail closed)")
+            self._floor_unavailable = True
+            return False
+        return _session_issued_at(cookie) >= floor
+
+    def _roster_allows(self, username: str) -> bool:
+        """Whether ``username`` is on the authoritative current roster with a
+        mailbox slot, the same bar sign-in applies (`_verify_operator`).
+
+        Read on every call, never answered from the cookie: the environment
+        roster (TRANSLOG_USERS) is re-read each time, so a removal there applies
+        on the very next request. The dynamic store is cached for at most 30 s
+        (one store read per window, not per request), so a removal made there
+        applies within that window; a failed store read reads as empty and so
+        fails closed for dynamic operators."""
+        return bool(self._demo.full_roster().get(username, {}).get("slot"))
 
     def _dashboard_credential(self) -> Credential | None:
         """The dashboard password as currently in force: rotated in the admin
@@ -1399,7 +1547,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                         snap["admin_summary"] = live_serialize.admin_mailboxes_summary(live)
             snap["is_admin"] = is_admin
             self._annotate_history(snap, live, slot)
-            self._send_json(snap)
+            self._send_state_json(snap)
+            return
+
+        if path == "/api/live/original":
+            self._do_live_original(query)
             return
 
         if path == "/api/live/archive":
@@ -1588,7 +1740,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # A 401 with NO `WWW-Authenticate` header: the dashboard's own
             # fetch layer redirects to /login on this, and the browser never
             # shows a native credential popup.
-            self._send_json({"error": "unauthorized"}, status=401)
+            self._send_unauthorized()
             return
         if self._rejects_cross_site():
             self._send_json({"error": "forbidden"}, status=403)
@@ -1718,86 +1870,32 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         return _mint_user_session(credential.key, email)
 
     def _do_signup(self) -> None:
-        """Set an operator's password for the first time, from the signup page.
+        """Self-service registration is CLOSED (emergency, security).
 
-        Same-origin only, JSON body only. The email must be on the roster
-        (TRANSLOG_USERS); an email that already carries a password is refused —
-        a reset is an administrator action — so the first person to claim a
-        roster email keeps it. The password must clear the length floor. On
-        success the hash is stored and a per-user session is minted, so signup
-        signs the operator straight in. Rate-limited on its own counter so a
-        guesser at /signup cannot lock an operator out of /login.
-        """
+        Anyone who knew a roster email could claim that account, so no request can
+        register one now: after the same-origin and rate-limit checks every request
+        gets the same 403, whatever the email (registered, unregistered, admin,
+        unknown) and whatever the body. Nothing is looked up, hashed or stored, and
+        the body is not parsed, so the response cannot reveal which addresses exist.
+        Registered operators are unaffected: they sign in at /login."""
         if self._rejects_cross_site():
             self._send_json({"error": "forbidden"}, status=403)
             return
-        try:
-            body = self._read_json()
-        except ValueError:
-            self._send_json({"error": "request body must be a JSON object"}, status=400)
-            return
-
-        credential = self._dashboard_credential()
-        store = self._demo.user_store
-        if credential is None or store is None:
-            # Auth off (loopback dev) or no store: nothing to protect and
-            # nowhere to persist. A no-op success keeps local dev frictionless.
-            self._send_json({"ok": True})
-            return
-
         client = "signup:" + self._client_key()
         wait = _LOGIN_LIMITER.retry_after(client)
         if wait:
             self._send_json({"error": "too many attempts", "retry_after_seconds": wait}, status=429)
             return
-
-        username = body.get("username")
-        password = body.get("password")
-        if not isinstance(username, str) or not isinstance(password, str):
-            _LOGIN_LIMITER.failed(client)
-            self._send_json({"error": "invalid request"}, status=400)
-            return
-        email = username.strip().lower()
-        if not self._demo.full_roster().get(email, {}).get("slot"):
-            # The same refusal whether the email is off the roster or on it with
-            # no mailbox slot: both are "not set up", and this never confirms
-            # which addresses exist nor admits anyone unscoped.
-            _LOGIN_LIMITER.failed(client)
-            self._send_json(
-                {"error": "This email is not set up for the desk. Ask your administrator."},
-                status=403,
-            )
-            return
-        if store.password(email) is not None:
-            self._send_json(
-                {
-                    "error": "A password is already set for this email. "
-                    "Ask your administrator to reset it."
-                },
-                status=409,
-            )
-            return
-        if len(password.strip()) < MIN_PASSWORD_CHARS:
-            self._send_json(
-                {"error": f"Choose a password of at least {MIN_PASSWORD_CHARS} characters."},
-                status=400,
-            )
-            return
+        # Every attempt counts against the limiter, so the closed endpoint cannot be
+        # hammered either. Consume (never parse) the body so the connection stays framed.
+        _LOGIN_LIMITER.failed(client)
         try:
-            store.set_password(
-                email, UserRecord(hash=hash_secret(password.strip()), created_at=datetime.now(UTC))
-            )
-        except RuntimeError as exc:
-            _log.warning("A signup could not be saved: %s", exc)
-            self._send_json(
-                {"error": "The password could not be saved. Please try again."}, status=503
-            )
-            return
-        _LOGIN_LIMITER.succeeded(client)
-        self._send_json(
-            {"ok": True},
-            set_cookie=_set_session_header(_mint_user_session(credential.key, email)),
-        )
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if 0 < length <= _MAX_BODY_BYTES:
+            self.rfile.read(length)
+        self._send_json({"error": _SIGNUP_CLOSED_MESSAGE}, status=403)
 
     def _client_key(self) -> str:
         """The address a sign-in attempt is counted against. Behind Railway's
@@ -1985,40 +2083,19 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": type(exc).__name__}, status=500)
 
     def _do_user_reset(self) -> None:
-        """Clear one operator's stored password so they can set a new one on the
-        signup page. Admin-gated, same-origin. The roster and the mailbox scope
-        (TRANSLOG_USERS) are untouched — only the password hash is removed, which
-        is the counterpart to signup's refusal to overwrite an existing one."""
+        """Password reset is DISABLED while registration is closed.
+
+        Clearing a password would leave the account unclaimed, and /signup no longer
+        lets its owner set a new one, so a reset would lock an operator out (and
+        reopen the account to whoever could claim it). Admin-gated and same-origin as
+        before; then a 409 with the user store untouched: no password is cleared."""
         if not self._admin_authenticated():
             self._send_json({"error": "unauthorized"}, status=401)
             return
         if self._rejects_cross_site():
             self._send_json({"error": "forbidden"}, status=403)
             return
-        store = self._demo.user_store
-        if store is None:
-            self._send_json({"error": "not found"}, status=404)
-            return
-        try:
-            body = self._read_json()
-        except ValueError:
-            self._send_json({"error": "request body must be a JSON object"}, status=400)
-            return
-        username = body.get("username")
-        if not isinstance(username, str) or not username.strip():
-            self._send_json({"error": "Name the operator email to reset."}, status=400)
-            return
-        email = username.strip().lower()
-        try:
-            store.clear(email)
-        except RuntimeError as exc:
-            _log.warning("A user reset could not be saved: %s", exc)
-            self._send_json(
-                {"error": "The reset could not be saved. Please try again."}, status=503
-            )
-            return
-        _log.warning("Admin console: the password for %s was cleared.", email)
-        self._send_json({"ok": True})
+        self._send_json({"error": _USER_RESET_CLOSED_MESSAGE}, status=409)
 
     def _do_roster_add(self) -> None:
         """Add an email to the dynamic operator roster (admin-gated).
@@ -2296,6 +2373,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if name.startswith("ambiguous/") and not self._authorize_ambiguous(live, slot, body):
             return
 
+        if name in _INTENT_DECISIONS and not self._require_individual(body):
+            return
+
         poller = self._demo.poller
         try:
             with self._demo.lock:
@@ -2346,6 +2426,52 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             _log.exception("Unhandled failure in live action %s", name)
             self._send_json({"error": type(exc).__name__}, status=500)
 
+    def _require_individual(
+        self,
+        body: dict[str, object],
+        what: str = "decide on this message",
+        *,
+        original: bool = False,
+    ) -> bool:
+        """Set ``body["by"]`` from the signed-in individual's session, whatever the body claims.
+
+        The shared dashboard token proves neither a person nor a mailbox, so it is refused; with
+        authentication off (loopback development) the typed name stands. Returns False after
+        sending the refusal."""
+        credential = self._dashboard_credential()
+        if credential is None and _binds_publicly(str(self._demo.server_address[0])):
+            # Authentication off is only ever meant for loopback development (startup
+            # refuses a public bind without a password). If a public bind somehow has
+            # none, an anonymous caller still must not decide customer correspondence.
+            payload: dict[str, object] = {"error": "unauthorized"}
+            if original:
+                payload["reason"] = "original_unavailable"
+            self._send_json(payload, status=403)
+            return False
+        if credential is not None:
+            cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+            username = _session_username(cookie, credential.key)
+            if username is None:
+                # The shared dashboard token (or no valid per-user session) proves no
+                # individual and no mailbox. A decision about customer correspondence
+                # needs both, so it is refused rather than accepted under a typed name.
+                payload = {
+                    "error": f"Sign in with your own account to {what}. "
+                    "The shared password is not enough."
+                }
+                if original:
+                    payload["reason"] = "individual_session_required"
+                self._send_json(payload, status=403)
+                return False
+            if not self._session_allows(username, cookie):
+                # Defence in depth: the request gate already refuses this, but a
+                # decision is attributed to a person, so it re-asks the roster and the
+                # authoritative session floor.
+                self._send_unauthorized()
+                return False
+            body["by"] = username
+        return True
+
     def _authorize_ambiguous(
         self, live: LiveSession | MultiAccountSession, slot: str | None, body: dict[str, object]
     ) -> bool:
@@ -2358,29 +2484,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         typed name is used, as for every other action. A mailbox-scoped operator may
         act only on messages of their own mailbox, and may attach only to a request
         of that mailbox. Returns False after sending the refusal."""
-        credential = self._dashboard_credential()
-        if credential is None and _binds_publicly(str(self._demo.server_address[0])):
-            # Authentication off is only ever meant for loopback development (startup
-            # refuses a public bind without a password). If a public bind somehow has
-            # none, an anonymous caller still must not decide customer correspondence.
-            self._send_json({"error": "unauthorized"}, status=403)
+        if not self._require_individual(body):
             return False
-        if credential is not None:
-            cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
-            username = _session_username(cookie, credential.key)
-            if username is None:
-                # The shared dashboard token (or no valid per-user session) proves no
-                # individual and no mailbox. A decision about customer correspondence
-                # needs both, so it is refused rather than accepted under a typed name.
-                self._send_json(
-                    {
-                        "error": "Sign in with your own account to decide on this message. "
-                        "The shared password is not enough."
-                    },
-                    status=403,
-                )
-                return False
-            body["by"] = username
         if slot is None:
             return True
         ref = _str_or_none(body.get("ref"))
@@ -2394,6 +2499,55 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "unauthorized"}, status=403)
             return False
         return True
+
+    def _individual_session_ok(self) -> bool:
+        """The quiet form of ``_require_individual``: whether the caller is still an individual."""
+        credential = self._dashboard_credential()
+        if credential is None:
+            return not _binds_publicly(str(self._demo.server_address[0]))
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        username = _session_username(cookie, credential.key)
+        return username is not None and self._session_allows(username, cookie)
+
+    def _do_live_original(self, query: str) -> None:
+        """The customer message behind a held request, for the person deciding on it.
+
+        A read, but of customer correspondence, so it follows the rule for deciding on it: only an
+        individually signed-in person (never the shared dashboard password, which proves neither a
+        person nor a mailbox), and only for a request of their own mailbox. Nothing is stored,
+        audited or counted; the browser may not cache it (``Cache-Control: no-store``)."""
+        live = self._demo.live
+        if live is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        request_id = _str_or_none(parse_qs(query).get("request_id", [""])[0])
+        if request_id is None:
+            self._send_json({"error": "A request id is required."}, status=400)
+            return
+        if not self._require_individual({}, "read the original message", original=True):
+            return
+        slot = self._session_slot()
+        if slot is not None and not request_id.startswith(slot + ":"):
+            self._send_json({"error": "unauthorized", "reason": "original_unavailable"}, status=403)
+            return
+
+        def authorize() -> bool:
+            # Run by the session under the desk lock, before the Gmail call and again after it:
+            # still an individual, still this mailbox's request, still a live (not historical) one.
+            now_slot = self._session_slot()
+            return (
+                self._individual_session_ok()
+                and (now_slot is None or request_id.startswith(now_slot + ":"))
+                and self._live_history_scope_allows(live, now_slot, request_id)
+            )
+
+        try:
+            # The desk lock is NOT held here: the session takes it only to check, and runs the
+            # Gmail call outside it.
+            original = live.original_message(request_id, lock=self._demo.lock, authorize=authorize)
+            self._send_json({**original})
+        except LiveSequenceError as exc:
+            self._send_json({"error": str(exc)}, status=409)
 
     def _do_live_preview(self) -> None:
         """The client email APPROVE would send for the given choice and note.
@@ -2461,6 +2615,52 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             set_cookie=set_cookie,
         )
 
+    def _send_state_json(self, payload: dict[str, object]) -> None:
+        """Send the per-operator state snapshot with gzip and a conditional ETag.
+
+        Called only AFTER authentication, the mailbox-scope check and the
+        serialisation that applies the session's slot, admin flag and selected
+        request. The ETag is a digest of those exact response bytes, so it is
+        scoped by construction: two sessions share a tag only if they would
+        receive identical bytes, and a client can only present a tag for data it
+        was already shown. A 304 therefore reveals nothing a 200 would not.
+
+        The browser must not keep this on disk (`no-store`); the page holds the
+        tag in memory and sends `If-None-Match` itself.
+        """
+        raw = json.dumps(payload).encode("utf-8")
+        gzip_ok = len(raw) >= _GZIP_MIN_BYTES and _accepts_gzip(self.headers.get("Accept-Encoding"))
+        # A strong tag names a byte sequence, and the gzip bytes differ from the
+        # identity bytes, so the encoding is part of the tag.
+        etag = '"' + hashlib.sha256(raw).hexdigest()[:32] + ('-gz"' if gzip_ok else '"')
+        extra = (
+            ("ETag", etag),
+            ("Cache-Control", "no-store"),
+            ("Vary", "Accept-Encoding, Cookie"),
+        )
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            for header, value in extra:
+                self.send_header(header, value)
+            for header, value in _SECURITY_HEADERS:
+                self.send_header(header, value)
+            self.end_headers()
+            return
+        body = raw
+        if gzip_ok:
+            body = gzip.compress(raw, compresslevel=6, mtime=0)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        if gzip_ok:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        for header, value in extra:
+            self.send_header(header, value)
+        for header, value in _SECURITY_HEADERS:
+            self.send_header(header, value)
+        self.end_headers()
+        self.wfile.write(body)
+
     def _reject_unauthenticated(self, path: str) -> None:
         """Refuse an unauthenticated GET in the shape the caller understands.
 
@@ -2470,10 +2670,23 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         same redirect. Neither response can raise the browser's native
         credential popup, because nothing here advertises Basic auth.
         """
+        if self._floor_unavailable:
+            self._send_floor_unavailable()
+            return
         if path in _PAGE_PATHS:
             self._redirect("/login")
             return
         self._send_json({"error": "unauthorized"}, status=401)
+
+    def _send_floor_unavailable(self) -> None:
+        """Fail closed when the session floor cannot be read: 503, never access."""
+        self._send_json({"error": "Session check unavailable. Please retry shortly."}, status=503)
+
+    def _send_unauthorized(self) -> None:
+        if self._floor_unavailable:
+            self._send_floor_unavailable()
+        else:
+            self._send_json({"error": "unauthorized"}, status=401)
 
     def _redirect(self, location: str, *, set_cookie: str | None = None) -> None:
         """A 302 to a same-origin path, carrying the standard security headers

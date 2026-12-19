@@ -272,7 +272,7 @@ def test_a_review_cannot_make_a_reopened_enquiry_vanish() -> None:
     )
     # Today the review endpoint refuses it: a person-reopened successor holds no
     # message of its own to cite (on a store that can reconcile at all)...
-    with pytest.raises(LiveSequenceError, match="cannot be reconciled|Evidence"):
+    with pytest.raises(LiveSequenceError, match="cannot be reconciled|Evidence|Not an enquiry"):
         session.reconcile_request(SUCCESSOR, expected_revision="", decision=decision)
     # ...and if one ever applied, the enquiry falls back to its original.
     session.requests[SUCCESSOR].reconciliation = decision

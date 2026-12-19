@@ -34,13 +34,45 @@ _log = get_logger("interface.web.user_store")
 #: operator username.
 USER_PASSWORDS_KEY = "translog:users:passwords"  # noqa: S105 - key name, not a secret
 
+#: Per-operator "sessions issued before this second are void" floors, written only by a
+#: later release (never by this one) and READ here. One Redis hash, a field per username,
+#: with the decimal epoch second as the value; the file twin is a username -> int object.
+USER_SESSION_FLOORS_KEY = "translog:users:session_floors"
+
 #: Filesystem twin, in ``demo.state_dir``.
 USERS_FILE = "users.json"
+SESSION_FLOORS_FILE = "user_session_floors.json"
+
+#: What an unreadable floor VALUE reads as: later than any session this process could have
+#: issued, so the operator's sessions are void rather than silently unrestricted.
+VOID_FLOOR = 2**62
 
 #: An operator password must be at least this long. With open signup the
 #: password is the only barrier on the account, so the floor is a real one — not
 #: the 8-character allowance made for the *shared* demo key (a different threat).
 MIN_PASSWORD_CHARS = 12
+
+
+class SessionFloorUnavailableError(RuntimeError):
+    """The floor could not be READ (store down, unreadable file). Distinct from "no floor
+    was ever set", which is a successful read of 0. Callers must refuse the session."""
+
+
+def parse_floor(raw: object) -> int:
+    """One stored floor value as epoch seconds; anything that is not a plain non-negative
+    integer (text, float, bool, negative, absurdly long, null) is ``VOID_FLOOR``."""
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("ascii")
+        except UnicodeDecodeError:
+            return VOID_FLOOR
+    if isinstance(raw, bool):
+        return VOID_FLOOR
+    if isinstance(raw, int):
+        return raw if 0 <= raw < VOID_FLOOR else VOID_FLOOR
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 18:
+        return int(raw)
+    return VOID_FLOOR
 
 
 class UserRecord(BaseModel):
@@ -63,6 +95,12 @@ class UserStore(Protocol):
     def set_password(self, username: str, record: UserRecord) -> None: ...
 
     def clear(self, username: str) -> None: ...
+
+    def session_floor(self, username: str) -> int:
+        """The authoritative floor for ``username``: 0 when none was ever set, the stored
+        epoch second otherwise, ``VOID_FLOOR`` for a malformed value. Raises
+        ``SessionFloorUnavailableError`` when it cannot be read. Never cached, never written."""
+        ...
 
 
 class RedisUserStore:
@@ -100,6 +138,13 @@ class RedisUserStore:
             raise RuntimeError(
                 "The shared user state could not be reached; the password was NOT cleared."
             ) from exc
+
+    def session_floor(self, username: str) -> int:
+        try:
+            raw = with_retry(lambda: self._client.hget(USER_SESSION_FLOORS_KEY, username))
+        except Exception as exc:  # noqa: BLE001 - any failure to read must refuse the session
+            raise SessionFloorUnavailableError("The session floor could not be read.") from exc
+        return 0 if raw is None else parse_floor(raw)
 
 
 class FileUserStore:
@@ -151,6 +196,23 @@ class FileUserStore:
             del data[username]
             self._save(data, "the password was NOT cleared")
 
+    def session_floor(self, username: str) -> int:
+        return _read_floor_file(self._path.parent / SESSION_FLOORS_FILE, username)
+
+
+def _read_floor_file(path: Path, username: str) -> int:
+    """Floor for ``username`` from the floors file. A missing file is "no floors"; a file
+    that exists but cannot be read or is not an object is unavailable (fail closed)."""
+    try:
+        if not path.exists():
+            return 0
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SessionFloorUnavailableError("The session floor file could not be read.") from exc
+    if not isinstance(loaded, dict):
+        raise SessionFloorUnavailableError("The session floor file is not an object.")
+    return parse_floor(loaded[username]) if username in loaded else 0
+
 
 def build_user_store(settings: Settings) -> UserStore:
     """Redis when the durable backend is Redis, else the state directory —
@@ -164,11 +226,16 @@ def build_user_store(settings: Settings) -> UserStore:
 
 __all__ = [
     "MIN_PASSWORD_CHARS",
+    "SESSION_FLOORS_FILE",
     "USERS_FILE",
     "USER_PASSWORDS_KEY",
+    "USER_SESSION_FLOORS_KEY",
+    "VOID_FLOOR",
+    "SessionFloorUnavailableError",
     "FileUserStore",
     "RedisUserStore",
     "UserRecord",
     "UserStore",
     "build_user_store",
+    "parse_floor",
 ]
