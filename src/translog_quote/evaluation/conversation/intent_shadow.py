@@ -46,6 +46,7 @@ from translog_quote.evaluation.conversation.replay import replay_case
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+    from translog_quote.evaluation.conversation.replay import CaseRun
     from translog_quote.evaluation.conversation.schema import ConversationCase
 
 REPORT_VERSION = "1.0.0"
@@ -72,6 +73,16 @@ def _systems(record: IntentShadowRecord) -> dict[str, str]:
     }
 
 
+COMPARED_FIELDS = ("inbound", "requests", "outcomes", "transport_calls", "extraction_calls")
+
+
+def same_run(plain: CaseRun, watched: CaseRun) -> bool:
+    """Whether the two replays agree on everything a replay records: every inbound
+    decision, every request, the outcome rows, and the transport and extraction call
+    counts. Not only routing: shadow must change none of them."""
+    return all(getattr(plain, f) == getattr(watched, f) for f in COMPARED_FIELDS)
+
+
 def _case_run(
     case: ConversationCase, observer: Any
 ) -> tuple[dict[str, Any], dict[str, IntentShadowRecord], bool]:
@@ -89,7 +100,7 @@ def _case_run(
         scope="all",
     )
     watched = replay_case(case, intent_decider=shadow)
-    return plain.inbound, records, plain.inbound == watched.inbound
+    return plain.inbound, records, same_run(plain, watched)
 
 
 def evaluate(datasets: Sequence[Path], *, observer: Any = None) -> dict[str, Any]:
@@ -136,6 +147,7 @@ def evaluate(datasets: Sequence[Path], *, observer: Any = None) -> dict[str, Any
         else str(getattr(observer, "model_id", "observer")),
         "cases": total,
         "routing_identical_with_shadow": f"{identical}/{total}",
+        "compared_fields": list(COMPARED_FIELDS),
         "labelled_messages_never_read_by_intent": unread,
         "scores": scores,
         "disagreements_regex_vs_candidate": sorted(disagreements, key=lambda d: d["unit"]),

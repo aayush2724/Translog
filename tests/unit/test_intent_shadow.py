@@ -5,6 +5,7 @@ Synthetic data and scripted observers only; nothing here measures a model.
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -136,7 +137,7 @@ def test_a_model_failure_leaves_routing_alone(failure: Exception, outcome: str) 
     shadow, records = _shadow(_Failing(failure))
     reading = _read(shadow, _email(VAGUE))
     assert reading == _read(LegacyIntentDecider(), _email(VAGUE))
-    assert records[0].model_outcome in {outcome, "error", "unavailable", "contract_violation"}
+    assert [r.model_outcome for r in records] == [outcome]
 
 
 def test_a_failing_record_sink_cannot_stop_a_message() -> None:
@@ -186,3 +187,41 @@ def test_the_shadow_has_no_store_network_or_send_dependency() -> None:
     ).read_text(encoding="utf-8")
     for forbidden in ("redis", "httpx", "ports.store", "EmailSink", "os.environ"):
         assert forbidden not in text
+
+
+# ------------------------------------------------ review polish
+
+
+def test_a_shadow_failure_is_logged_by_class_name_only(caplog: pytest.LogCaptureFixture) -> None:
+    def broken(_: IntentShadowRecord) -> None:
+        raise OSError("SECRET customer text and token")
+
+    shadow, _ = _shadow(RFQ_SAYS_YES, sink=broken)
+    with caplog.at_level("WARNING", logger="translog.pipeline.intent_decider"):
+        _read(shadow, _email(VAGUE))
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "OSError" in text and "SECRET" not in text
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_the_equivalence_check_compares_the_whole_replay() -> None:
+    from translog_quote.evaluation.conversation.intent_shadow import COMPARED_FIELDS, same_run
+    from translog_quote.evaluation.conversation.replay import CaseRun
+
+    base = CaseRun(case_id="c")
+    assert set(COMPARED_FIELDS) == {
+        "inbound",
+        "requests",
+        "outcomes",
+        "transport_calls",
+        "extraction_calls",
+    }
+    assert same_run(base, dataclasses.replace(base))
+    for change in (
+        {"transport_calls": 1},
+        {"extraction_calls": 1},
+        {"requests": {"R": object()}},
+        {"inbound": {"m": object()}},
+        {"outcomes": {}},
+    ):
+        assert not same_run(base, dataclasses.replace(base, **change)), change

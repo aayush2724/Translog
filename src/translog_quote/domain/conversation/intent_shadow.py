@@ -2,7 +2,12 @@
 
 A record is observation only: the router has already acted on the regex reading
 by the time one is written, and nothing here is read back to route, count,
-draft or send. Telemetry fields are counts and milliseconds, never text.
+draft or send. The telemetry fields (counts, milliseconds, fixed labels) hold no
+text. ``evidence`` is different: each reference carries a bounded span (at most
+``EVIDENCE_SPAN_MAX`` characters) of the customer's message. Any persistence of
+a record must treat ``evidence`` as sensitive customer data: access control,
+retention and logging rules apply to it, and it must never be copied into logs,
+metrics or error messages.
 """
 
 from __future__ import annotations

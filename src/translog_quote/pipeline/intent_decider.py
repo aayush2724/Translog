@@ -296,8 +296,11 @@ class ShadowIntentDecider:
         if self.scope == "all" or reading.intent is MailIntent.UNCERTAIN:
             try:
                 self._watch(email, reading, subject, linked, correlated, facts)
-            except Exception:
-                _log.warning("intent shadow failed; routing is unaffected", exc_info=False)
+            except Exception as exc:
+                # The class name only: never the message, a prompt or a traceback.
+                _log.warning(
+                    "intent shadow failed (%s); routing is unaffected", type(exc).__name__
+                )
         return reading
 
     def _budget_left(self) -> bool:

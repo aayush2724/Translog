@@ -21,8 +21,15 @@ def test_the_report_is_reproducible() -> None:
 def test_shadow_routes_every_case_exactly_as_regex_alone() -> None:
     report = intent_shadow.evaluate(DATASETS)
     cases = report["cases"]
-    assert cases > 30
+    assert cases == 35
     assert report["routing_identical_with_shadow"] == f"{cases}/{cases}"
+    assert report["compared_fields"] == [
+        "inbound",
+        "requests",
+        "outcomes",
+        "transport_calls",
+        "extraction_calls",
+    ]
 
 
 def test_results_are_labelled_synthetic_and_never_meet_the_sample_minimum() -> None:
