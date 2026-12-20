@@ -98,6 +98,7 @@ from translog_quote.interface.jobs import (
     RateSearchJobRequest,
     enqueue_rate_search,
     fetch_job_status,
+    shared_redis,
     worker_liveness,
 )
 from translog_quote.interface.jobs.automation import (
@@ -622,6 +623,22 @@ class LiveSession:
             extractor if extractor is not None else bootstrap.build_extractor(settings)
         )
 
+        # M5-S2: ``None`` unless shadow is enabled, this mailbox is allowlisted
+        # and its budget is above zero. Then the router's reading is regex's,
+        # unchanged, and the candidate runs on its own thread afterwards.
+        self._shadow: Any = bootstrap.build_intent_shadow_runner(
+            settings,
+            account_id=account_id or "default",
+            clock=self._clock,
+            employees=dict(settings.gmail.employee_review_addresses),
+            company_domains=tuple(settings.gmail.company_domains),
+            redis_factory=lambda: shared_redis(settings),
+        )
+        # The keyword is passed only when there is a runner, so a stub of the
+        # builder that predates it is unaffected.
+        shadow_kwargs: dict[str, Any] = (
+            {} if self._shadow is None else {"intent_decider": self._shadow}
+        )
         self._router = bootstrap.build_inbound_router(
             settings,
             new_request_id=(
@@ -637,6 +654,7 @@ class LiveSession:
             # A place the client must name more precisely is asked in the same
             # draft as anything else missing, not a round later.
             place_check=self._unresolved_places,
+            **shadow_kwargs,
         )
         self._gate = bootstrap.build_recorded_approval()
         self._quotation: QuotationStage = bootstrap.build_quotation_stage(
@@ -1931,7 +1949,10 @@ class LiveSession:
         """Re-read the shared flag and cache it for the render path. True only
         when it was read and says running; paused and unknown both hold."""
         self.automation_status = self._automation.status()
-        return self.automation_status.allows_automation
+        allows = self.automation_status.allows_automation
+        if self._shadow is not None:
+            self._shadow.set_paused(not allows)  # a pause holds shadow too, at no Redis cost
+        return allows
 
     def pause_automation(self, *, by: str, reason: str = "") -> AutomationStatus:
         """Stop all automated processing, desk-wide, on a named person's authority.
@@ -3414,7 +3435,7 @@ class LiveSession:
                 )
             except Exception:  # noqa: BLE001 - shutdown must not raise
                 _log.warning("Could not record the conversation checkpoint on stop.")
-        for collaborator in (self._source, self._sink, self._extractor):
+        for collaborator in (self._shadow, self._source, self._sink, self._extractor):
             closer = getattr(collaborator, "close", None)
             if callable(closer):
                 try:
