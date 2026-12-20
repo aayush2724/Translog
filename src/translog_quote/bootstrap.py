@@ -12,6 +12,7 @@ name — or accidentally depend on — the implementation behind it.
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from pathlib import Path
@@ -19,6 +20,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from translog_quote.config import Settings, load_settings
 from translog_quote.config.settings import is_valid_account_id
+
+_log = logging.getLogger("translog.bootstrap")
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
@@ -70,6 +73,7 @@ __all__ = [
     "build_hosted_credential_store",
     "build_inbound_router",
     "build_intent_shadow_decider",
+    "build_intent_shadow_runner",
     "build_rate_provider",
     "build_fixed_clock",
     "build_system_clock",
@@ -408,10 +412,9 @@ def build_intent_shadow_decider(
 ) -> Any:
     """M5-S1: the candidate intent engine beside regex, which stays authoritative.
 
-    Only the offline evaluation and tests call this; no live path does (a test
-    checks). Without an observer the candidate records ``unavailable`` rather
-    than guessing. The result never reaches the router's decision: see
-    ``ShadowIntentDecider``."""
+    The offline evaluation, tests and ``build_intent_shadow_runner`` call this.
+    Without an observer the candidate records ``unavailable`` rather than guessing.
+    The result never reaches the router's decision: see ``ShadowIntentDecider``."""
     from translog_quote.domain.conversation.roles import IdentityRegistry
     from translog_quote.errors import TransientFailure
     from translog_quote.pipeline.intent_decider import (
@@ -440,6 +443,108 @@ def build_intent_shadow_decider(
         max_model_calls_per_day=max_model_calls_per_day,
         scope=scope,
     )
+
+
+_shadow_clients: dict[str, Any] = {}
+_shadow_clients_lock = threading.Lock()
+
+
+def _shadow_redis(settings: Settings) -> Any:
+    """One Redis client per URL for every shadowed mailbox, so each does not
+    open its own connection (Upstash bills the handshake of each)."""
+    url = settings.queue.redis_url
+    with _shadow_clients_lock:
+        client = _shadow_clients.get(url)
+        if client is None:
+            client = _shadow_clients[url] = build_redis_client(settings)
+        return client
+
+
+def build_intent_shadow_runner(
+    settings: Settings,
+    *,
+    account_id: str,
+    clock: ClockPort,
+    employees: Mapping[str, str] | None = None,
+    company_domains: tuple[str, ...] = (),
+    redis_factory: Callable[[], Any] | None = None,
+) -> Any:
+    """M5-S2: the live shadow runner for one mailbox, or ``None``.
+
+    ``None`` is the answer unless every gate is open: shadow enabled, this
+    mailbox allowlisted, a daily inspection budget above zero, a model key and model, and
+    Redis as the durable backend. With ``None`` no model client, thread, queue or
+    Redis command exists and the router keeps the plain regex decider. Any
+    failure while building also answers ``None``; shadow never stops a mailbox.
+
+    ``redis_factory`` lets the web layer hand over its one shared client, so shadow
+    opens no connection of its own (Upstash bills each handshake)."""
+    shadow = getattr(settings, "intent_shadow", None)
+    if (
+        shadow is None
+        or not shadow.enabled
+        or account_id not in shadow.accounts
+        or shadow.max_inspections_per_account_per_day <= 0
+        or settings.openrouter.api_key is None
+        or not settings.openrouter.model
+        or settings.demo.durable_backend != "redis"
+    ):
+        return None
+    try:
+        from translog_quote.adapters.extraction.observer import OpenRouterConversationObserver
+        from translog_quote.adapters.extraction.shadow_transport import ShadowChatTransport
+        from translog_quote.adapters.store.intent_shadow_redis import RedisIntentShadowStore
+        from translog_quote.pipeline.intent_decider import LegacyIntentDecider
+        from translog_quote.pipeline.intent_shadow_runner import ShadowRunner
+
+        transport = ShadowChatTransport(
+            api_key=settings.openrouter.api_key.get_secret_value(),
+            base_url=settings.openrouter.base_url,
+            connect_timeout_seconds=shadow.connect_timeout_seconds,
+            read_timeout_seconds=shadow.read_timeout_seconds,
+            deadline_seconds=shadow.deadline_seconds,
+        )
+        # No CachingObserver: its cache is an unbounded dict of customer-derived text.
+        observer = OpenRouterConversationObserver(
+            transport=transport, model=settings.openrouter.model
+        )
+        store = RedisIntentShadowStore(
+            redis_factory() if redis_factory is not None else _shadow_redis(settings),
+            account_id=account_id,
+            daily_inspections=shadow.max_inspections_per_account_per_day,
+            retention_days=shadow.retention_days,
+            persist_evidence=shadow.persist_evidence,
+        )
+
+        def make_inner(sink: Callable[[Any], None]) -> Any:
+            decider = build_intent_shadow_decider(
+                observer=observer,
+                sink=sink,
+                clock=clock,
+                employees=employees,
+                company_domains=company_domains,
+                # The durable Redis budget is the only limiter; this in-process
+                # counter is set out of the way so it can never disagree with it.
+                max_model_calls_per_day=1_000_000_000,
+            )
+            decider.meter = transport
+            return decider
+
+        return ShadowRunner(
+            live=LegacyIntentDecider(),
+            make_inner=make_inner,
+            budget=store,
+            records=store,
+            clock=clock,
+            queue_size=shadow.queue_size,
+            max_age_seconds=shadow.queue_max_age_seconds,
+            breaker_seconds=shadow.breaker_seconds,
+            cancel=transport.cancel,
+            release=transport.close,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed: no shadow, mailbox unaffected
+        _log.warning("Intent shadow not built (%s); it stays off.", type(exc).__name__)
+        return None
 
 
 def build_memory_store() -> StorePort:

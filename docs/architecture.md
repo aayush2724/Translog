@@ -1232,3 +1232,22 @@ enforces the schema locally.
 ---
 
 *Architecture frozen during Phase 0 and unchanged since. Implementation status: §17.*
+
+
+## M5-S2: live intent shadow
+
+Regex stays authoritative. With `intent_shadow.enabled`, an allowlisted mailbox and a
+non-zero daily budget, `LiveSession` passes the router a `ShadowRunner`
+(`pipeline/intent_shadow_runner.py`). `read()` returns the regex reading first and
+copies only UNCERTAIN messages into a bounded queue (8, newest dropped). One daemon
+thread per mailbox spends the atomic Redis budget, runs the M5-S1 `ShadowIntentDecider`
+through `ShadowChatTransport` (no retries, total deadline checked between chunks, never
+logs or raises provider text) and stores a redacted record with `SET ... EX`.
+
+Redis keys (outside every hash the rollback fence, `commit_decision` and `ci_dump` read):
+`translog:store:<account>:ci:ishadow-inspections:<YYYYMMDD>` and
+`translog:store:<account>:ci:ishadow:<YYYYMMDD>:<digest>`. Commands per UNCERTAIN message:
+3 for the first of the day (`INCR`, `EXPIRE`, `SET`), 2 after (`INCR`, `SET`), 1 over the
+limit and then 0 for the day, 0 when off. A Redis failure silences shadow for
+`breaker_seconds`. It writes no audit event and no request, thread or draft row, and the
+desk's payload is byte-identical with it on or off.

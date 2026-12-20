@@ -793,6 +793,40 @@ class ConversationSettings(BaseModel):
     """Minimum gap between Sent-side checks of one open enquiry (§14.2)."""
 
 
+class IntentShadowSettings(BaseModel):
+    """M5-S2: the candidate intent engine watching beside regex. Everything is off.
+
+    Regex stays authoritative: nothing here changes routing, request state, a
+    quotation, an approval or a send. A mailbox is shadowed only when ``enabled``
+    is true, its state id is in ``accounts``, and its daily inspection budget is above
+    zero; any one missing means no model object, thread or Redis command exists.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    accounts: frozenset[str] = frozenset()
+    """Mailbox state ids to shadow (``default`` for a single-account desk). Empty means none."""
+    max_inspections_per_account_per_day: int = Field(default=0, ge=0, le=100_000)
+    """Inspections charged per mailbox per day; atomic in Redis, so it holds across restarts
+    and replicas. An inspection is charged before it is known whether a model call follows
+    (carrier-status and automated mail make none), so this bounds model calls from above.
+    Zero means no inspection and no model call."""
+    persist_evidence: bool = False
+    """Off: a stored record keeps labels and counts only, never customer text."""
+    queue_size: int = Field(default=8, ge=1, le=64)
+    queue_max_age_seconds: int = Field(default=300, ge=1, le=3600)
+    connect_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
+    read_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
+    deadline_seconds: float = Field(default=20.0, gt=0, le=120)
+    """Total time one model call may take, over connect, TLS, write, headers and body
+    (the system resolver's DNS lookup excepted: it is bounded by the resolver's own timeouts)."""
+    retention_days: int = Field(default=14, ge=1, le=90)
+    breaker_seconds: int = Field(default=60, ge=1, le=3600)
+    """After a Redis failure shadow stops for this long: no model call, no command.
+    (An unavailable model provider pauses it for a fixed 30 s.)"""
+
+
 class Settings(BaseSettings):
     """Root settings. Nested sections use a double-underscore delimiter:
 
@@ -819,6 +853,7 @@ class Settings(BaseSettings):
     demo: DemoSettings = DemoSettings()
     goods_type: GoodsTypeSettings = GoodsTypeSettings()
     conversation: ConversationSettings = ConversationSettings()
+    intent_shadow: IntentShadowSettings = IntentShadowSettings()
     quotation_branding: QuotationBrandingSettings = QuotationBrandingSettings()
     """How a client quotation is presented and what standing terms it carries.
     Set `TRANSLOG_QUOTATION_BRANDING__ENABLED=false` to revert to the plain-text
