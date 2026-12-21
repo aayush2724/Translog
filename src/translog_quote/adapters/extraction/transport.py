@@ -12,7 +12,6 @@ edge, so that no ``httpx`` exception escapes ``adapters/``.
 
 from __future__ import annotations
 
-import json
 import random
 import time
 from datetime import UTC, datetime
@@ -44,9 +43,12 @@ class _Throttled(TransientFailure):
     the retry loop can honour it instead of guessing.
     """
 
-    def __init__(self, message: str, retry_after: float | None = None) -> None:
+    def __init__(
+        self, message: str, retry_after: float | None = None, kind: str = "throttled"
+    ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.kind = kind
 
 
 def _parse_retry_after(raw: str | None) -> float | None:
@@ -163,8 +165,12 @@ class HttpxChatTransport:
                 return self._attempt(payload)
             except TransientFailure as exc:
                 last_transient = exc
+                # Only a fixed classification is logged, never the exception text.
                 _log.warning(
-                    "extraction request failed (attempt %d/%d): %s", attempt, attempts, exc
+                    "extraction request failed (attempt %d/%d): %s",
+                    attempt,
+                    attempts,
+                    _failure_kind(exc),
                 )
                 if attempt < attempts:
                     self._sleep(self._delay_before_retry(attempt, exc))
@@ -193,13 +199,16 @@ class HttpxChatTransport:
                 self._url, json=payload, headers=self._headers(), timeout=self._timeout
             )
         except httpx.TimeoutException as exc:
-            raise TransientFailure(f"OpenRouter request timed out after {self._timeout}s") from exc
+            raise _Throttled(
+                f"OpenRouter request timed out after {self._timeout}s", kind="timeout"
+            ) from exc
         except httpx.HTTPError as exc:
             # Deliberately not interpolating the exception's own text: httpx
             # includes the request URL, and the URL is the one place a key could
             # appear if it were ever moved to a query parameter.
-            raise TransientFailure(
-                f"OpenRouter request failed at the transport layer: {type(exc).__name__}"
+            raise _Throttled(
+                f"OpenRouter request failed at the transport layer: {type(exc).__name__}",
+                kind="transport_error",
             ) from exc
 
         return self._decode(response)
@@ -211,6 +220,7 @@ class HttpxChatTransport:
             raise _Throttled(
                 f"OpenRouter returned {status}: {_safe_detail(response)}",
                 retry_after=_parse_retry_after(response.headers.get("Retry-After")),
+                kind=f"http_{status}",
             )
 
         if status == 401 or status == 403:
@@ -235,78 +245,28 @@ class HttpxChatTransport:
         return body
 
 
-_DETAIL_LIMIT = 400
+def _failure_kind(exc: TransientFailure) -> str:
+    """A fixed label for a transient failure, safe to log: this module's own kinds
+    (``timeout``, ``http_503`` ...), else the exception's class name."""
+    kind = getattr(exc, "kind", None)
+    return kind if isinstance(kind, str) else type(exc).__name__
 
 
 def _safe_detail(response: httpx.Response) -> str:
-    """A short, bounded description of an error body.
+    """A fixed-form description of an error body: never any of its text.
 
-    Reads only the response. The request, its headers and the API key are never
-    involved, and an OpenRouter error body carries none of them.
-
-    OpenRouter wraps an upstream provider's failure and reports its own message
-    as a flat "Provider returned error", putting the provider's actual complaint
-    in ``error.metadata.raw`` as an SSE-framed JSON string. Surfacing only the
-    outer message throws away the one sentence that says what is wrong — so this
-    unwraps one level when the metadata is there.
+    The body is provider- and model-controlled and can echo the request, so it
+    never reaches an exception message (callers log and display those). Only an
+    integer ``error.code`` is kept, and whether the provider gave a reason at all.
     """
     try:
         payload = response.json()
     except ValueError:
-        return response.text[:_DETAIL_LIMIT]
-
-    if not isinstance(payload, dict):
-        return str(payload)[:_DETAIL_LIMIT]
-
-    error = payload.get("error")
+        return "error body not JSON"
+    error = payload.get("error") if isinstance(payload, dict) else None
     if not isinstance(error, dict):
-        return str(error)[:_DETAIL_LIMIT] if error is not None else str(payload)[:_DETAIL_LIMIT]
-
-    parts: list[str] = [str(error.get("message", "")).strip() or "unspecified error"]
-
+        return "no error detail"
     code = error.get("code")
-    if code is not None:
-        parts.append(f"code={code}")
-
-    metadata = error.get("metadata")
-    if isinstance(metadata, dict):
-        provider = metadata.get("provider_name")
-        if provider:
-            parts.append(f"provider={provider}")
-        upstream = _upstream_message(metadata.get("raw"))
-        if upstream:
-            parts.append(f"upstream: {upstream}")
-
-    return " | ".join(parts)[:_DETAIL_LIMIT]
-
-
-def _upstream_message(raw: object) -> str:
-    """Pull the provider's own message out of ``metadata.raw``.
-
-    The value arrives as a string, sometimes SSE-framed (``data: {...}``) and
-    sometimes not JSON at all. A malformed one is truncated rather than raised
-    on: this runs while reporting a failure, and a diagnostic helper that throws
-    would replace a useful message with a confusing one.
-    """
-    if not isinstance(raw, str) or not raw.strip():
-        return ""
-
-    text = raw.strip()
-    if text.startswith("data:"):
-        text = text[len("data:") :].strip()
-
-    try:
-        decoded = json.loads(text)
-    except ValueError:
-        return text[:200]
-
-    if isinstance(decoded, dict):
-        inner = decoded.get("error")
-        if isinstance(inner, dict):
-            message = str(inner.get("message", "")).strip()
-            inner_code = inner.get("code")
-            if message and inner_code:
-                return f"{message} ({inner_code})"
-            if message:
-                return message
-    return text[:200]
+    if isinstance(code, int) and not isinstance(code, bool):
+        return f"provider error code {code}"
+    return "provider error (detail withheld)"

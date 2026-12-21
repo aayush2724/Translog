@@ -311,8 +311,10 @@ def test_a_truncated_response_is_rejected_not_parsed() -> None:
 def test_an_error_envelope_is_reported() -> None:
     adapter, _ = adapter_for({"error": {"message": "model unavailable", "code": 503}})
 
-    with pytest.raises(ContractViolation, match="model unavailable"):
+    # The provider's own message is never copied into the exception (it is logged and shown).
+    with pytest.raises(ContractViolation, match="reported an error") as raised:
         adapter.extract_shipment("body")
+    assert "model unavailable" not in str(raised.value)
 
 
 def test_an_envelope_with_no_choices_is_rejected() -> None:
@@ -439,11 +441,10 @@ def test_the_budget_is_large_enough_for_a_full_extraction() -> None:
     assert transport.sent[0]["max_tokens"] >= 1024
 
 
-def test_a_contract_violation_is_logged_in_full_before_it_propagates() -> None:
-    """Live 2026-10-31 a clarification reply was handed to a person with no
-    record of what the model returned: the pipeline audits only the violation's
-    kind, so the adapter logs the whole message, once, where the model's output
-    is still in hand."""
+def test_a_contract_violation_is_logged_by_kind_before_it_propagates() -> None:
+    """The adapter leaves one trace of what kind of violation occurred (the pipeline
+    audits only the kind too). The detail can quote the model's output and so the client's
+    words, so it is never logged; see test_extraction_log_redaction."""
     adapter, _ = adapter_for(envelope("not json at all"))
     records: list[logging.LogRecord] = []
 
