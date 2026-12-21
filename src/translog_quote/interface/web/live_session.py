@@ -2707,6 +2707,18 @@ class LiveSession:
         finally:
             self._original_slots.release()
 
+    def held_message_requests(self) -> dict[str, str]:
+        """Message-ID -> request id for every request whose original message can be opened
+        (Confirm / Not an enquiry still open). Read-only; the caller holds the desk lock.
+        The M5-S3 reviewer page uses it to say which shadow records have an original to read."""
+        held: dict[str, str] = {}
+        for request_id, request in self.requests.items():
+            if awaiting_intent_decision(request):
+                message_id = self._original_message_id(request)
+                if message_id:
+                    held[message_id] = request_id
+        return held
+
     @staticmethod
     def _original_message_id(request: LiveRequest) -> str | None:
         """The one RFC Message-ID the request is about, or None when it cannot be named."""

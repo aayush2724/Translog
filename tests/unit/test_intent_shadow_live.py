@@ -170,7 +170,9 @@ def test_an_uncertain_message_is_shadowed_after_routing_and_stored_without_text(
     session, _ = _session((VAGUE_MAIL,), monkeypatch, runner)
     session.poll()
     assert wait_until(lambda: runner.counts["processed"] == 1)
-    assert redis.names == ["incr", "expire", "set"], "exact first-message command cost"
+    assert redis.names == ["incr", "expire", "set", "zadd", "expire"], (
+        "exact first-message command cost (M5-S3: record + per-day index)"
+    )
     stored = " ".join(v for v, _ in redis.strings.values())
     assert '"candidate_kind":"admit_rfq"' in stored and CANARY not in stored
     assert CANARY not in _payload(session).replace(VAGUE, ""), "no shadow text in the payload"
@@ -190,6 +192,28 @@ def test_a_redis_outage_leaves_the_poll_and_the_desk_untouched(
     on.poll()
     assert wait_until(lambda: runner.counts["store_errors"] == 1)
     assert redis.names == ["incr"]
+    assert _payload(on) == _payload(off)
+    on.close()
+    off.close()
+
+
+def test_an_index_failure_leaves_intake_the_record_and_the_breaker_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M5-S3: the per-day index is written after the record and may fail on its own. The desk's
+    routing, replies and payload are unchanged, the record is stored, and the runner counts it as
+    processed (no store error, so no breaker silence for the next message)."""
+    off, _ = _session((VAGUE_MAIL,), monkeypatch, None)
+    off.poll()
+    redis = RecordingRedis()
+    redis.fail_names = {"zadd"}
+    runner = _runner(redis, _observer())
+    on, _ = _session((VAGUE_MAIL,), monkeypatch, runner)
+    on.poll()
+    assert wait_until(lambda: runner.counts["processed"] == 1)
+    assert runner.counts["store_errors"] == 0
+    assert redis.names == ["incr", "expire", "set", "zadd"]
+    assert len(redis.strings) == 1, "the authoritative record was stored"
     assert _payload(on) == _payload(off)
     on.close()
     off.close()

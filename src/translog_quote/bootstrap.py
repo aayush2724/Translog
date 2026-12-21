@@ -74,6 +74,7 @@ __all__ = [
     "build_inbound_router",
     "build_intent_shadow_decider",
     "build_intent_shadow_runner",
+    "build_intent_shadow_review_stores",
     "build_rate_provider",
     "build_fixed_clock",
     "build_system_clock",
@@ -545,6 +546,32 @@ def build_intent_shadow_runner(
     except Exception as exc:  # noqa: BLE001 - fail closed: no shadow, mailbox unaffected
         _log.warning("Intent shadow not built (%s); it stays off.", type(exc).__name__)
         return None
+
+
+def build_intent_shadow_review_stores(
+    settings: Settings, *, redis_factory: Callable[[], Any] | None = None
+) -> Callable[[str], Any] | None:
+    """M5-S3: a factory from an account's state id to its shadow review store, or ``None``.
+
+    ``None`` unless ``intent_shadow.review_enabled`` and Redis is the durable backend. With
+    ``None`` the reviewer routes answer 404 and no Redis client is built or used. The client
+    is fetched on each call, never at startup, so enabling review costs no command until a
+    reviewer asks for something. ``redis_factory`` hands over the web layer's one shared
+    client (Upstash bills each handshake)."""
+    shadow = getattr(settings, "intent_shadow", None)
+    if shadow is None or not shadow.review_enabled or settings.demo.durable_backend != "redis":
+        return None
+    from translog_quote.adapters.store.intent_shadow_review_redis import RedisShadowReviewStore
+
+    def for_account(account_id: str) -> Any:
+        client = redis_factory() if redis_factory is not None else _shadow_redis(settings)
+        return RedisShadowReviewStore(
+            client,
+            account_id=account_id,
+            verdict_retention_days=shadow.review_verdict_retention_days,
+        )
+
+    return for_account
 
 
 def build_memory_store() -> StorePort:

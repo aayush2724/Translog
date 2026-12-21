@@ -1247,7 +1247,87 @@ logs or raises provider text) and stores a redacted record with `SET ... EX`.
 Redis keys (outside every hash the rollback fence, `commit_decision` and `ci_dump` read):
 `translog:store:<account>:ci:ishadow-inspections:<YYYYMMDD>` and
 `translog:store:<account>:ci:ishadow:<YYYYMMDD>:<digest>`. Commands per UNCERTAIN message:
-3 for the first of the day (`INCR`, `EXPIRE`, `SET`), 2 after (`INCR`, `SET`), 1 over the
-limit and then 0 for the day, 0 when off. A Redis failure silences shadow for
+5 for the first of the day (`INCR`, `EXPIRE`, `SET`, then the M5-S3 index `ZADD`, `EXPIRE`),
+4 after (`INCR`, `SET`, `ZADD`, `EXPIRE`), 1 over the limit and then 0 for the day, 0 when off.
+(M5-S2 alone cost 3 and 2; the index adds two per record.) A Redis failure silences shadow for
 `breaker_seconds`. It writes no audit event and no request, thread or draft row, and the
 desk's payload is byte-identical with it on or off.
+
+## M5-S3: shadow reviewer
+
+A page where a named operator compares what regex decided with what the shadow candidate
+would have done, and labels it. A label is data for a later decision about activation; it
+never changes routing, a request, a draft, an approval, a send or an audit log. Off by
+default (`intent_shadow.review_enabled=false`): every route is then a 404 and no Redis client
+is built, so the cost of leaving it off is zero commands.
+
+**Routes** (`interface/web/shadow_review.py`; the only change in `server.py` is a dispatch to it,
+placed after the existing authentication gate and, for POST, after the Host, content-type and
+maintenance checks):
+
+| Route | Does |
+| --- | --- |
+| `GET /shadow-review`, `.js`, `.css` | the page |
+| `GET /api/live/shadow/records?day=&cursor=&limit=` | one page of the caller's own mailbox, newest first |
+| `GET /api/live/shadow/summary[?scope=all]` | aggregates for the caller's mailbox; `scope=all` is administrators' |
+| `POST /api/live/shadow/verdict` | `{day, digest, verdict, basis}` |
+
+**Who may do what.** Only a named roster operator whose mailbox is running. The shared
+dashboard-token session, the `/admin` cookie, a desk with authentication off and an
+unresolved mailbox (no slot, or a session with no `state_id`, which the writer would file under
+the shared `default` namespace) are all refused (403/401), with no Redis command. Roster, session floor and mailbox are asked
+again on every request, including each verdict. The mailbox always comes from the session
+and can never be named by the request (`account=`, `slot=` and `scope=` are refused with 400).
+An administrator reviews records of their own mailbox like anyone else; `scope=all` returns
+per-mailbox aggregates only (counts, outcomes, latency percentiles), capped at 200 records
+and about 3 Redis commands per mailbox. No digest, message id, request id or evidence ever
+crosses a mailbox. There is no new role and no change to authentication, roster or sessions.
+
+**Storage** (account namespace is the writer's `state_id`, so reader and writer agree):
+
+| Key under `translog:store:<account>:ci:` | Type | TTL |
+| --- | --- | --- |
+| `ishadow:<day>:<digest>` | record (M5-S2) | `retention_days` |
+| `ishadow-index:<day>` | sorted set, members `<13-digit ms>:<digest>`, score 0 | `retention_days` + 1 day, refreshed on every write |
+| `ishadow-verdicts:<day>` | hash, field `<digest>:<sha256(reviewer)[:16]>` | `review_verdict_retention_days` (90) |
+
+No `SCAN`, `KEYS`, `TYPE` or `HKEYS`: the index exists so the list needs none. The index is
+written after the record and its failure is swallowed (class name logged), so it can never
+interrupt polling; a record whose index write failed is simply not listed. A stale index
+entry (record expired) is skipped, and the cursor is the last entry *scanned*, so a page of
+only stale entries still advances. Cursors, days (a real date inside retention), digests and
+limits (1 to 50) are validated before any command is sent.
+
+**Redis commands.** Writer: 5 for the first record of a day, 4 after (see M5-S2). Reader:
+list page 1 (empty day) to 3 (`ZREVRANGEBYLEX`, `MGET`, `HMGET`); summary `1 + ceil(n/100)`;
+verdict `GET` + `HSETNX` + `EXPIRE` when created, or `TTL` (+ `EXPIRE` only if it finds none) on a duplicate. `MGET`/`HMGET` are never sent with no keys.
+
+**Verdicts.** `regex_correct`, `candidate_correct`, `both_wrong`, `unclear`. The reviewer is the
+session's username; the client sends no identity. One verdict per reviewer per record
+(`HSETNX`): a repeat is `200 already_recorded` and changes nothing. A verdict names its
+*basis*, which the server limits: `telemetry_only` always; `original_message` only when the
+record is a message the caller's own mailbox is holding for an intent decision (they can open
+it in the desk); `persisted_evidence` only when the record holds evidence and
+`review_show_evidence` is on. A verdict stores labels only, never customer text.
+If the expiry cannot be set the verdict is taken back (best effort) and the request fails; a
+hash found without an expiry is repaired by the next attempt on that day. Redis has no
+check-and-write across two keys without a script, so a record that expires in the instant
+between the existence check and `HSETNX` can still take a (labels-only, expiring) verdict.
+
+**Cross-site writes.** The verdict POST additionally requires a same-origin `Origin` (or, failing
+that, `Referer`) that names the `Host` it was sent to; `null`, duplicated, malformed, foreign or
+absent headers, and any `Sec-Fetch-Site` other than `same-origin`, get a fixed 403 before any
+body or Redis is read. The rule lives in `shadow_review.same_origin`, so the desk's shared
+`_rejects_cross_site` and every other route are unchanged. Reads need no Origin.
+
+**Privacy.** `review_show_evidence=false` by default: even a record that holds evidence is
+served without it. Rows are built from an explicit allow-list and never carry a message id.
+Errors are fixed strings (`forbidden`, `not found`, `bad request`, `too many requests`,
+`unavailable`); store and provider text is never echoed or logged (class names only). The page
+builds nodes with `textContent`, loads no third-party code, has no inline script or style, and
+never polls. Per-person limits: 60 reads, 6 summaries and 30 verdicts a minute.
+
+**Before anything is turned on.** The extraction-logging issue (`adapters/extraction/transport.py`
+and `openrouter.py` log provider text) is a separate security task and must land before
+`persist_evidence` or `review_show_evidence` is enabled and before activation. The shadow
+deadline can still be exceeded by DNS (`getaddrinfo`); activation stays prohibited.

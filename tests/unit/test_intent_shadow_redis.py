@@ -54,22 +54,24 @@ def test_a_zero_budget_sends_no_command_at_all() -> None:
     assert redis.commands == []
 
 
-def test_first_message_of_the_day_costs_three_commands() -> None:
+def test_first_message_of_the_day_costs_five_commands() -> None:
+    """M5-S3: was three (incr, expire, set); the per-day index adds a zadd and its own expire."""
     redis = RecordingRedis()
     store = _store(redis)
     assert store.charge_inspection(NOW) is True
     store.put(_record())
-    assert redis.names == ["incr", "expire", "set"]
+    assert redis.names == ["incr", "expire", "set", "zadd", "expire"]
 
 
-def test_later_messages_cost_two_commands() -> None:
+def test_later_messages_cost_four_commands() -> None:
+    """M5-S3: was two (incr, set); the index adds a zadd and an expire that heals a lost TTL."""
     redis = RecordingRedis()
     store = _store(redis)
     store.charge_inspection(NOW)
     redis.reset()
     assert store.charge_inspection(NOW) is True
     store.put(_record("<m2@customer.test>"))
-    assert redis.names == ["incr", "set"]
+    assert redis.names == ["incr", "set", "zadd", "expire"]
 
 
 def test_exhaustion_costs_one_command_then_none_for_the_rest_of_the_day() -> None:
@@ -163,7 +165,8 @@ def test_budgets_and_records_are_scoped_to_the_account() -> None:
     a.put(_record())
     b.put(_record())
     assert len(set(redis.strings)) == 2
-    assert all(":a:ci:ishadow" in k or ":b:ci:ishadow" in k for k in redis.strings)
+    assert len(set(redis.zsets)) == 2
+    assert all(":a:ci:ishadow" in k or ":b:ci:ishadow" in k for k in [*redis.strings, *redis.zsets])
 
 
 # ------------------------------------------------------------ keys and retention
@@ -175,7 +178,7 @@ def test_keys_stay_clear_of_every_ledger_the_fence_and_commit_read() -> None:
     store.charge_inspection(NOW)
     store.put(_record())
     ledgers = ("ci:status", "ci:decisions", "ci:shadow", "ci:archive", "ci:meta")
-    for key in [*redis.values, *redis.strings]:
+    for key in [*redis.values, *redis.strings, *redis.zsets]:
         assert ":ci:ishadow" in key
         assert not key.endswith(ledgers)
         assert "customer.test" not in key, "a message id never appears in a key name"
@@ -188,7 +191,10 @@ def test_a_record_carries_its_own_ttl_and_the_counter_expires() -> None:
     store.put(_record())
     [(_, ttl)] = redis.strings.values()
     assert ttl == 14 * 86400
-    assert list(redis.ttls.values()) == [2 * 86400]
+    budget = [v for k, v in redis.ttls.items() if "inspections" in k]
+    index = [v for k, v in redis.ttls.items() if "ishadow-index" in k]
+    assert budget == [2 * 86400]
+    assert index == [15 * 86400], "the index outlives the records it names by one day"
 
 
 # ------------------------------------------------------------ redaction
