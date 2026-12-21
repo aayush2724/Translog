@@ -108,7 +108,8 @@ class OpenRouterExtractionAdapter:
             # person with only the violation's kind, so without this line a live
             # failure left no trace of what the model got wrong (2026-10-31: a
             # clarification reply escalated with no recorded reason).
-            _log.warning("extraction contract violation: %s", " ".join(str(exc).split())[:600])
+            # Fixed kind only: the detail can quote the model's output and so the client's words.
+            _log.warning("extraction contract violation: %s", _violation_kind(exc))
             raise
 
     def read_client_intent(self, text: str) -> ClientIntent:
@@ -177,8 +178,8 @@ class OpenRouterExtractionAdapter:
         """Pull the assistant message text out of a chat-completions envelope."""
         error = body.get("error")
         if error is not None:
-            message = error.get("message") if isinstance(error, dict) else str(error)
-            raise ContractViolation(f"OpenRouter reported an error: {message}")
+            # The provider's message is never copied into the exception (it is logged and shown).
+            raise ContractViolation("OpenRouter reported an error in the response body")
 
         choices = body.get("choices")
         if not isinstance(choices, list) or not choices:
@@ -252,32 +253,41 @@ class OpenRouterExtractionAdapter:
         # poll loop: an unexpected parse error becomes a ContractViolation, the
         # same contract `model_validate` failures use below, so `handle` can
         # isolate this one message instead of the error wedging the mailbox.
+        unreadable: str | None = None
         try:
             _normalise_units(payload)
         except ContractViolation:
             raise
         except Exception as exc:  # noqa: BLE001 - malformed model output stays inside the extraction contract
-            raise ContractViolation(f"Model output could not be normalised: {exc}") from exc
+            unreadable = type(exc).__name__
+        if unreadable is not None:
+            # Raised outside the handler: no cause and no context, because the original
+            # message can hold the model's text.
+            raise ContractViolation(f"Model output could not be normalised: {unreadable}")
         _flag_ambiguous_day_month(payload)
         _flag_weekday_mismatch(payload)
         _mark_impossible_values_invalid(payload)
 
+        invalid: str | None = None
         try:
             result = ExtractionResult.model_validate(payload)
         except Exception as exc:
+            invalid = _error_locations(exc)
+        if invalid is not None:  # outside the handler: pydantic's error quotes the model's input
             raise ContractViolation(
-                f"Model output did not satisfy the extraction contract: {exc}"
-            ) from exc
+                f"Model output did not satisfy the extraction contract: {invalid}"
+            )
 
         _log.debug(
             "extraction complete: %d field(s) stated",
             len(result.fields_by_status(FieldStatus.STATED)),
         )
         _fields = to_extracted_fields(result)
+        # Names only: the values are the client's shipment (places, commodity, dates).
         _log.info(
-            "extraction fields: %s",
-            {
-                f: getattr(_fields, f)
+            "extraction fields stated: %s",
+            [
+                f
                 for f in (
                     "pcs",
                     "weight_kg",
@@ -291,9 +301,63 @@ class OpenRouterExtractionAdapter:
                     "delivery_type",
                 )
                 if getattr(_fields, f) is not None
-            },
+            ],
         )
         return result
+
+
+_VIOLATION_KINDS = (
+    "OpenRouter reported an error",
+    "Model response",
+    "Model returned",
+    "Model did not return valid JSON",
+    "Model output could not be normalised",
+    "Model output did not satisfy the extraction contract",
+    "Conflicting dimension units",
+    "No extraction model configured",
+)
+
+
+def _violation_kind(exc: ContractViolation) -> str:
+    """A fixed phrase for a violation, safe to log; anything unknown is unclassified."""
+    text = str(exc)
+    return next((k for k in _VIOLATION_KINDS if text.startswith(k)), "unclassified")
+
+
+_NESTED_NAMES = frozenset(
+    {"value", "unit", "status", "evidence", "note", "length", "width", "height"}
+)
+
+
+def _location(loc: object) -> str:
+    """A validation path with every model-controlled part withheld. A path element can be a key
+    the model invented (``extra_forbidden``), so only the contract's own field names and a
+    fixed set of nested names are kept."""
+    parts = loc if isinstance(loc, tuple) else ()
+    top = ExtractionResult.model_fields
+    kept = [
+        str(p)
+        if (i == 0 and p in top) or (i > 0 and (p in _NESTED_NAMES or isinstance(p, int)))
+        else "?"
+        for i, p in enumerate(parts)
+    ]
+    return ".".join(kept)
+
+
+def _error_locations(exc: Exception) -> str:
+    """Where a validation failed (field paths and error types), never the offending value:
+    pydantic's own text quotes the input, which is the model's output."""
+    errors = getattr(exc, "errors", None)
+    if not callable(errors):
+        return type(exc).__name__
+    try:
+        found = [
+            f"{_location(e.get('loc', ()))}:{e.get('type', '?')}"
+            for e in errors(include_input=False, include_url=False)
+        ]
+    except Exception:  # noqa: BLE001 - a diagnostic must not replace the real failure
+        return type(exc).__name__
+    return "; ".join(found[:10]) or type(exc).__name__
 
 
 def _recover_labelled_pickup_origin(payload: dict[str, Any], text: str) -> None:
@@ -398,18 +462,12 @@ def _normalise_units(payload: dict[str, Any]) -> None:
             elif canon is not None:
                 if thousand or units.kilo_suffix_in(weight.get("evidence"), float(value)):
                     value = value * 1000  # "1.5k kg" is 1,500 kg
-                    _log.info("extraction: weight %sk read as %s", seen, _number_text(value))
+                    _log.info("extraction: weight thousands suffix applied")
                 figure = units.preconverted_weight(weight.get("evidence"), float(value), canon)
                 if figure is not None:
                     # "12 tonnes" reported as 12000 tonne: the model converted
                     # once already. The written figure is converted instead.
-                    _log.info(
-                        "extraction: weight %s %s is already in kg; the email writes %s %s",
-                        seen,
-                        raw,
-                        _number_text(figure),
-                        raw,
-                    )
+                    _log.info("extraction: weight already converted by the model")
                     value = figure
                     seen = _number_text(value)
                 if units.is_per_piece(weight.get("evidence")):
@@ -419,7 +477,7 @@ def _normalise_units(payload: dict[str, Any]) -> None:
                 else:
                     payload["weight_kg"] = {**weight, "value": units.to_kg(value, canon)}
                 if canon != "kg":
-                    _log.info("extraction: weight converted from %s %s to kg", seen, raw)
+                    _log.info("extraction: weight converted from %s to kg", canon)
             else:
                 missing = raw is None or (isinstance(raw, str) and raw.strip().lower() in _NO_UNIT)
                 marker = units.UNIT_MISSING_MARKER if missing else units.UNIT_UNSUPPORTED_MARKER
@@ -476,7 +534,7 @@ def _normalise_units(payload: dict[str, Any]) -> None:
         stated_pcs = isinstance(pcs, dict) and pcs.get("status") == "stated"
         count = pcs.get("value") if stated_pcs else None  # type: ignore[union-attr]
         if count == chained[0]:
-            _log.info("extraction: dimensions %s read past the piece count %d", seen, count)
+            _log.info("extraction: dimensions read past the piece count")
             sides = list(chained[1:])
             seen = " x ".join(_number_text(s) for s in sides)
         else:
@@ -492,7 +550,7 @@ def _normalise_units(payload: dict[str, Any]) -> None:
         converted = {side: units.to_inches(s, canon) for side, s in zip(_SIDES, sides, strict=True)}
         payload["dimensions_in"] = {**dims, "value": converted}
         if canon != "in":
-            _log.info("extraction: dimensions converted from %s %s to inches", seen, raw)
+            _log.info("extraction: dimensions converted from %s to inches", canon)
         return
     missing = raw is None or (isinstance(raw, str) and raw.strip().lower() in _NO_UNIT)
     marker = units.UNIT_MISSING_MARKER if missing else units.UNIT_UNSUPPORTED_MARKER
@@ -513,7 +571,7 @@ def _total_per_piece_weight(
     count = pcs.get("value") if isinstance(pcs, dict) and pcs.get("status") == "stated" else None
     if isinstance(count, int) and not isinstance(count, bool) and count > 0:
         payload["weight_kg"] = {**weight, "value": units.times_pieces(value, unit, count)}
-        _log.info("extraction: per-piece weight %s multiplied by %d pieces", shown, count)
+        _log.info("extraction: per-piece weight multiplied by the piece count")
         return
     payload["weight_kg"] = {
         "status": "invalid",
@@ -558,7 +616,7 @@ def _convert_feet_inches(
         **dims,
         "value": dict(zip(_SIDES, inches, strict=True)),
     }
-    _log.info("extraction: dimensions converted from %s (feet and inches) to inches", seen)
+    _log.info("extraction: dimensions converted from feet and inches to inches")
 
 
 def _flag_ambiguous_day_month(payload: dict[str, Any]) -> None:
