@@ -14,6 +14,7 @@ Nothing here logs message content: only fixed labels and counts (§16).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import secrets
 from typing import TYPE_CHECKING, Any
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
 _log = get_logger("adapters.extraction.observer")
 _MAX_OBSERVATIONS = 60
+_UNREADABLE = object()
 
 
 class OpenRouterConversationObserver:
@@ -86,20 +88,24 @@ def parse_observations(content: str, *, model_id: str) -> ObservationSet:
     text = content.strip()
     if text.startswith("```"):
         text = text.strip("`").removeprefix("json").strip()
-    try:
+    # Raised outside the handlers: a chained JSONDecodeError or ValidationError
+    # would carry the model's output into any traceback that prints it.
+    raw: Any = _UNREADABLE
+    with contextlib.suppress(json.JSONDecodeError):
         raw = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ContractViolation("Observation output was not JSON") from exc
+    if raw is _UNREADABLE:
+        raise ContractViolation("Observation output was not JSON")
     if not isinstance(raw, dict) or set(raw) - {"observations", "language"}:
         raise ContractViolation("Observation output had an unexpected shape")
     items = raw.get("observations", [])
     if not isinstance(items, list) or len(items) > _MAX_OBSERVATIONS:
         raise ContractViolation("Observation list missing or too long")
     language = raw.get("language")
-    try:
+    observations: tuple[Observation, ...] | None = None
+    with contextlib.suppress(ValidationError):
         observations = tuple(Observation.model_validate(item) for item in items)
-    except ValidationError as exc:
-        raise ContractViolation("An observation did not match the schema") from exc
+    if observations is None:
+        raise ContractViolation("An observation did not match the schema")
     return ObservationSet(
         observations=observations,
         language=language if isinstance(language, str) else None,

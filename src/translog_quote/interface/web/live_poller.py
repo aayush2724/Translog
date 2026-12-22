@@ -200,7 +200,7 @@ class LivePoller:
                 self._polls,
                 time.monotonic() - started,
                 resident_kb(),
-                exc,
+                error,
             )
             return False
         # A poll that returned owns its own verdict: it clears the error itself,
