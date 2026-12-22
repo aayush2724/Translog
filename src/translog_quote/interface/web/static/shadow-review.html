@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Shadow reviewer</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/shadow-review.css">
+</head>
+<body class="sr-body">
+  <main class="sr-main">
+    <header class="sr-head">
+      <h1>Shadow reviewer</h1>
+      <p class="sr-lede">Compare what the regex classifier decided with what the AI candidate would have decided. Your verdicts are labels only: they never change routing, a request, a draft, an approval or a send.</p>
+    </header>
+
+    <p id="sr-banner" class="sr-banner" role="status" hidden></p>
+
+    <section class="sr-controls" aria-label="Controls">
+      <label for="sr-day">Day (YYYYMMDD)</label>
+      <input id="sr-day" type="text" inputmode="numeric" maxlength="8" pattern="[0-9]{8}" autocomplete="off">
+      <button id="sr-load" type="button">Load</button>
+      <button id="sr-summary" type="button">Summary</button>
+      <button id="sr-summary-all" type="button" hidden>All mailboxes (administrator)</button>
+    </section>
+
+    <p id="sr-status" class="sr-status" role="status"></p>
+
+    <section id="sr-summary-box" class="sr-summary" aria-live="polite" hidden></section>
+
+    <p id="sr-empty" class="sr-empty" hidden>No shadow records for this day.</p>
+    <div class="sr-scroll">
+      <table id="sr-table" class="sr-table" hidden>
+        <thead>
+          <tr>
+            <th scope="col">Time (UTC)</th>
+            <th scope="col">Regex</th>
+            <th scope="col">AI candidate</th>
+            <th scope="col">Result</th>
+            <th scope="col">Latency</th>
+            <th scope="col">Usage</th>
+            <th scope="col">Evidence</th>
+            <th scope="col">Your verdict</th>
+          </tr>
+        </thead>
+        <tbody id="sr-rows"></tbody>
+      </table>
+    </div>
+    <button id="sr-more" type="button" hidden>Load more</button>
+  </main>
+  <script src="/shadow-review.js" defer></script>
+</body>
+</html>

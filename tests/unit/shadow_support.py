@@ -22,12 +22,15 @@ class RecordingRedis:
         self.values: dict[str, int] = {}
         self.strings: dict[str, tuple[str, int | None]] = {}
         self.ttls: dict[str, int] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
         self.fail = False
+        #: Command names that raise (everything else works): one failing command, not an outage.
+        self.fail_names: set[str] = set()
 
     def _log(self, name: str, *args: Any) -> None:
         with self._lock:
             self.commands.append((name, args))
-        if self.fail:
+        if self.fail or name in self.fail_names:
             raise ConnectionError("redis is down")
 
     @property
@@ -50,6 +53,14 @@ class RecordingRedis:
         with self._lock:
             self.strings[key] = (value, ex)
         return True
+
+    def zadd(self, key: str, mapping: dict[str, float]) -> int:
+        self._log("zadd", key, tuple(mapping))
+        with self._lock:
+            members = self.zsets.setdefault(key, {})
+            added = sum(1 for m in mapping if m not in members)
+            members.update(mapping)
+            return added
 
     def reset(self) -> None:
         self.commands.clear()

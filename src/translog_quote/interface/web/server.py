@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, unquote
 
 from translog_quote.domain.quotation import NotADecision
 from translog_quote.errors import AutomationStateUnavailable, TranslogError
-from translog_quote.interface.web import live_serialize, ops_summary, serialize
+from translog_quote.interface.web import live_serialize, ops_summary, serialize, shadow_review
 from translog_quote.interface.web.admin import AdminConsole, AdminRefused, Credential
 from translog_quote.interface.web.admin_store import checked_operator, verify_secret
 from translog_quote.interface.web.historical import (
@@ -728,6 +728,11 @@ class DemoServer(ThreadingHTTPServer):
         # console. Merged with TRANSLOG_USERS at sign-in time; env var wins.
         self.roster_store: RosterStore | None = (
             build_roster_store(settings) if settings is not None else None
+        )
+        # M5-S3 shadow reviewer: None unless intent_shadow.review_enabled, in which case its
+        # routes answer 404 and no Redis client is ever built for them.
+        self.review: shadow_review.ShadowReviewService | None = shadow_review.build_service(
+            settings
         )
         self._roster_cache: dict[str, str] | None = None
         self._roster_cache_at: float = 0.0
@@ -1489,6 +1494,10 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             self._reject_unauthenticated(path)
             return
 
+        if shadow_review.handles(path):
+            self._do_shadow_review("GET", path, query)
+            return
+
         if path == "/api/state" and self._demo.history is not None:
             self._send_json({"error": "not found"}, status=404)
             return
@@ -1744,6 +1753,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if self._rejects_cross_site():
             self._send_json({"error": "forbidden"}, status=403)
+            return
+        if shadow_review.handles(path):
+            self._do_shadow_review("POST", path, "")
             return
         if path.startswith("/api/live/"):
             name = path.removeprefix("/api/live/")
@@ -2508,6 +2520,76 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
         username = _session_username(cookie, credential.key)
         return username is not None and self._session_allows(username, cookie)
+
+    def _shadow_caller(self, live: MultiAccountSession) -> shadow_review.Caller:
+        """Who is asking, for the shadow reviewer, from THIS request's cookie.
+
+        Only a named per-user session counts: not authentication-off, not the shared dashboard
+        token, and never the ``/admin`` cookie (signed with a different key, so it cannot parse
+        as a desk session). The roster and the session floor are asked again here, whatever the
+        request gate already did. The mailbox is the session's own slot, and only if it is one of
+        the running desk's sessions; anything else is unresolved and gets no mailbox."""
+        credential = self._dashboard_credential()
+        cookie = _cookie_value(self.headers.get("Cookie"), _SESSION_COOKIE)
+        username = _session_username(cookie, credential.key) if credential is not None else None
+        individual = username is not None and self._session_allows(username, cookie)
+        slot = self._session_slot() if individual else None
+        if slot not in live.sessions:
+            slot = None
+        accounts = {
+            key: (session.account.state_id if session.account is not None else "")
+            for key, session in live.sessions.items()
+        }
+
+        def held() -> dict[str, str]:
+            if slot is None:
+                return {}
+            with self._demo.lock:
+                return live.sessions[slot].held_message_requests()
+
+        return shadow_review.Caller(
+            individual=individual,
+            username=username or "",
+            slot=slot,
+            is_admin=individual and self._is_admin_session(),
+            accounts=accounts,
+            held=held,
+        )
+
+    def _do_shadow_review(self, method: str, path: str, query: str) -> None:
+        """The shadow reviewer's routes. 404 unless review is switched on AND this is the
+        running multi-account desk; everything else is decided in ``shadow_review``."""
+        service = self._demo.review
+        live = self._demo.live
+        if service is None or not isinstance(live, MultiAccountSession):
+            self._send_json({"error": "not found"}, status=404)
+            return
+        body: dict[str, object] = {}
+        if method == "POST":
+            if not shadow_review.same_origin(
+                self.headers.get("Host"),
+                self.headers.get_all("Origin") or [],
+                self.headers.get_all("Referer") or [],
+                self.headers.get_all("Sec-Fetch-Site") or [],
+            ):
+                self._send_json({"error": "forbidden"}, status=403)
+                return
+            try:
+                body = self._read_json()
+            except (ValueError, UnicodeDecodeError):
+                self._send_json({"error": "bad request"}, status=400)
+                return
+        caller = self._shadow_caller(live)
+        response = (
+            service.get(path, query, caller)
+            if method == "GET"
+            else service.post(path, body, caller)
+        )
+        if response.asset is not None:
+            filename, content_type = response.asset
+            self._send_bytes((_STATIC_DIR / filename).read_bytes(), content_type)
+        else:
+            self._send_json(response.body or {}, status=response.status)
 
     def _do_live_original(self, query: str) -> None:
         """The customer message behind a held request, for the person deciding on it.

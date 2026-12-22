@@ -825,6 +825,16 @@ class IntentShadowSettings(BaseModel):
     breaker_seconds: int = Field(default=60, ge=1, le=3600)
     """After a Redis failure shadow stops for this long: no model call, no command.
     (An unavailable model provider pauses it for a fixed 30 s.)"""
+    review_enabled: bool = False
+    """M5-S3: serve the reviewer page and its routes. Off: they answer 404 and no Redis
+    command or client is ever created for them. Independent of ``enabled``: older records
+    stay reviewable after shadow is switched off."""
+    review_show_evidence: bool = False
+    """Off: the reviewer page never shows evidence spans or reason text, even when records
+    hold them. Needs ``persist_evidence`` to have anything to show."""
+    review_page_size: int = Field(default=25, ge=1, le=50)
+    review_verdict_retention_days: int = Field(default=90, ge=1, le=365)
+    """Verdicts hold fixed labels only, no customer text, so they may outlive the records."""
 
 
 class Settings(BaseSettings):
