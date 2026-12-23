@@ -26,7 +26,7 @@ from datetime import time as time_of_day
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote, urlencode
 
 from translog_quote.domain.quotation import NotADecision
 from translog_quote.errors import AutomationStateUnavailable, TranslogError
@@ -54,7 +54,7 @@ from translog_quote.interface.web.user_store import (
     SessionFloorUnavailableError,
     build_user_store,
 )
-from translog_quote.observability import get_logger
+from translog_quote.observability import describe_failure, get_logger, safe_id
 from translog_quote.pipeline.outbound import DeliveryHeld
 
 if TYPE_CHECKING:
@@ -202,7 +202,7 @@ def _str_or_none(value: object) -> str | None:
 
 
 def _redact_onboarding_query(request_line: str) -> str:
-    """Drop the query string from an ``/onboard`` access-log line.
+    """Drop the query string from an ``/onboard`` or archive access-log line.
 
     Google's redirect carries the one-time ``code`` and the ``state`` in the
     query; neither belongs in a log. The request line looks like
@@ -210,7 +210,7 @@ def _redact_onboarding_query(request_line: str) -> str:
     """
     method, sep, rest = request_line.partition(" ")
     target, sep2, tail = rest.partition(" ")
-    if not sep or not sep2 or not target.startswith("/onboard"):
+    if not sep or not sep2 or not target.startswith(("/onboard", "/api/live/archive")):
         return request_line
     path = target.partition("?")[0]
     return f"{method} {path} {tail}" if "?" in target else request_line
@@ -1564,43 +1564,15 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/live/archive":
-            # A read over every request the desk holds, however old. Same
-            # sign-in as the state read; the filters are parsed and bounded,
-            # and a malformed one is refused in words rather than guessed at.
-            live = self._demo.read_view()
-            if live is None:
-                self._send_json({"error": "not found"}, status=404)
-                return
-            try:
-                asked = _archive_query(query)
-            except ValueError as exc:
-                self._send_json({"error": str(exc)}, status=400)
-                return
-            is_admin = self._is_admin_session()
-            slot = self._session_slot()
-            if self._mailbox_unavailable(slot, live):
-                return
-            poller = self._demo.poller
-            frozen = (
-                live
-                if isinstance(live, HistoricalView)
-                else poller.frozen_session
-                if poller is not None
-                else None
-            )
-            account_filter = None if is_admin else slot
-            if frozen is not None:
-                result = live_serialize.archive(
-                    frozen, asked, show_handler=is_admin, account_filter=account_filter
+            # Search text must not travel in a URL (access and edge logs keep
+            # URLs); the desk posts it. A GET still serves filters-only reads.
+            if parse_qs(query, keep_blank_values=False).get("q"):
+                self._send_json(
+                    {"error": "Send search text in a POST request body, not the URL."},
+                    status=400,
                 )
-            else:
-                with self._demo.lock:
-                    result = live_serialize.archive(
-                        live, asked, show_handler=is_admin, account_filter=account_filter
-                    )
-            self._annotate_history(result, live, account_filter)
-            _scope_row_actions(result, slot)
-            self._send_json(result)
+                return
+            self._do_live_archive(query)
             return
 
         table = _LIVE_FILES if self._demo.is_live else _STATIC_FILES
@@ -1706,6 +1678,7 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         if (
             self._demo.maintenance_read_only
             and path not in _MAINTENANCE_SESSION_POSTS
+            and path != "/api/live/archive"  # a read that travels as a POST
             and not (
                 self._demo.reconnection
                 and path
@@ -1759,7 +1732,9 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/live/"):
             name = path.removeprefix("/api/live/")
-            if name in _LIVE_READS:
+            if name == "archive":
+                self._do_live_archive_post()
+            elif name in _LIVE_READS:
                 self._do_live_preview()
             else:
                 self._do_live_post(name)
@@ -2088,10 +2063,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         except AdminRefused as exc:
             self._send_json({"error": str(exc)}, status=409)
         except TranslogError as exc:
-            _log.warning("Admin action %s failed: %s", name, exc, exc_info=True)
+            # Class and location only: the body carries secrets being rotated.
+            _log.warning("Admin action %s failed: %s", name, describe_failure(exc))
             self._send_json({"error": type(exc).__name__}, status=500)
         except Exception as exc:  # noqa: BLE001 - the boundary of the process
-            _log.exception("Unhandled failure in admin action %s", name)
+            _log.error("Unhandled failure in admin action %s: %s", name, describe_failure(exc))
             self._send_json({"error": type(exc).__name__}, status=500)
 
     def _do_user_reset(self) -> None:
@@ -2229,7 +2205,12 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         except (AdminRefused, OnboardingRefused) as exc:
             self._send_json({"error": str(exc)}, status=409)
         except Exception as exc:  # noqa: BLE001 - the boundary of the process
-            _log.exception("Unhandled failure in mailbox action %s", action)
+            _log.error(
+                "Unhandled failure in mailbox action %s for slot %s: %s",
+                action,
+                safe_id(slot),
+                describe_failure(exc),
+            )
             self._send_json({"error": type(exc).__name__}, status=500)
 
     # ------------------------------------------------------------- onboard --
@@ -2274,8 +2255,10 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 binding=_cookie_value(self.headers.get("Cookie"), _ONBOARD_COOKIE),
             )
             outcome = result.outcome
-        except Exception:  # noqa: BLE001 - the public edge: a person sees a sentence, not a trace
-            _log.exception("Unhandled failure completing an onboarding callback")
+        except Exception as exc:  # noqa: BLE001 - the public edge: a sentence, not a trace
+            _log.error(
+                "Unhandled failure completing an onboarding callback: %s", describe_failure(exc)
+            )
             outcome = Outcome.UNAVAILABLE
         if outcome is Outcome.INVALID_STATE:
             _ONBOARD_LIMITER.failed(client)
@@ -2314,8 +2297,8 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"status": view.status.value, "address": view.address})
                 return
             started = service.start(link)
-        except Exception:  # noqa: BLE001 - the public edge
-            _log.exception("Unhandled failure in onboarding %s", name)
+        except Exception as exc:  # noqa: BLE001 - the public edge
+            _log.error("Unhandled failure in onboarding %s: %s", name, describe_failure(exc))
             self._send_json({"error": "unavailable"}, status=503)
             return
         if started is None:
@@ -2423,10 +2406,15 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # The class of failure, never its contents: adapter messages can
             # carry provider detail that does not belong in a browser.
             #
-            # Logged in full with its traceback, though: the browser sees only
-            # the class name, so without this a 500 on approve left nothing to
-            # say whether the send token, the rate or the draft was at fault.
-            _log.warning("Live action %s failed: %s", name, exc, exc_info=True)
+            # Logged as class, request and code location, never its text: that
+            # says whether the send token, the rate or the draft was at fault
+            # without copying client correspondence or provider detail into logs.
+            _log.warning(
+                "Live action %s failed for request %s: %s",
+                name,
+                safe_id(request_id),
+                describe_failure(exc),
+            )
             self._send_json({"error": type(exc).__name__}, status=500)
         except Exception as exc:  # noqa: BLE001 - the boundary of the process
             # Not every failure below is a TranslogError — `NotADecision` and
@@ -2435,7 +2423,12 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
             # no JSON body, the browser's `response.json()` throws, and the
             # page reports that the server did not respond — which is both
             # wrong and unactionable. The class name is safe and says enough.
-            _log.exception("Unhandled failure in live action %s", name)
+            _log.error(
+                "Unhandled failure in live action %s for request %s: %s",
+                name,
+                safe_id(request_id),
+                describe_failure(exc),
+            )
             self._send_json({"error": type(exc).__name__}, status=500)
 
     def _require_individual(
@@ -2631,6 +2624,71 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         except LiveSequenceError as exc:
             self._send_json({"error": str(exc)}, status=409)
 
+    def _do_live_archive(self, query: str) -> None:
+        """The archive search, from a GET query string or a POSTed JSON body.
+
+        A read over every request the desk holds, however old. Same sign-in as
+        the state read; the filters are parsed and bounded, and a malformed one
+        is refused in words rather than guessed at.
+        """
+        live = self._demo.read_view()
+        if live is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        try:
+            asked = _archive_query(query)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        is_admin = self._is_admin_session()
+        slot = self._session_slot()
+        if self._mailbox_unavailable(slot, live):
+            return
+        poller = self._demo.poller
+        frozen = (
+            live
+            if isinstance(live, HistoricalView)
+            else poller.frozen_session
+            if poller is not None
+            else None
+        )
+        account_filter = None if is_admin else slot
+        if frozen is not None:
+            result = live_serialize.archive(
+                frozen, asked, show_handler=is_admin, account_filter=account_filter
+            )
+        else:
+            with self._demo.lock:
+                result = live_serialize.archive(
+                    live, asked, show_handler=is_admin, account_filter=account_filter
+                )
+        self._annotate_history(result, live, account_filter)
+        _scope_row_actions(result, slot)
+        self._send_json(result)
+
+    def _do_live_archive_post(self) -> None:
+        """The desk's archive search. A POST only so the search text travels in
+        the body, never in a URL; authenticated and cross-site-guarded by the
+        caller like every live POST, and read-only like the GET."""
+        try:
+            body = self._read_json()
+        except ValueError:
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return
+        pairs: list[tuple[str, str]] = []
+        for name, value in body.items():
+            if isinstance(value, bool) or not isinstance(value, str | int):
+                self._send_json({"error": f"{name} must be text or a number"}, status=400)
+                return
+            pairs.append((name, str(value)))
+        try:
+            query = urlencode(pairs)
+        except UnicodeError:  # a lone surrogate: JSON allows it, UTF-8 does not
+            self._send_json({"error": "search text is not valid text"}, status=400)
+            return
+        # Same parser, bounds and refusals as the GET query string.
+        self._do_live_archive(query)
+
     def _do_live_preview(self) -> None:
         """The client email APPROVE would send for the given choice and note.
 
@@ -2671,7 +2729,11 @@ class DemoRequestHandler(BaseHTTPRequestHandler):
         except LiveSequenceError as exc:
             self._send_json({"error": str(exc)}, status=409)
         except Exception as exc:  # noqa: BLE001 - the boundary of the process
-            _log.exception("Unhandled failure in quotation preview")
+            _log.error(
+                "Unhandled failure in quotation preview for request %s: %s",
+                safe_id(request_id),
+                describe_failure(exc),
+            )
             self._send_json({"error": type(exc).__name__}, status=500)
 
     def _read_json(self) -> dict[str, object]:

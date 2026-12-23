@@ -148,12 +148,14 @@ def rotate(
 # --- the gate ----------------------------------------------------------------------
 
 
-def test_a_translog_error_in_an_admin_action_is_logged_with_its_traceback(
+def test_a_translog_error_in_an_admin_action_is_logged_by_class_and_place(
     server: DemoServer,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The browser gets the class name only; the operator's log must say what broke."""
+    """The browser gets the class name only; the operator's log says what broke and
+    where (class and code location), never the exception's text or a traceback,
+    which for a rotation can carry the secrets in the request."""
     import logging
 
     from translog_quote.errors import PermanentFailure
@@ -174,8 +176,9 @@ def test_a_translog_error_in_an_admin_action_is_logged_with_its_traceback(
     assert status == 500
     assert payload == {"error": "PermanentFailure"}
     record = next(r for r in caplog.records if "failed" in r.getMessage())
-    assert "admin store unwritable" in record.getMessage()
-    assert record.exc_info is not None
+    assert "PermanentFailure at interface/web/server.py:" in record.getMessage()
+    assert "admin store unwritable" not in record.getMessage()
+    assert record.exc_info is None
 
 
 def test_the_console_has_its_own_closed_whitelists() -> None:

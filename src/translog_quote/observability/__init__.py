@@ -7,6 +7,11 @@ entirely and lives in `pipeline.audit`.
 Never log a secret, a credential or a raw API key.
 """
 
-from translog_quote.observability.logging import configure_logging, get_logger
+from translog_quote.observability.logging import (
+    configure_logging,
+    describe_failure,
+    get_logger,
+    safe_id,
+)
 
-__all__ = ["configure_logging", "get_logger"]
+__all__ = ["configure_logging", "describe_failure", "get_logger", "safe_id"]

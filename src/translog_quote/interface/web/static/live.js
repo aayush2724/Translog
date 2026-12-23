@@ -2,7 +2,7 @@
  *
  * Rendering rules, the same strict ones the scripted POC follows:
  *  - every node is built with createElement/textContent — no innerHTML, ever;
- *  - the only network calls are same-origin /api/live/state, /api/live/archive
+ *  - the only network calls are same-origin /api/live/state, /api/live/archive (POST)
  *    (a read-only search over every request the desk has ever held) and
  *    /api/live/<action>;
  *  - the browser holds presentation state only (which view is open, what the
@@ -1109,18 +1109,24 @@ async function loadArchive(page) {
   a.error = null;
   renderArchiveResults();
   const f = ui.filter;
-  const params = [
-    "stage=completed", `offset=${(wanted - 1) * ARCHIVE_PAGE_SIZE}`, `limit=${ARCHIVE_PAGE_SIZE}`,
-  ];
+  // Filters travel in a POST body, never the URL: search text can name a
+  // client, and URLs end up in access and edge logs.
+  const query = {
+    stage: "completed", offset: (wanted - 1) * ARCHIVE_PAGE_SIZE, limit: ARCHIVE_PAGE_SIZE,
+  };
   for (const group of ["bucket", "direction", "mode", "load", "outcome", "handler", "account"]) {
-    if (f[group]) params.push(`${group}=${encodeURIComponent(f[group])}`);
+    if (f[group]) query[group] = f[group];
   }
   const text = a.query.trim();
-  if (text) params.push(`q=${encodeURIComponent(text)}`);
+  if (text) query.q = text;
   const since = archiveSince(a.period);
-  if (since) params.push(`since=${since}`);
+  if (since) query.since = since;
   try {
-    const response = await fetch(`/api/live/archive?${params.join("&")}`);
+    const response = await fetch("/api/live/archive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(query),
+    });
     if (response.status === 401) {
       window.location.assign("/login");
       return;

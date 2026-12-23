@@ -218,10 +218,35 @@ class HistoricalProvider:
     def view(self, live: LiveSession | MultiAccountSession | None = None) -> HistoricalView:
         from translog_quote.interface.web.multi_account_session import MultiAccountSession
 
-        if self.reader is not None and time.monotonic() - self._at >= 30:
-            self._histories = {row.slot: self.reader.read(row) for row in self.manifest.mailboxes}
-            self._status = self.reader.automation_status()
-            self._at = time.monotonic()
+        active_sessions: dict[str, LiveSession] = {}
+        if isinstance(live, MultiAccountSession):
+            active_sessions = live.sessions
+        elif live is not None:
+            namespace = live.account.state_id if live.account is not None else "default"
+            matching = [
+                r
+                for r in self.manifest.mailboxes
+                if r.namespace == namespace
+                and r.address == (live.mailbox_address or "").strip().lower()
+            ]
+            if len(matching) != 1:
+                raise ValueError(
+                    "single live mailbox requires an exact historical identity mapping"
+                )
+            active_sessions = {matching[0].slot: live}
+        if self.reader is not None:
+            # A slot with a live session is served from it (or refused on an
+            # identity change) below, so its stored history is never shown:
+            # re-reading it every 30 s only cost Redis bandwidth.
+            stale = time.monotonic() - self._at >= 30
+            for row in self.manifest.mailboxes:
+                if row.slot in active_sessions:
+                    self._histories.pop(row.slot, None)
+                elif stale or row.slot not in self._histories:
+                    self._histories[row.slot] = self.reader.read(row)
+            if stale:
+                self._status = self.reader.automation_status()
+                self._at = time.monotonic()
         sessions: dict[str, LiveSession | HistoricalMailbox] = {
             slot: HistoricalMailbox(history, self._status)
             for slot, history in self._histories.items()
@@ -240,22 +265,6 @@ class HistoricalProvider:
             }
             for row in self.manifest.mailboxes
         }
-        active_sessions: dict[str, LiveSession] = {}
-        if isinstance(live, MultiAccountSession):
-            active_sessions = live.sessions
-        elif live is not None:
-            namespace = live.account.state_id if live.account is not None else "default"
-            matching = [
-                r
-                for r in self.manifest.mailboxes
-                if r.namespace == namespace
-                and r.address == (live.mailbox_address or "").strip().lower()
-            ]
-            if len(matching) != 1:
-                raise ValueError(
-                    "single live mailbox requires an exact historical identity mapping"
-                )
-            active_sessions = {matching[0].slot: live}
         for slot, active in active_sessions.items():
             if not self.matches_live_identity(slot, active):
                 # A slot handed to another address must never inherit the

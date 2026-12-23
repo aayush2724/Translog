@@ -417,6 +417,10 @@ class GmailEmailSink:
         # Appended only after the provider accepted it. A failed send must not
         # look like a delivered one in the run's own record of what went out.
         self.sent.append(message)
-        # Recipient and subject only. Never the body — it is client
-        # correspondence — and never anything from the credential.
-        _log.info("Gmail send accepted: to=%s subject=%r", message.to_address, message.subject)
+        # Ids only. Recipient, subject and body are client correspondence and
+        # stay out of logs; the audit trail and the Sent folder record them.
+        _log.info(
+            "Gmail send accepted: request=%s gmail_id=%s",
+            message.request_id or "-",
+            provider_id if isinstance(provider_id, str) and provider_id else "-",
+        )

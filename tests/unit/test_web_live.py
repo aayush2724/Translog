@@ -1306,13 +1306,14 @@ def test_an_error_response_names_the_class_and_nothing_else(
     assert payload == {"error": "RuntimeError"}
 
 
-def test_a_translog_error_is_logged_with_its_traceback_and_not_sent_to_the_browser(
+def test_a_translog_error_is_logged_by_class_and_place_and_not_sent_to_the_browser(
     live_server: DemoServer,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A rejected send token surfaces as `PermanentFailure`. The browser gets the
-    class name only, but the operator's log must say what broke and where."""
+    class name only; the operator's log says what broke and where (class and code
+    location), never the exception's text, which can carry provider detail."""
     import logging
 
     from translog_quote.errors import PermanentFailure
@@ -1329,8 +1330,10 @@ def test_a_translog_error_is_logged_with_its_traceback_and_not_sent_to_the_brows
     assert status == 500
     assert payload == {"error": "PermanentFailure"}
     record = next(r for r in caplog.records if "failed" in r.getMessage())
-    assert "invalid_grant" in record.getMessage()
-    assert record.exc_info is not None
+    assert "PermanentFailure at interface/web/server.py:" in record.getMessage()
+    assert "in explode" in record.getMessage(), "the raising frame is named"
+    assert "invalid_grant" not in record.getMessage()
+    assert record.exc_info is None
 
 
 # --- the page reads the mailbox by no action of anyone's ------------------------
