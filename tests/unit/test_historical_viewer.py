@@ -643,6 +643,55 @@ def test_normal_live_overlay_preserves_active_owner_and_disconnected_history() -
     assert view.availability[0]["problems"] == ["mailbox identity changed"]
 
 
+def test_live_slots_are_not_reread_and_history_slots_still_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from translog_quote.interface.web import historical
+
+    clock = [1000.0]
+    monkeypatch.setattr(historical.time, "monotonic", lambda: clock[0])
+    client = FakeRedis()
+    rows = (mapping("e"), mapping("f"))
+    for row in rows:
+        seed(client, row)
+    wire = ReadTripwire(client)
+    provider = HistoricalProvider(HistoryManifest(mailboxes=rows), RedisHistoryReader(wire))
+    active = SimpleNamespace(
+        account=SimpleNamespace(state_id=rows[0].namespace),
+        mailbox_address=rows[0].address,
+        last_poll_error=None,
+        audit=SimpleNamespace(events=[]),
+    )
+    multi = object.__new__(MultiAccountSession)
+    multi.sessions = {"e": active}
+
+    def store_reads(row: HistoryMailbox) -> int:
+        return sum(k.startswith(f"translog:store:{row.namespace}:") for _, k in wire.reads)
+
+    def total(view: Any) -> int:
+        return sum(len(s.requests) for k, s in view.sessions.items() if k != "e" or s is not active)
+
+    view = provider.view(multi)
+    assert view.sessions["e"] is active and store_reads(rows[0]) == 0
+    first = store_reads(rows[1])
+    assert first > 0 and total(view) == 1
+
+    # Within 30 s nothing is re-read; after it only the history-only slot is.
+    newer = request("f", suffix="NEWER")
+    client.hset(key(rows[1], "requests"), newer.request_id, newer.model_dump_json())
+    clock[0] += 29
+    assert total(provider.view(multi)) == 1 and store_reads(rows[1]) == first
+    clock[0] += 1
+    assert total(provider.view(multi)) == 2
+    assert store_reads(rows[1]) == 2 * first and store_reads(rows[0]) == 0
+
+    # A slot that stops being live shows its stored history at once, not 30 s later.
+    multi.sessions = {}
+    view = provider.view(multi)
+    assert "e" in view.sessions and store_reads(rows[0]) > 0 and total(view) == 3
+    assert wire.attempted == []
+
+
 def test_mismatched_overlay_cannot_read_or_act_under_old_roster(fleet: Any) -> None:
     server, _ = fleet
     active = SimpleNamespace(

@@ -80,10 +80,21 @@ const intervals = [];
    that search is answered here with an empty archive and kept out of their
    stub; a check about the archive itself asks for the calls with `archive`. */
 const EMPTY_ARCHIVE = { total: 0, offset: 0, limit: 25, groups: [], items: [] };
+/* The archive filters the desk POSTed, written as the query string the older
+   assertions read. An archive URL that still carries a query fails outright:
+   search text must never travel in a URL. */
+function asSearch(url, init) {
+  if (!/^\/api\/live\/archive/.test(String(url))) return url;
+  if (String(url) !== "/api/live/archive" || !init || init.method !== "POST") {
+    throw new Error(`archive search must be a POST to a bare URL, got ${url}`);
+  }
+  return `${url}?${new URLSearchParams(JSON.parse(init.body))}`;
+}
+
 function withArchive(fetchStub, options) {
   if (options && options.archive) return fetchStub;
   return (url, init) => {
-    if (/^\/api\/live\/archive\?/.test(String(url))) {
+    if (String(url) === "/api/live/archive") {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(EMPTY_ARCHIVE) });
     }
     return fetchStub(url, init);
@@ -2696,8 +2707,8 @@ check("the Pending band is the boxed panel, with its count and the decisions it 
 
 check("Completed is open on an empty desk, boxed, and searches by itself", () => {
   const urls = [];
-  const t = load((url) => {
-    urls.push(url);
+  const t = load((url, init) => {
+    urls.push(asSearch(url, init));
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ total: 0, offset: 0, limit: 25, groups: [], items: [] }) });
   }, { archive: true });
   t.ui.snap = snapshotWith([], { active: true, following: 0 });
@@ -2732,8 +2743,8 @@ checkAsync("a search sends the words, period and outcome; Completed shows an out
       request({ request_id: "R-MAN", archived: false, outcome: { key: "manual_review", label: "Sent for manual review" } }),
     ],
   };
-  const t = load((url) => {
-    urls.push(url);
+  const t = load((url, init) => {
+    urls.push(asSearch(url, init));
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(answer) });
   }, { archive: true });
   t.ui.snap = snapshotWith([], { active: true, following: 0 });
@@ -2798,8 +2809,8 @@ check("each facet column lists the rows with a count, folds the rest behind one 
 
 checkAsync("clicking Import shows the import requests only, pending and completed alike, and Clear filters resets", async () => {
   const urls = [];
-  const t = load((url) => {
-    urls.push(url);
+  const t = load((url, init) => {
+    urls.push(asSearch(url, init));
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ total: 0, offset: 0, limit: 25, groups: [], items: [] }) });
   }, { archive: true });
   t.ui.snap = snapshotWith([
@@ -2995,8 +3006,10 @@ check("every pending request sits in exactly one of three groups, all three alwa
 checkAsync("searching by request reference filters both lists and releases automatic refresh", async () => {
   let total = 5;
   let searchUrl;
-  const t = load((url) => {
+  let searchInit;
+  const t = load((url, init) => {
     searchUrl = url;
+    searchInit = init;
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
       total, offset: 0, limit: 25, groups: [{ key: "quotation_sent", label: "Quotation sent", total }], items: [] }) });
   },
@@ -3020,7 +3033,10 @@ checkAsync("searching by request reference filters both lists and releases autom
   holder = t.holderFor("dashboard-list");
   const pending = holder.find((n) => n.className === "active-band");
   eq(/R-FIND/.test(pending.textContent) && !/R-OTHER/.test(pending.textContent), true, "only the matching request remains");
-  eq(new URLSearchParams(searchUrl.split("?")[1]).get("q"), "r-find", "Completed receives the same search");
+  eq(searchUrl, "/api/live/archive", "the search text never travels in the URL");
+  eq(searchInit.method, "POST", "it is posted");
+  eq(searchInit.headers["Content-Type"], "application/json", "as JSON, like every live POST");
+  eq(JSON.parse(searchInit.body).q, "r-find", "Completed receives the same search");
   eq(holder.find((n) => n.className === "active-count archive-count").textContent, "2", "the heading follows the new search");
 });
 

@@ -30,7 +30,7 @@ from translog_quote.interface.web.onboarding_store import (
     OnboardingRefused,
     PendingConsent,
 )
-from translog_quote.observability import get_logger
+from translog_quote.observability import describe_failure, get_logger
 from translog_quote.pipeline.audit import AuditEvent, AuditEventType
 from translog_quote.ports.mailbox_credentials import MailboxCredential
 
@@ -447,8 +447,12 @@ class OnboardingService:
         if self._on_connected is not None:
             try:
                 self._on_connected(slot)
-            except Exception:  # noqa: BLE001 - the connection stands; pickup retries on restart
-                _log.exception("Slot %s connected but could not be picked up live", slot)
+            except Exception as exc:  # noqa: BLE001 - the connection stands; pickup retries on restart
+                _log.error(
+                    "Slot %s connected but could not be picked up live: %s",
+                    slot,
+                    describe_failure(exc),
+                )
         return CallbackResult(Outcome.CONNECTED, slot)
 
     def _refuse(self, slot: str, token: str, outcome: Outcome, address: str | None) -> None:
