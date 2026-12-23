@@ -149,7 +149,9 @@ class MultiAccountSession:
                     automation=automation,
                 )
             except Exception as exc:  # noqa: BLE001 - one hosted slot must not stop the service
-                _log.warning("Hosted mailbox %s was not started: %s", account.account_id, exc)
+                _log.warning(
+                    "Hosted mailbox %s was not started: %s", account.account_id, type(exc).__name__
+                )
         return cls(settings, sessions, disabled=disabled)
 
     # ----------------------------------------------------- hosted mailboxes --
@@ -369,7 +371,9 @@ class MultiAccountSession:
                 )
             except Exception as exc:  # noqa: BLE001 - one account must not stop the rest
                 session.last_poll_error = type(exc).__name__
-                _log.warning("Mailbox poll failed for account %s: %s", account_id, exc)
+                _log.warning(
+                    "Mailbox poll failed for account %s: %s", account_id, type(exc).__name__
+                )
             else:
                 session.clear_authorization_failure()
 

@@ -1470,7 +1470,7 @@ class LiveSession:
                 tuple(sorted(self._held.values(), key=lambda r: (r.first_seen, r.gmail_id)))
             )
         except Exception as exc:  # noqa: BLE001 - fail closed: the checkpoint holds
-            _log.warning("Could not persist held replies (%s); watermark held", exc)
+            _log.warning("Could not persist held replies (%s); watermark held", type(exc).__name__)
             return False
         newly_held = [
             record
@@ -1883,7 +1883,7 @@ class LiveSession:
         except Exception as exc:  # noqa: BLE001
             _log.warning(
                 "Could not persist quarantine records (%s); watermark held at current position",
-                exc,
+                type(exc).__name__,
             )
             return False
 
@@ -3452,8 +3452,8 @@ class LiveSession:
             if callable(closer):
                 try:
                     closer()
-                except Exception:  # noqa: BLE001 - shutdown must not raise
-                    _log.warning("A collaborator refused to close cleanly", exc_info=True)
+                except Exception as exc:  # noqa: BLE001 - shutdown must not raise
+                    _log.warning("A collaborator refused to close cleanly: %s", type(exc).__name__)
 
     # ------------------------------------------------------------ internals --
 
@@ -3681,7 +3681,7 @@ class LiveSession:
             email.message_id,
             "permanent" if exc.permanent else "transient",
             f"after {EXTRACTION_RETRY_AFTER}" if exc.permanent else "next poll",
-            exc,
+            type(exc).__name__,
         )
 
     def _outbound_held(self, message_id: str) -> bool:
@@ -3707,7 +3707,7 @@ class LiveSession:
             email.message_id,
             "permanent" if exc.permanent else "transient",
             OUTBOUND_RETRY_AFTER,
-            exc,
+            type(exc).__name__,
         )
 
     def _flush_intake_writes(self) -> None:
@@ -4046,7 +4046,7 @@ class LiveSession:
             # None so the next poll retries for free. Anything outside the
             # taxonomy is a defect and still escapes loudly.
             request.rate_failure = str(exc)
-            _log.warning("Rate search failed for %s: %s", request.request_id, exc)
+            _log.warning("Rate search failed for %s: %s", request.request_id, type(exc).__name__)
             return
         if self._late_rate_result(request, None):
             return
@@ -4077,7 +4077,11 @@ class LiveSession:
                 job = self._job_request_from_record(request, goods_type=goods_type)
             except (ContractViolation, ValueError) as exc:
                 request.rate_failure = f"Could not build the rate-search request: {exc}"
-                _log.warning("Rate-search request invalid for %s: %s", request.request_id, exc)
+                _log.warning(
+                    "Rate-search request invalid for %s: %s",
+                    request.request_id,
+                    type(exc).__name__,
+                )
                 return
             try:
                 job_id, _created = enqueue_rate_search(job, self._settings)
@@ -4092,7 +4096,11 @@ class LiveSession:
                 # The queue being down is transient: leave no job id, so the
                 # next poll retries the enqueue rather than polling nothing.
                 request.rate_failure = "the rate-search queue is unavailable; retry shortly"
-                _log.warning("Could not enqueue rate search for %s: %s", request.request_id, exc)
+                _log.warning(
+                    "Could not enqueue rate search for %s: %s",
+                    request.request_id,
+                    type(exc).__name__,
+                )
                 return
             self._emit_goods_type(
                 request.request_id, goods_type, source, by=request.operator_goods_type_by
@@ -4112,7 +4120,9 @@ class LiveSession:
             status = fetch_job_status(request.rate_job_id, self._settings)
         except RedisError as exc:
             request.rate_failure = "the rate-search queue is unavailable; retry shortly"
-            _log.warning("Could not read rate-search job for %s: %s", request.request_id, exc)
+            _log.warning(
+                "Could not read rate-search job for %s: %s", request.request_id, type(exc).__name__
+            )
             return
 
         if status is None:
