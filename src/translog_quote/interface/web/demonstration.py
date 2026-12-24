@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, ConfigDict
 
 from translog_quote.errors import ContractViolation
-from translog_quote.observability import get_logger
+from translog_quote.observability import describe_failure, get_logger
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -253,7 +253,9 @@ class DemonstrationFile:
             return tuple(QuarantineRecord.model_validate(r) for r in raw)
         except (OSError, ValueError) as exc:
             _log.warning(
-                "Could not read %s (%s); starting with empty quarantine", self._quarantine_path, exc
+                "Could not read %s (%s); starting with empty quarantine",
+                self._quarantine_path,
+                describe_failure(exc),
             )
             return ()
 
@@ -346,7 +348,11 @@ class DemonstrationFile:
             # An unreadable file must not stop a demonstration starting. The
             # safe reading is "no demonstration is in progress", which shows
             # everything rather than hiding something.
-            _log.warning("Could not read %s (%s); treating as no demonstration", self._path, exc)
+            _log.warning(
+                "Could not read %s (%s); treating as no demonstration",
+                self._path,
+                describe_failure(exc),
+            )
             return Demonstration()
 
     def save(self, demonstration: Demonstration) -> None:

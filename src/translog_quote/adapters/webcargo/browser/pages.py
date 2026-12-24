@@ -315,8 +315,9 @@ _JS_RESULTS_STATE = """
 #:     the "No results found" text is a lingering autocomplete placeholder, not
 #:     the results surface at all.
 #:
-#: `bodyTextSample` is capped in the browser so what crosses the boundary is
-#: already bounded; the Python side caps again before it reaches a log line.
+#: `bodyTextSample` is capped in the browser and only feeds the
+#: `hasEmptyResultsPanel` test there; Python never logs it, because the page
+#: text carries the route, weights, dates and our WebCargo account name.
 _SETTLE_DIAGNOSTIC_BODY_CHARS = 1500
 _JS_SETTLE_DIAGNOSTICS = """
 () => {
@@ -1082,8 +1083,8 @@ def run_rate_search(
     _log_search_summary(driver, query)
     if not settled:  # the provider's own "no rates" — a valid empty outcome
         # Kept as evidence: a "0 rates" quote is a business outcome someone may
-        # question, and the page text (plus a screenshot where the driver can
-        # take one) is what shows it was WebCargo's answer and not ours.
+        # question, and the page flags (plus a screenshot where the driver can
+        # take one) are what show it was WebCargo's answer and not ours.
         _log.info("WebCargo stated no rates; evidence: %s", _results_evidence(driver))
         return WebCargoResultSet(stated_count=0, stated_phrase="", records=())
 
@@ -1141,7 +1142,8 @@ def run_rate_search(
 #: Oct 30, 2026 General Cargo 3 Units 10.67 CFT 360 KG"): the smallest element
 #: naming Units together with a KG/LB figure. Read for the log only — it is the
 #: one place the provider states the weight it actually priced, which is how a
-#: per-unit multiplication of our total weight shows up.
+#: per-unit multiplication of our total weight shows up. Only that weight is
+#: logged: the rest of the line is the client's route, date and goods.
 _JS_SEARCH_SUMMARY = """
 () => {
   const els = [...document.querySelectorAll('div,section,header')]
@@ -1154,17 +1156,27 @@ _JS_SEARCH_SUMMARY = """
 """
 
 
+_SEARCHED_WEIGHT = re.compile(r"(\d[\d,.]*)\s*((?:KG|LB)(?:/Unit)?)\b")
+
+
 def _log_search_summary(driver: BrowserDriver, query: RateQuery) -> None:
-    """Log WebCargo's own summary of the search beside the weight we entered."""
+    """Log the weight WebCargo says it searched beside the weight we entered.
+
+    Never the summary itself: when it does not state exactly one weight, the log
+    says so without quoting it."""
     try:
         summary = driver.evaluate(_JS_SEARCH_SUMMARY)
     except Exception as exc:  # noqa: BLE001 - a log line must never fail a search
-        summary = f"<unavailable: {type(exc).__name__}>"
+        stated = f"<unavailable: {type(exc).__name__}>"
+    else:
+        weights = set(_SEARCHED_WEIGHT.findall(summary)) if isinstance(summary, str) else set()
+        if len(weights) == 1:
+            ((figure, unit),) = weights
+            stated = f"{_bounded(figure, 20)} {unit}"
+        else:
+            stated = "<not readable from its summary>"
     _log.info(
-        "WebCargo searched: %s (entered %s kg total for %s pieces)",
-        _bounded(summary, 300),
-        _figure(query.weight_kg),
-        query.pieces,
+        "WebCargo searched weight: %s (entered %s kg total)", stated, _figure(query.weight_kg)
     )
 
 
@@ -1252,7 +1264,6 @@ def _results_evidence(driver: BrowserDriver) -> str:
         parts.append(f"hasResultsCollapse={snapshot.get('hasResultsCollapse')}")
         parts.append(f"openDropdowns={snapshot.get('openDropdowns')}")
         parts.append(f"hasEmptyResultsPanel={snapshot.get('hasEmptyResultsPanel')}")
-        parts.append(f"bodyText={_bounded(snapshot.get('bodyTextSample'), 600)!r}")
 
     screenshot = getattr(driver, "screenshot", None)
     if callable(screenshot):

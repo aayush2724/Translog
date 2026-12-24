@@ -46,7 +46,7 @@ from translog_quote.interface.jobs import (
 )
 from translog_quote.interface.jobs.retry import with_retry
 from translog_quote.interface.worker import jobs
-from translog_quote.observability import get_logger
+from translog_quote.observability import describe_failure, get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -253,6 +253,9 @@ class _LockRefreshingWorker(SimpleWorker):
         sleep: Callable[[float], None] = time.sleep,
         **kwargs: Any,
     ) -> None:
+        # Job id only on dequeue and completion: RQ's description is the call
+        # string, i.e. the shipment (origin, weights, dates).
+        kwargs.setdefault("log_job_description", False)
         super().__init__(*args, **kwargs)
         self._worker_lock = worker_lock
         self._automation = automation
@@ -296,6 +299,38 @@ class _LockRefreshingWorker(SimpleWorker):
                 self._return_to_queue(job, queue, status)
                 return
         super().execute_job(job, queue)
+
+    def handle_exception(self, job: Any, *exc_info: Any) -> None:
+        """RQ's failure hook, minus what RQ itself logs: the whole traceback
+        (exception text can quote WebCargo page text or a stated location) and
+        the job's arguments (the shipment). Logged instead: job id, function and
+        `describe_failure`. The handler stack runs exactly as RQ runs it: a
+        handler returning ``None`` falls through, ``False`` stops the rest; the
+        session-lost handler depends on that. What RQ stores on the job (the
+        desk's failure line) is unchanged.
+
+        shortcut: RQ also logs a job's return value (the search query) at DEBUG;
+        `rq.worker` stays at INFO here, so override `perform_job` if the worker
+        is ever run with RQ logging at DEBUG."""
+        from rq.exceptions import DeserializationError
+
+        try:
+            func_name = job.func_name
+        except DeserializationError:
+            func_name = "<DeserializationError>"
+        exc_value = exc_info[1] if len(exc_info) > 1 else None
+        _log.error(
+            "worker: job %s (%s) failed: %s",
+            job.id,
+            func_name,
+            describe_failure(exc_value) if isinstance(exc_value, BaseException) else "-",
+        )
+        for handler in self._exc_handlers:
+            fallthrough = handler(job, *exc_info)
+            if fallthrough is None:
+                fallthrough = True
+            if not fallthrough:
+                break
 
     def _return_to_queue(self, job: Any, queue: Any, status: Any) -> None:
         """Put a popped-but-unstarted job back at the head of its queue, and

@@ -29,7 +29,7 @@ from translog_quote.interface.web.demonstration import (
     HeldReplyRecord,
     TerminalSkipRecord,
 )
-from translog_quote.observability import get_logger
+from translog_quote.observability import describe_failure, get_logger
 from translog_quote.pipeline.audit import AuditEvent
 
 if TYPE_CHECKING:
@@ -95,7 +95,9 @@ class RedisDemonstrationStore:
             return tuple(QuarantineRecord.model_validate(r) for r in data)
         except (ValueError, Exception) as exc:  # noqa: BLE001
             _log.warning(
-                "Could not read %s (%s); starting with empty quarantine", self._quarantine_key, exc
+                "Could not read %s (%s); starting with empty quarantine",
+                self._quarantine_key,
+                describe_failure(exc),
             )
             return ()
 
@@ -126,7 +128,11 @@ class RedisDemonstrationStore:
         except ValueError as exc:
             # An unreadable value must not stop the session; the safe reading is
             # "no demonstration / no watermark", matching DemonstrationFile.
-            _log.warning("Could not read %s (%s); treating as no demonstration", self._key, exc)
+            _log.warning(
+                "Could not read %s (%s); treating as no demonstration",
+                self._key,
+                describe_failure(exc),
+            )
             return Demonstration()
 
     def save(self, demonstration: Demonstration) -> None:

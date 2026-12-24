@@ -1184,7 +1184,7 @@ def test_settle_timeout_captures_route_and_surface_evidence() -> None:
     assert "hasResultsCollapse=False" in message
     assert "openDropdowns=1" in message
     assert "hasEmptyResultsPanel=False" in message
-    assert "No results found" in message  # the captured body sample
+    assert "No results found" not in message  # page text is never logged
 
 
 def test_settle_timeout_flags_a_genuine_empty_results_panel() -> None:
@@ -1255,11 +1255,10 @@ def test_settle_diagnostics_are_length_bounded() -> None:
     driver = FakeDriver(
         never_settles=True,
         settle_diag={
-            "hash": "#ebookings/dynamic-results",
+            "hash": "#" + "x" * 5000,
             "hasResultsCollapse": False,
             "openDropdowns": 0,
             "hasEmptyResultsPanel": False,
-            "bodyTextSample": "x" * 5000,
         },
     )
 
@@ -1267,8 +1266,99 @@ def test_settle_diagnostics_are_length_bounded() -> None:
         search_with(driver)
 
     message = str(exc_info.value)
-    assert "…" in message  # the body sample was truncated
+    assert "…" in message  # the hash was truncated
     assert "x" * 5000 not in message  # never the whole thing
+
+
+_PAGE_CANARY = "canary-7d42a1 BANGALORE -> SINGAPORE 360 KG"
+
+
+@pytest.mark.parametrize("path", ["no-rates", "not-settled"])
+def test_results_evidence_never_carries_page_text(
+    path: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The page sample holds the route, weights, dates and our account name: the
+    evidence line (log and exception) keeps the flags and screenshot, never it."""
+    driver = _CanScreenshot(
+        rows=[],
+        empty=path == "no-rates",
+        never_settles=path == "not-settled",
+        settle_diag={
+            "hash": "#ebookings/dynamic-results",
+            "hasResultsCollapse": False,
+            "openDropdowns": 0,
+            "hasEmptyResultsPanel": True,
+            "bodyTextSample": _PAGE_CANARY,
+        },
+    )
+    caplog.set_level("INFO")
+
+    if path == "no-rates":
+        search_with(driver)
+        shown = ""
+    else:
+        with pytest.raises(ContractViolation) as exc_info:
+            search_with(driver)
+        shown = str(exc_info.value)
+
+    evidence = [
+        r.getMessage()
+        for r in caplog.records
+        if "evidence" in r.getMessage() or "diagnostics" in r.getMessage()
+    ]
+    assert len(evidence) == 1
+    for text in [evidence[0], *([shown] if shown else [])]:
+        assert "hash=#ebookings/dynamic-results" in text
+        assert "hasEmptyResultsPanel=True" in text
+        assert "screenshot=/tmp/webcargo-settle-abc123.png" in text
+    assert "canary-7d42a1" not in caplog.text
+    assert "canary-7d42a1" not in shown
+    assert "bodyText" not in caplog.text
+
+
+_SUMMARY_CANARY = "canary-3e9f50"
+
+
+class _StatesSummary(FakeDriver):
+    """Answers `_JS_SEARCH_SUMMARY` with a scripted summary (or failure)."""
+
+    def __init__(self, summary: object, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.summary = summary
+
+    def evaluate(self, script: str, argument: object = None) -> object:
+        if script == pages._JS_SEARCH_SUMMARY:
+            if isinstance(self.summary, Exception):
+                raise self.summary
+            return self.summary
+        return super().evaluate(script, argument)
+
+
+@pytest.mark.parametrize(
+    ("summary", "stated"),
+    [
+        (f"{_SUMMARY_CANARY} Oct 30, 2026 General Cargo 8 Units 10.67 CFT 4,000 KG", "4,000 KG"),
+        (f"{_SUMMARY_CANARY} 8 Units 500 KG/Unit", "500 KG/Unit"),
+        (f"{_SUMMARY_CANARY} 8 Units 500 KG, total 500 KG", "500 KG"),
+        (f"{_SUMMARY_CANARY} 8 Units 500 KG 4000 KG", "<not readable from its summary>"),
+        (f"{_SUMMARY_CANARY} 8 Units, no weight", "<not readable from its summary>"),
+        ({"text": _SUMMARY_CANARY}, "<not readable from its summary>"),
+        (RuntimeError(_SUMMARY_CANARY), "<unavailable: RuntimeError>"),
+    ],
+)
+def test_the_search_summary_log_carries_only_the_two_weights(
+    summary: object, stated: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """WebCargo's summary line names the route, date and goods: the log keeps only
+    the weight it states (when it states exactly one) beside the weight entered."""
+    caplog.set_level("INFO")
+
+    search_with(_StatesSummary(summary, rows=[], empty=True))
+
+    lines = [r.getMessage() for r in caplog.records if "WebCargo searched" in r.getMessage()]
+    assert lines == [f"WebCargo searched weight: {stated} (entered 500 kg total)"]
+    assert _SUMMARY_CANARY not in caplog.text
+    assert "General Cargo 8 Units" not in caplog.text
 
 
 # --- IATA selection for foreign origins (empty field) ------------------------------
