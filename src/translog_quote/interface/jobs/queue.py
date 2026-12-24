@@ -138,6 +138,9 @@ def enqueue_rate_search(request: RateSearchJobRequest, settings: Settings) -> tu
             RATE_SEARCH_JOB,
             request.model_dump(mode="json"),
             job_id=job_id,
+            # RQ's default description is the call string (the shipment), which
+            # RQ workers log; any worker, old or new, logs this instead.
+            description=f"rate search {job_id}",
             job_timeout=settings.queue.job_timeout_seconds,
             result_ttl=settings.queue.result_ttl_seconds,
             failure_ttl=settings.queue.failure_ttl_seconds,
